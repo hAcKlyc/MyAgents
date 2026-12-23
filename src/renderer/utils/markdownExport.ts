@@ -6,7 +6,7 @@
  *
  *   - pure builders (`buildThinkingMarkdown` / `buildReplyMarkdown`) turn a
  *     piece of chat content into a Markdown document string;
- *   - `downloadMarkdown` triggers a browser download to the OS Downloads dir
+ *   - `downloadMarkdown` saves to Downloads via the desktop host
  *     (same mechanism `sessionExport.ts` already uses for whole-session export).
  *
  * Reused by: ProcessRow (single thinking block), Message (single assistant
@@ -16,7 +16,9 @@
  * consistent everywhere.
  */
 
+import { invoke } from '@tauri-apps/api/core';
 import { i18n } from '@/i18n';
+import { isTauriEnvironment } from '@/utils/browserMock';
 
 const pad2 = (n: number) => String(n).padStart(2, '0');
 
@@ -40,11 +42,13 @@ export function localDateStr(now: Date = new Date()): string {
 export function sanitizeFileName(name: string, maxLen = 60): string {
     const cleaned = name
         // eslint-disable-next-line no-control-regex -- intentionally stripping C0 control chars
-        .replace(/[\x00-\x1f]/g, '')
+        .replace(/[\x00-\x1f\x7f]/g, '')
         .replace(/[/\\:*?"<>|]/g, '_')
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, maxLen)
+        // A cut through an emoji must not break encodeURIComponent.
+        .replace(/[\uD800-\uDBFF]$/, '')
         .replace(/^[.\s]+|[.\s]+$/g, '');
     return cleaned || 'untitled';
 }
@@ -75,33 +79,31 @@ export function buildReplyMarkdown(text: string, now: Date = new Date()): string
     ].join('\n');
 }
 
-/**
- * Trigger a browser download of `content` as a Markdown file into the OS
- * Downloads directory. Returns a toast-ready message: the resolved full path
- * when Tauri can resolve it, otherwise a generic "saved to Downloads" line.
- */
+/** Return a toast message only after the host confirms the final path. */
 export async function downloadMarkdown(fileName: string, content: string): Promise<string> {
     return downloadBlob(fileName, new Blob([content], { type: 'text/markdown;charset=utf-8' }));
 }
 
 /** Shared browser/Tauri download transport for generated documents. */
 export async function downloadBlob(fileName: string, blob: Blob): Promise<string> {
+    if (isTauriEnvironment()) {
+        // Keep binary tables and long transcripts out of JSON. Do not fall back
+        // to a second download if the write or its acknowledgement fails.
+        const path = await invoke<string>('cmd_save_chat_export', await blob.arrayBuffer(), {
+            headers: { 'x-export-name': encodeURIComponent(fileName) },
+        });
+        return exportText('downloadedPath', { path });
+    }
+
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = fileName;
-    a.click();
-    // Defer the revoke: `a.click()` initiates the download asynchronously, and
-    // revoking in the same tick can race the engine's blob fetch → intermittent
-    // 0-byte downloads (notably in WKWebView, which is MyAgents' runtime).
-    setTimeout(() => URL.revokeObjectURL(url), 0);
-
     try {
-        const { downloadDir, join: joinPath } = await import('@tauri-apps/api/path');
-        const dlDir = await downloadDir();
-        const fullPath = await joinPath(dlDir, fileName);
-        return exportText('downloadedPath', { path: fullPath });
-    } catch {
-        return exportText('downloadedDownloads', { fileName });
+        a.click();
+    } finally {
+        // The browser fetches the blob asynchronously.
+        setTimeout(() => URL.revokeObjectURL(url), 0);
     }
+    return exportText('downloadStarted', { fileName });
 }

@@ -310,7 +310,7 @@
   },
   "export": {
     "downloadedPath": "已导出：{{path}}",
-    "downloadedDownloads": "已导出到下载目录：{{fileName}}"
+    "downloadStarted": "已发起下载 {{fileName}}"
   },
   "sessionExport": {
     "empty": "该对话暂无内容可导出",

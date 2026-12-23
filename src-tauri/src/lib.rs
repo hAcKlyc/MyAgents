@@ -9,6 +9,7 @@ pub mod browser;
 pub mod browser_identity_store;
 pub mod browser_resource;
 pub mod browser_runtime_authority;
+mod chat_export;
 pub mod cli;
 mod commands;
 mod system_cli_update;
@@ -755,6 +756,7 @@ pub fn run() {
             workspace_files::read_preview::cmd_read_local_preview,
             workspace_files::read_preview::cmd_workspace_resolve_preview_path,
             workspace_files::read_preview::cmd_resolve_local_preview_path,
+            chat_export::cmd_save_chat_export,
             workspace_files::download::cmd_workspace_download_file,
             workspace_files::download::cmd_workspace_download_bytes,
             workspace_files::download::cmd_download_local_file,

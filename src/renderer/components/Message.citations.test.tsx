@@ -5,7 +5,8 @@ import { i18n } from '@/i18n';
 import { createWebSearchCitationIndex, citationScope } from '@/utils/webSearchCitations';
 
 vi.mock('@/context/ImagePreviewContext', () => ({ useImagePreview: () => ({ openPreview: vi.fn() }) }));
-vi.mock('@/components/Toast', () => ({ useToastOptional: () => ({ success: vi.fn(), error: vi.fn() }) }));
+const exportToast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+vi.mock('@/components/Toast', () => ({ useToastOptional: () => exportToast }));
 vi.mock('@/analytics', () => ({ track: vi.fn() }));
 vi.mock('@/utils/clipboard', () => ({ copyPlainText: vi.fn().mockResolvedValue(undefined) }));
 vi.mock('@/utils/markdownExport', () => ({ buildReplyMarkdown: (text: string) => text, downloadMarkdown: vi.fn().mockResolvedValue('saved'), localDateStr: () => '2026-10-11' }));
@@ -35,6 +36,16 @@ describe('desktop citation live/history/actions', () => {
     const restored = JSON.parse(JSON.stringify(message)) as MessageType;
     restored.timestamp = new Date(0);
     expect(render(<Message message={restored} citationSources={sources} />).container.querySelector('a')).toHaveAttribute('href', source.url);
+  });
+
+  it('shows an export error and allows retrying the same reply', async () => {
+    vi.mocked(downloadMarkdown).mockRejectedValueOnce(new Error('disk full'));
+    render(<Message message={answer(false)} citationSources={sources} />);
+    const button = screen.getByRole('button', { name: i18n.t('app:message.actions.exportMarkdown') });
+    fireEvent.click(button);
+    await waitFor(() => expect(exportToast.error).toHaveBeenCalledWith(i18n.t('app:sessionExport.failed')));
+    fireEvent.click(button);
+    await waitFor(() => expect(exportToast.success).toHaveBeenCalledWith('saved'));
   });
 
   it.each([false, true])('copy and export use the same explicit source mapping (blocks=%s)', async blocks => {

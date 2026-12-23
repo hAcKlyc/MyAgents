@@ -310,7 +310,7 @@
   },
   "export": {
     "downloadedPath": "Exported: {{path}}",
-    "downloadedDownloads": "Exported to Downloads: {{fileName}}"
+    "downloadStarted": "Download requested for {{fileName}}"
   },
   "sessionExport": {
     "empty": "This chat has no exportable content",
