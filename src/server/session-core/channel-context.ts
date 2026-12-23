@@ -296,6 +296,11 @@ export function channelContextForInput(
       "channel_context_invalid: IM event and Session binding disagree",
     );
   const isIm = source === "im";
+  // One Channel can have several bound peers. Delivery mode belongs to
+  // the Channel, while names, peer IDs and send authority stay private.
+  const primaryChannels = scope.isPrimarySession && !isIm
+    ? new Set(scope.primaryBindings?.map(binding => binding.channelId))
+    : undefined;
   const group = scope.sourceType === "group";
   const facts: ChannelFacts = {
     connection: channel
@@ -373,6 +378,10 @@ export function channelContextForInput(
   return {
     facts,
     isPrimarySession: scope.isPrimarySession,
+    bindingModes: primaryChannels && primaryChannels.size > 1
+      ? scope.channels.filter(item => primaryChannels.has(item.channelId))
+          .map(({ channelId, platform, mode }) => ({ channelId, platform, deliveryMode: mode }))
+      : undefined,
     primaryFanout: scope.isPrimarySession && delivery.assistant !== 'none' && delivery.assistant !== 'reply-router'
       ? delivery.assistant : undefined,
     data: isIm ? inbound!.data : emptyChannelContextData(),

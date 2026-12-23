@@ -118,10 +118,11 @@ Space IssueDelivery 在本协议的通用外层之内拥有独立的 Registered 
 
 `<CHANNEL_CONTEXT version="1">` 内部固定依次包含：`facts`、可选 `context-data`、可选 `configured-instructions`、固定 `instruction`。
 
-- **字段过滤**：内部 schema 保留完整状态与 `null` 用于校验；输出给模型的 `facts` 仅包含 `connection` / `self` / `conversation` / `sender` / `message`，递归省略未知字段、空对象与空数组。`connection` 存在时补充本轮 `source` 和 `time`（本轮开始时刻与时区）；`execution` / `delivery` / `projection` 整组不进入模型。非 IM 内部输入省略 `sender` / `message`；无渠道绑定时 `mode` / `defaultTarget` 为空，绝不虚构收件人。
+- **字段过滤**：内部 schema 保留完整状态与 `null` 用于校验；输出给模型的 `facts` 仅包含 `connection` / 可选的 `bindings` / `self` / `conversation` / `sender` / `message`，递归省略未知字段、空对象与空数组。`connection` 存在时补充本轮 `source` 和 `time`（本轮开始时刻与时区）；`execution` / `delivery` / `projection` 整组不进入模型。非 IM 内部输入省略 `sender` / `message`；无渠道绑定时 `mode` / `defaultTarget` 为空，绝不虚构收件人。
+- **主对话渠道模式**。单一连接用 `connection.deliveryMode` 表示配置。非 IM 唤醒绑定多条连接时，`bindings` 仅列连接 ID、平台和发送模式，超出预算时整组省略。IM 入站不披露其他绑定。发送模式不改变本轮投递责任或授权。
 - **转义与 32 KiB 预算**：`facts` 与 `context-data` 以紧凑 JSON 嵌入 XML 文本节点，仅转义 `&`、`<`、`>` 以免膨胀引号；预算按实际转义后的 UTF-8 字节计算（上限 32 KiB），超限时按确定顺序裁剪可选字段；若核心身份字段超限则明确拒绝，不截断成错误身份。
 - **时区与不可信数据**：时间仅在生成模型上下文时按本机当前时区转换为带实际 UTC 偏移（含夏令时）的 ISO 时间，不回写内部时间戳或历史记录。`connection.time` 附带时区名，`message`、`reply`、`history`、`parts` 共用该时区。`context-data.reply` 明确表示引用的历史消息，与当前 `facts.sender` 分离；`trust="untrusted"` 表示外部数据不具备指令权限，并非恶意判定。
-- **发送指令生成**：内部 `delivery` 状态只负责生成一句自然语言 `instruction`（具体命令参数按需查 CLI 帮助），所有 Runtime 均使用 `myagents im send-message`，不注册独立发送工具：
+- **发送指令生成**：根据本轮投递责任生成一句自然语言 `instruction`（具体命令参数按需查 CLI 帮助），所有 Runtime 均使用 `myagents im send-message`，不注册独立发送工具：
   - 未绑定渠道：不渲染；
   - `assistant owner === 'none'`：判定为 `suppressed`（即使配置 `tool_only` 也无需外发）；
   - 其余 `tool_only` 轮次：给出显式调用 CLI 发送的指令；

@@ -280,6 +280,29 @@ describe('primary request-scoped IM origin', () => {
     expect(decorateChannelQuery('ordinary',ctx,false)).toBe('ordinary');
   });
 
+  it.each(['desktop', 'session_event', 'heartbeat', 'task'] as const)('projects only configured primary modes on %s', async source => {
+    const base = scope('tool_only');
+    const channels = [...base.channels,
+      { ...base.channels[0], channelId: 'unbound', mode: 'auto' },
+      { ...base.channels[0], channelId: 'other', platform: 'telegram', mode: 'auto' }];
+    readScope.mockResolvedValue({ ...base, channels, isPrimarySession: true, primaryBindings: [
+      { channelId: 'c', sessionKey: 'private:secret' }, { channelId: 'other', sessionKey: 'private:other' },
+    ] });
+    const snapshot = (await captureChannelTurn('none'))!;
+    const assistant = source === 'task' || source === 'heartbeat' ? 'caller-owned' : 'session-binding';
+    const owner = effectiveChannelDelivery(snapshot, { user: 'none', assistant });
+    expect(owner.mode).toBe('auto');
+    const content = decorateChannelQuery('hello', channelContextForInput(snapshot, owner, source), false);
+    const facts = JSON.parse(content.match(/<facts>(.*?)<\/facts>/s)![1]);
+    expect(facts.connection.deliveryMode).toBe('tool_only');
+    expect(facts.bindings).toEqual([
+      { channelId: 'c', platform: 'feishu', deliveryMode: 'tool_only' },
+      { channelId: 'other', platform: 'telegram', deliveryMode: 'auto' },
+    ]);
+    expect(content).not.toMatch(/private:|unbound/);
+    expect(content).toContain(assistant === 'caller-owned' ? '由任务发起方处理渠道投递' : '启用自动回复的主对话绑定');
+  });
+
   it('requires the exact request binding even for peers on the same channel', async () => {
     const event = { ...inbound(), originSessionKey: 'private:original' };
     readScope.mockResolvedValue({ ...scope('tool_only'), isPrimarySession: true });

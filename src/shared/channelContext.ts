@@ -221,6 +221,7 @@ export type ChannelContext = {
   facts: ChannelFacts;
   isPrimarySession?: boolean;
   primaryFanout?: 'session-binding' | 'caller-owned';
+  bindingModes?: { channelId: string; platform: string; deliveryMode: ChannelDeliveryMode }[];
   data?: ChannelContextData;
   configuredInstructions?: string;
 };
@@ -282,17 +283,19 @@ function channelJsonText(value: unknown): string {
   return JSON.stringify(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function promptFacts(facts: ChannelFacts): unknown {
-  // Execution, delivery and projection remain internal. The model only needs
-  // the conversation facts, two compact execution hints and a delivery sentence.
+function promptFacts(facts: ChannelFacts, primary: boolean, bindings?: ChannelContext['bindingModes']): unknown {
+  // Keep the configured mode separate from this turn's delivery owner.
+  // Incoming IM must never expose the other private bindings.
   return omitUnknownFields({
     connection: facts.connection
       ? {
           ...facts.connection,
+          deliveryMode: primary ? facts.delivery.mode : undefined,
           source: facts.execution.source,
           time: `${localChannelTime(facts.execution.startedAt, facts.execution.timezone)} (${facts.execution.timezone})`,
         }
       : null,
+    bindings: primary && facts.execution.source !== 'im' ? bindings : undefined,
     self: facts.self,
     conversation: facts.conversation,
     sender: facts.sender,
@@ -413,6 +416,7 @@ export function buildChannelContext(input: ChannelContext, options?: { factsOnly
       item.text = cut(item.text, 2048, "contextData.platformContext.text")!;
     });
   }
+  let bindings = input.bindingModes;
   const render = () => {
     facts.projection.truncatedFields = [...truncated].sort((a, b) => {
       const aa = Array.from(a, (c) => c.codePointAt(0)!);
@@ -422,7 +426,7 @@ export function buildChannelContext(input: ChannelContext, options?: { factsOnly
       return aa.length - bb.length;
     });
     const lines = [`<${CHANNEL_CONTEXT_TAG} version="1">`];
-    const modelFacts = promptFacts(facts);
+    const modelFacts = promptFacts(facts, input.isPrimarySession === true, bindings);
     if (modelFacts)
       lines.push(
         `<facts>${channelJsonText(modelFacts)}</facts>`,
@@ -479,6 +483,11 @@ export function buildChannelContext(input: ChannelContext, options?: { factsOnly
       else low = middle;
     }
     configured = points.slice(0, low).join("");
+    result = render();
+  }
+  if (overBudget() && bindings) {
+    // Never present a partial list as the complete set of configured modes.
+    bindings = undefined;
     result = render();
   }
   if (overBudget()) throw new Error("channel_context_too_large");
