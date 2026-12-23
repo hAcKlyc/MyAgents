@@ -5,6 +5,7 @@ import { openExternal } from '@/utils/openExternal';
 export interface BrowserPanelContextValue {
   /** Open a URL in the embedded browser panel */
   openUrl: (url: string) => void;
+  preferSystemBrowser?: boolean;
 }
 
 export const BrowserPanelContext = createContext<BrowserPanelContextValue | null>(null);
@@ -17,14 +18,14 @@ export function useBrowserPanel(): BrowserPanelContextValue | null {
 /**
  * The primary action for a web link inside product UI.
  *
- * Chat provides BrowserPanelContext, so ordinary HTTP(S) links stay inside
+ * Chat provides BrowserPanelContext, so ordinary HTTP(S) links default to
  * MyAgents. Surfaces outside Chat — and explicit Cmd/Ctrl clicks — fall back to
  * the system handler. Mail links are never valid BrowserPanel navigation.
  */
 export function useOpenWebLink(): (url: string, options?: { forceExternal?: boolean }) => void {
   const browserPanel = useBrowserPanel();
   return useCallback((url: string, options?: { forceExternal?: boolean }) => {
-    if (!options?.forceExternal && browserPanel && /^https?:\/\//i.test(url)) {
+    if (!options?.forceExternal && browserPanel && !browserPanel.preferSystemBrowser && /^https?:\/\//i.test(url)) {
       browserPanel.openUrl(url);
       return;
     }

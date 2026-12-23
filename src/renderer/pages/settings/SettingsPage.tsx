@@ -5411,6 +5411,22 @@ function SettingsPage({
                   />
                 </div>
 
+                <div className="mt-4 flex items-center justify-between gap-4 border-t border-[var(--line)] pt-4">
+                  <div className="min-w-0 flex-1 pr-4">
+                    <p className="text-sm font-medium text-[var(--ink)]">{tSettings('general.chatLinksTitle')}</p>
+                    <p className="mt-0.5 text-xs text-[var(--ink-muted)]">{tSettings('general.chatLinksHint')}</p>
+                  </div>
+                  <CustomSelect
+                    value={config.openChatLinksInSystemBrowser === true ? 'system' : 'builtin'}
+                    options={[
+                      { value: 'builtin', label: tSettings('general.chatLinksBuiltin') },
+                      { value: 'system', label: tSettings('general.chatLinksSystem') },
+                    ]}
+                    onChange={value => updateConfig({ openChatLinksInSystemBrowser: value === 'system' })}
+                    className="w-[220px]"
+                  />
+                </div>
+
                 <AppearanceModeControl
                   value={config.appearanceMode}
                   onChange={(mode) => {

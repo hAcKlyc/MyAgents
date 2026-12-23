@@ -1016,6 +1016,8 @@ export interface AppConfig {
   showDevTools: boolean; // 显示开发者工具 (Logs/System Info)
   /** 开发者开关：在 AI 对话页顶栏显示旧的工作区历史入口。默认关闭。 */
   showChatHistoryEntry?: boolean;
+  /** Only ordinary HTTP(S) links inside Chat follow this preference. */
+  openChatLinksInSystemBrowser?: boolean;
   /** Agent 未明确选择运行环境时，新 Session 使用的 Integrated Runtime。
    *  已有 Session 保持冻结 identity；Provider 固定运行要求仍优先。 */
   defaultIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
@@ -2890,6 +2892,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   chatQueueResponseMode: 'realtime',
   showDevTools: false,
   showChatHistoryEntry: false,
+  openChatLinksInSystemBrowser: false,
   teamAiPanelEnabled: false,
   teamSpaceDevGate: true, // 默认开放协作空间；开发者可关闭
   agentNetworkSelfhostDevGate: false,

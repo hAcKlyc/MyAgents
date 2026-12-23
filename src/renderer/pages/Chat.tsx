@@ -1414,8 +1414,11 @@ export default function Chat({
   // Stable context value for the Chat-owned browser. Presentation (split vs.
   // fullscreen) is decided here, not by individual link renderers.
   const browserPanelCtx = useMemo(
-    () => ({ openUrl: handleOpenInBrowserPanel }),
-    [handleOpenInBrowserPanel],
+    () => ({
+      openUrl: handleOpenInBrowserPanel,
+      preferSystemBrowser: config.openChatLinksInSystemBrowser === true,
+    }),
+    [handleOpenInBrowserPanel, config.openChatLinksInSystemBrowser],
   );
 
   // Listen for the global LinkContextMenuProvider's "预览（内置浏览器）" intent.

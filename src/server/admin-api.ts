@@ -3225,7 +3225,7 @@ const CONFIG_SETTABLE_KEYS = [
   'appearanceMode', 'uiLanguage', 'defaultPermissionMode',
   'chatSendShortcut', 'chatQueueResponseMode', 'minimizeToTray',
   'osNotifications', 'notificationSound', 'notificationBadge',
-  'showDevTools', 'showChatHistoryEntry', 'experimentalSplitView',
+  'showDevTools', 'showChatHistoryEntry', 'openChatLinksInSystemBrowser', 'experimentalSplitView',
 ] as const;
 type ConfigSettableKey = typeof CONFIG_SETTABLE_KEYS[number];
 const CONFIG_SETTABLE_VALUES: Partial<Record<ConfigSettableKey, readonly unknown[]>> = {
