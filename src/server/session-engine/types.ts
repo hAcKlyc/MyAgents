@@ -401,6 +401,7 @@ export type ConversationOperationErrorCode =
   | 'unsupported_runtime'
   | 'codex_update_required'
   | 'session_busy'
+  | 'rewind_unavailable'
   | 'anchor_unavailable'
   | 'native_fork_failed'
   | 'native_mutation_failed'

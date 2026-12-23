@@ -51,6 +51,7 @@ import {
 import { modelAliasEnvChangesForModel, resolveSessionModelAliases } from './utils/model-aliases';
 import { isRejectedResumeAnchor, resolveEffectiveResumeAt } from './utils/rewind-anchor';
 import { NATIVE_RESUME_BOUNDARY_MESSAGE, nativeResumeBoundaryRecoveryMessage } from '../shared/nativeResumeBoundary';
+import { canResumeBuiltinBoundary } from './session-core/builtin-rewind-preflight';
 import { attemptFileRewind, type FileRewindStatus } from './utils/rewind-file-result';
 import { summarizeSensitiveSdkMessage } from './utils/sdk-log-summary';
 import { buildForkUuidRemap, remapStoredSdkUuids } from './utils/fork-remap';
@@ -10661,6 +10662,7 @@ export function retryBuiltinUserMessage(
 
 /** Rewind native history and product history while retaining workspace checkpoints. */
 export async function rewindSession(userMessageId: string): Promise<{
+  errorCode?: 'rewind_unavailable';
   success: boolean;
   error?: string;
   content?: string;
@@ -10690,13 +10692,26 @@ export async function rewindSession(userMessageId: string): Promise<{
     const prefix = product ? resolveBuiltinUserAnchors([...product.writer.projection.messages.values()].slice(0, targetIndex), nativeHistory)
       : history.slice(0, targetIndex);
     const boundary = selectBuiltinRewindBoundary(prefix);
+    const unavailable = {
+      success: false, errorCode: 'rewind_unavailable',
+      error: 'Cannot rewind to this point. Your conversation is unchanged.',
+    } as const;
     if (boundary.kind === 'unavailable') {
-      return { success: false as const, error: 'The retained history has no exact native rewind boundary' };
+      return { ...unavailable, error: 'The retained history has no exact native rewind boundary' };
     }
     const resumeSessionAt = boundary.kind === 'exact' ? boundary.sdkUuid : undefined;
 
-    if (resumeSessionAt && resumeSessionAt === transcriptState.rejectedResumeAt) {
-      return { success: false as const, error: NATIVE_RESUME_BOUNDARY_MESSAGE };
+    // Rewind and Retry share this mutation gate. Reject before touching files,
+    // the current Query, queued inputs or either transcript format.
+    if (resumeSessionAt) {
+      if (!sourceMeta || !sourceSdkSessionId || resumeSessionAt === transcriptState.rejectedResumeAt) {
+        return unavailable;
+      }
+      const nativeSource = sourceMeta.forkFrom ? await resolveBuiltinForkSource(sourceMeta) : sourceSdkSessionId;
+      if (!await canResumeBuiltinBoundary(resolveClaudeCodeCli(), sourceMeta.agentDir, nativeSource, resumeSessionAt)) {
+        return unavailable;
+      }
+      if (sessionId !== productSessionId) return unavailable;
     }
 
     // An eager fork remaps the conversation UUIDs and omits file undo history.

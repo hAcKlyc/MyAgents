@@ -1,3 +1,14 @@
+type RewindDraft = { value: string; context: unknown; images: readonly unknown[] };
+
+/** The composer stays editable during native validation. Images are stable
+ * objects even though getImages returns a new array. Never serialize blobs. */
+export function sameRewindDraft(before: RewindDraft, current: RewindDraft): boolean {
+  return before.value === current.value &&
+    before.images.length === current.images.length &&
+    before.images.every((image, index) => image === current.images[index]) &&
+    JSON.stringify(before.context) === JSON.stringify(current.context);
+}
+
 export type RewindResponse = {
   success?: boolean;
   error?: string;

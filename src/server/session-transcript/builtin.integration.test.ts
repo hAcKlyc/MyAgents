@@ -33,8 +33,10 @@ vi.mock('node:fs/promises', async original => {
     return actual.mkdir(...args);
   } };
 });
+const boundaryProbe = vi.hoisted(() => vi.fn());
 vi.mock('@anthropic-ai/claude-agent-sdk', async original => ({
-  ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(), query: (...args: unknown[]) => state.query(...args),
+  ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(), query: (request: { options: { persistSession?: boolean } }) => request.options.persistSession === false
+    ? boundaryProbe(request) : state.query(request),
   getSessionMessages: (...args: unknown[]) => state.sdkRead(...args),
   forkSession: (...args: unknown[]) => state.sdkFork(...args),
   deleteSession: (...args: unknown[]) => state.sdkDelete(...args),
@@ -283,6 +285,9 @@ beforeEach(async () => {
   state.query.mockReset().mockImplementation(fakeQuery);
   state.sdkRead.mockReset().mockResolvedValue([]);
   state.sdkFork.mockReset();
+  boundaryProbe.mockReset().mockImplementation(() => ({
+    initializationResult: async () => ({}), close: vi.fn(), async *[Symbol.asyncIterator]() {},
+  }));
   state.rewindFiles.mockReset().mockResolvedValue({ canRewind: true });
   state.sdkDelete.mockReset().mockResolvedValue(undefined);
   releaseWrite = undefined;
@@ -725,6 +730,44 @@ describe('builtin V2 execution independent of product storage', () => {
     expect(await agent.rewindSession(rows[0].id)).toMatchObject({ success: false, error: 'Conversation history contains data that cannot be safely rewound.' });
     expect(state.rewindFiles).not.toHaveBeenCalled();
     expect(agent.getMessages().map(row => row.id)).toEqual(rows.map(row => row.id));
+  });
+
+  it.each(['rewind', 'retry'] as const)('keeps the whole session usable on native %s rejection before file undo', async action => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    state.queuedFollowup = true;
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    await agent.enqueueUserMessage('original', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    const original = agent.getMessages().map(row => row.id);
+    const closed = vi.fn();
+    boundaryProbe.mockReturnValueOnce({
+      initializationResult: async () => ({}), close: closed,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'result', is_error: true, errors: ['No message found with message.uuid of: tail-frame-1'] };
+      },
+    });
+    const replay = vi.fn();
+    const result = action === 'rewind' ? await agent.rewindSession(original[2])
+      : await agent.retryBuiltinUserMessage(original[2], replay);
+    expect(result).toMatchObject({ success: false, errorCode: 'rewind_unavailable' });
+    expect(boundaryProbe).toHaveBeenCalledWith(expect.objectContaining({ options: expect.objectContaining({
+      resume: meta.id, resumeSessionAt: 'tail-frame-1', persistSession: false, forkSession: true,
+    }) }));
+    expect(closed).toHaveBeenCalledOnce();
+    expect(state.rewindFiles).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(agent.getMessages().map(row => row.id)).toEqual(original);
+    expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined();
+    expect((await store.getSessionData(meta.id))?.messages.map(row => row.id)).toEqual(original);
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const sent = await engine.sendDesktopMessage({ text: 'continue', images: [], sessionId: meta.id,
+      workspacePath: workspace, scenario: { type: 'desktop' } });
+    expect(sent.success).toBe(true);
+    await vi.waitFor(() => expect(agent.getMessages().some(row => row.content === 'continue')).toBe(true));
   });
 
   it('does not treat absence from the SDK single-chain projection as an invalid rewind boundary', async () => {
@@ -1189,6 +1232,9 @@ describe('builtin V2 execution independent of product storage', () => {
     expect(await agent.rewindSession('u2')).toMatchObject({ success: true });
 
     expect(agent.getMessages().map(message => message.id)).toEqual(['u1', 'a1']);
+    expect(boundaryProbe).toHaveBeenCalledWith(expect.objectContaining({
+      options: expect.objectContaining({ resume: source.id, resumeSessionAt: 'native-a1' }),
+    }));
     expect(store.getSessionMetadata(branch.id)).toMatchObject({
       forkFrom: { sourceSessionId: source.id, messageUuid: 'native-a2' },
       sdkResumeSessionAt: 'native-a1',

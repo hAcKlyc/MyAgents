@@ -7,9 +7,19 @@ import {
   classifyRewindTransportOutcome,
   getConversationRejectionMessage,
   projectRewindRecovery,
+  sameRewindDraft,
   type RewindResponse,
   warnRewindFileOutcome,
 } from './rewindFileOutcome';
+
+it('preserves text, attachments and context edited while the native rewind is validating', () => {
+  const image = {};
+  const initial = { value: 'draft', images: [image], context: { sessionQuotes: ['one'] } };
+  expect(sameRewindDraft(initial, { ...initial, images: [image], context: { sessionQuotes: ['one'] } })).toBe(true);
+  expect(sameRewindDraft(initial, { ...initial, value: 'edited' })).toBe(false);
+  expect(sameRewindDraft(initial, { ...initial, images: [{}] })).toBe(false);
+  expect(sameRewindDraft(initial, { ...initial, context: {} })).toBe(false);
+});
 
 function Harness({ result }: { result: RewindResponse }) {
   const toast = useToast();

@@ -1217,6 +1217,7 @@
       "codexRewindReconciled": "The connection was interrupted. The conversation was resynced from local history; review it before continuing.",
       "conversationError": {
         "session_busy": "This chat still has an operation in progress. Try again shortly.",
+        "rewind_unavailable": "Cannot rewind to this point. Your conversation is unchanged.",
         "anchor_unavailable": "This history position cannot be located, or the underlying conversation history has changed.",
         "codex_update_required": "Update Codex CLI to version 0.143.0 or later.",
         "native_fork_failed": "The current runtime could not create the conversation branch. Try again.",

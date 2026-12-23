@@ -69,6 +69,7 @@ import {
   getConversationRejectionMessage,
   isConversationRejection,
   projectRewindRecovery,
+  sameRewindDraft,
   type RewindResponse,
   warnRewindFileOutcome as showRewindFileOutcomeWarning,
 } from '@/utils/rewindFileOutcome';
@@ -6060,29 +6061,35 @@ export default function Chat({
 
     // 快照：保存当前 messages 以便后端失败时回滚
     const snapshot = messagesRef.current.slice();
-    const composerSnapshot = {
+    const readDraft = () => ({
       value: chatInputRef.current?.getCurrentValue() ?? '',
       context: chatInputRef.current?.getQueryContext(),
       images: chatInputRef.current?.getImages() ?? [],
-    };
+    });
+    const composerSnapshot = readDraft();
     const rewindSessionId = sessionIdRef.current;
     const isCodexRewind = currentRuntime === 'codex';
     const hasRecoverableNativeRewind =
       isCodexRewind || currentRuntime === 'dsh';
 
-    // 1. 乐观更新 UI（瞬时反馈）
+    // Builtin must validate the native prefix before dropping the visible tail.
+    // Leave the reader's scroll position and composer intact on rejection.
     // Pause auto-scroll to prevent animated scrolling during rewind's DOM changes.
     // Without this, the smooth scroll animation fights with the browser's natural
     // scroll clamping (messages removed → scrollHeight shrinks → scrollTop adjusts).
     pauseAutoScroll();
     setRewindTarget(null);
-    setMessages((prev) => {
-      const idx = prev.findIndex((m) => m.id === messageId);
-      return idx >= 0 ? prev.slice(0, idx) : prev;
-    });
-    const restoredQuery = snapshot.find(m => m.id === messageId)?.desktopQuery;
-    chatInputRef.current?.setValue(content, restoreQueryContext(restoredQuery));
-    chatInputRef.current?.setImages(restoreMessageImages(attachments));
+    const applyRewind = () => {
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === messageId);
+        return idx >= 0 ? prev.slice(0, idx) : prev;
+      });
+      if (currentRuntime === 'builtin' && !sameRewindDraft(composerSnapshot, readDraft())) return;
+      const restoredQuery = snapshot.find(m => m.id === messageId)?.desktopQuery;
+      chatInputRef.current?.setValue(content, restoreQueryContext(restoredQuery));
+      chatInputRef.current?.setImages(restoreMessageImages(attachments));
+    };
+    if (currentRuntime !== 'builtin') applyRewind();
 
     // 2. 后端回溯（rewindPromise 会阻塞 enqueueUserMessage 防止竞态）
     //    成功：丢弃快照；失败：从快照回滚 UI
@@ -6103,10 +6110,15 @@ export default function Chat({
           result: r?.errorCode ?? (r?.success === false ? 'failed' : 'success'),
         });
         if (r && !r.success) {
-          // 后端明确返回失败 → 回滚 UI
-          setMessages(snapshot);
-          chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
-          chatInputRef.current?.setImages(composerSnapshot.images);
+          if (currentRuntime !== 'builtin') {
+            setMessages(snapshot);
+            chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
+            chatInputRef.current?.setImages(composerSnapshot.images);
+          }
+          if (r.errorCode === 'rewind_unavailable') {
+            toastRef.current.error(t('shell.toasts.conversationError.rewind_unavailable'));
+            return;
+          }
           const error = r.errorCode
             ? t(`shell.toasts.conversationError.${r.errorCode}`)
             : r.error || t('shell.toasts.unknownError');
@@ -6114,6 +6126,7 @@ export default function Chat({
             t('shell.toasts.rewindFailedWithError', { error }),
           );
         } else {
+          if (currentRuntime === 'builtin') applyRewind();
           if (agentError === NATIVE_RESUME_BOUNDARY_MESSAGE) setAgentError(null);
           if (isCodexRewind || r?.rewindScope === 'conversation-only') {
             if (r?.errorCode === 'restore_failed') {
@@ -6164,10 +6177,10 @@ export default function Chat({
         if (sessionIdRef.current !== rewindSessionId) return;
         const transportOutcome = rejected ? 'rejected' : classifyRewindTransportOutcome(reconciliation);
         const recovery = projectRewindRecovery(transportOutcome);
-        if (recovery.restoreMessageSnapshot) {
+        if (currentRuntime !== 'builtin' && recovery.restoreMessageSnapshot) {
           setMessages(snapshot);
         }
-        if (recovery.restoreComposerSnapshot) {
+        if (currentRuntime !== 'builtin' && recovery.restoreComposerSnapshot) {
           chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
           chatInputRef.current?.setImages(composerSnapshot.images);
         }
@@ -6223,6 +6236,10 @@ export default function Chat({
         warnRewindFileOutcome(result);
         queued = result.retryQueued === true;
         if (!result.success) {
+          if (result.errorCode === 'rewind_unavailable') {
+            toastRef.current.error(t('shell.toasts.conversationError.rewind_unavailable'));
+            return;
+          }
           if (result.conversationCommitted) await retryCurrentSessionRestore(userMsg.id);
           toastRef.current.error(t('shell.toasts.retryFailedWithError', { error: result.error || t('shell.toasts.unknownError') }));
         } else {
