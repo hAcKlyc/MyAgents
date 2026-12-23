@@ -386,6 +386,48 @@ impl DeliveryState {
     }
 }
 
+/// Receipts from this exact execution. Match the final text and destination
+/// together, so a progress update or a send to a different peer cannot swallow
+/// the report. Never persist the other peers' addresses or message bodies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExplicitTextReceipt {
+    pub key: String,
+    pub state: DeliveryState,
+    pub ids: Vec<String>,
+    pub accepted: usize,
+}
+
+pub(crate) fn text_delivery_state(
+    result: &Result<
+        crate::im::channel_send::SendProgress,
+        (crate::im::channel_send::SendProgress, String),
+    >,
+) -> DeliveryState {
+    match result {
+        Ok(p) if p.accepted > 0 => DeliveryState::Sent,
+        Ok(_) => DeliveryState::Unknown,
+        Err((p, _)) if p.accepted > 0 => DeliveryState::Partial,
+        Err((_, error)) if crate::im::channel_send::failure_status(error) == "failed" => {
+            DeliveryState::Failed
+        }
+        Err(_) => DeliveryState::Unknown,
+    }
+}
+
+pub(crate) fn receipt_key(
+    target: &crate::im::channel_messaging::ChannelTarget,
+    text: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(target).expect("string fields serialize");
+    format!(
+        "{:x}:{:x}",
+        Sha256::digest(text.trim()),
+        Sha256::digest(data)
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationDelivery {
@@ -410,6 +452,8 @@ pub struct NotificationDelivery {
     pub prepared_text: Option<String>,
     pub message_ids: Vec<String>,
     pub accepted_parts: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) explicit_sends: Vec<ExplicitTextReceipt>,
     pub error: Option<String>,
     pub retry_at: Option<i64>,
 }
@@ -466,6 +510,15 @@ pub fn record_event(
     task: &mut Task,
     transition: Option<&StatusTransition>,
     execution: Option<(&str, Option<&str>)>,
+) -> Option<NotificationDelivery> {
+    record_execution_event(task, transition, execution, Vec::new())
+}
+
+pub(crate) fn record_execution_event(
+    task: &mut Task,
+    transition: Option<&StatusTransition>,
+    execution: Option<(&str, Option<&str>)>,
+    explicit_sends: Vec<ExplicitTextReceipt>,
 ) -> Option<NotificationDelivery> {
     if task.deleted {
         return None;
@@ -550,6 +603,13 @@ pub fn record_event(
             transition.map(|t| t.to.as_str()).unwrap_or("状态更新")
         }
     );
+    // Only the final result can be relayed. Don't copy progress receipts to disk.
+    let mut explicit_sends = explicit_sends;
+    if !explicit_sends.is_empty() {
+        use sha2::{Digest, Sha256};
+        let prefix = format!("{:x}:", Sha256::digest(result.trim()));
+        explicit_sends.retain(|r| r.key.starts_with(&prefix));
+    }
     let mut delivery = NotificationDelivery {
         id: Uuid::new_v4().to_string(),
         events: events.clone(),
@@ -569,6 +629,7 @@ pub fn record_event(
         prepared_text: None,
         message_ids: Vec::new(),
         accepted_parts: 0,
+        explicit_sends,
         error: None,
         retry_at: None,
     };
@@ -592,6 +653,7 @@ pub fn record_event(
         let target = crate::im::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path);
         primary.primary_workspace_id = Some(target.as_ref().map_or_else(|| task.workspace_id.clone(), |(project, _)| project.clone()));
         primary.policy.im = Some(NotificationTarget::Off);
+        primary.explicit_sends.clear();
         primary.policy.error = None;
         primary.agent_id = target.map(|(_, agent)| agent.id);
         if primary.agent_id.is_none() {
@@ -814,7 +876,7 @@ impl TaskStore {
             match action {
                 "cancel" if !matches!(d.state, DeliveryState::Sending | DeliveryState::Sent | DeliveryState::HandedOff) => { d.state = DeliveryState::Cancelled; d.attempt_id = None; }
                 "retry" if matches!(d.state, DeliveryState::Failed | DeliveryState::Waiting | DeliveryState::Suppressed) && (d.attempt_id.is_none() || d.state == DeliveryState::Suppressed) => { d.state = DeliveryState::Waiting; d.attempt_id = None; d.prepared_text = None; d.error = None; d.retry_at = None; }
-                "resend" if matches!(d.state, DeliveryState::Unknown | DeliveryState::Partial) => { d.state = DeliveryState::Waiting; d.prepared_text = None; d.attempt_id = None; d.error = None; d.retry_at = None; d.paired_delivery_id = None; }
+                "resend" if matches!(d.state, DeliveryState::Unknown | DeliveryState::Partial) => { d.state = DeliveryState::Waiting; d.prepared_text = None; d.attempt_id = None; d.error = None; d.retry_at = None; d.paired_delivery_id = None; d.explicit_sends.clear(); }
                 _ => return Err("This notification cannot perform that action; unknown/partial delivery requires explicit resend (may duplicate)".into()),
             }
             Ok(())

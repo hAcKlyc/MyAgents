@@ -124,6 +124,14 @@ struct MessageInput {
 pub(super) struct SendRequest {
     sidecar_id: String,
     request: MessageInput,
+    task_turn: Option<TaskTurn>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TaskTurn {
+    task_id: String,
+    queue_id: String,
 }
 
 fn valid_identity(value: &str) -> bool {
@@ -317,6 +325,8 @@ pub(super) async fn send_channel_message_handler(
     headers: HeaderMap,
     Json(request): Json<SendRequest>,
 ) -> Json<Value> {
+    // Only host-issued receipts can settle an identical scheduled report.
+    // CLI payloads cannot claim either the turn identity or a send result.
     let result = execute(&headers, request).await.unwrap_or_else(
         |error| json!({"status":"failed","connection":null,"target":null,"items":[],"error":error}),
     );
@@ -325,6 +335,11 @@ pub(super) async fn send_channel_message_handler(
 
 async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, String> {
     let source = caller(headers, &request.sidecar_id)?;
+    let turn = request
+        .task_turn
+        .as_ref()
+        .map(|task| (task, source.product_session_id.as_str()));
+    let input = request.request;
     let scope = resolve_scope(
         get_agents(),
         get_im_bots(),
@@ -334,9 +349,8 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
     )
     .await?;
     if scope.primary_bindings.is_some() {
-        return send_primary_message(&scope, request.request, &source.workspace_path).await;
+        return send_primary_message(&scope, input, &source.workspace_path, turn).await;
     }
-    let input = request.request;
     let explicit = input.target.is_some();
     let intent = explicit || input.context.is_some();
     let missing_id = input.target.as_ref().is_none_or(|t| t.id.trim().is_empty());
@@ -427,7 +441,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
                 channel,
                 im::channel_handoff::HandoffRequest {
                     conversation: resolved.ok_or("Explicit target required")?,
-                    source_session: source.product_session_id,
+                    source_session: source.product_session_id.clone(),
                     source_world,
                     text: text.ok_or("text required")?,
                     context: context.ok_or("context required")?,
@@ -442,6 +456,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
         &target,
         text.as_deref(),
         attachments,
+        turn,
     )
     .await)
 }
@@ -450,6 +465,7 @@ async fn send_primary_message(
     scope: &ResolvedChannelScope,
     input: MessageInput,
     workspace: &std::path::Path,
+    turn: Option<(&TaskTurn, &str)>,
 ) -> Result<Value, String> {
     let text = input.text.as_deref().filter(|text| !text.trim().is_empty());
     validate_direct_content(text, input.attachments.as_deref().unwrap_or_default())?;
@@ -504,7 +520,7 @@ async fn send_primary_message(
             .live_adapters
             .get(&target.channel_id)
             .ok_or("Channel is offline.")?;
-        Ok::<_, String>(send_direct(adapter, channel, target, text, attachments.clone()).await)
+        Ok::<_, String>(send_direct(adapter, channel, target, text, attachments.clone(), turn).await)
     }))
     .await;
     let mut receipts: Vec<_> = targets
@@ -547,6 +563,7 @@ async fn send_direct(
     target: &ChannelTarget,
     text: Option<&str>,
     attachments: Vec<PreparedAttachment>,
+    turn: Option<(&TaskTurn, &str)>,
 ) -> Value {
     let transport = transport_target(&channel.platform, target);
     let total = usize::from(text.is_some()) + attachments.len();
@@ -554,7 +571,40 @@ async fn send_direct(
     let mut stopped = false;
     let mut accepted = 0;
     if let Some(text) = text {
-        match send_text(adapter, target, &transport, text, None).await {
+        // Reserve each actual destination before the first platform request.
+        // A CLI timeout or a slow sibling of a broadcast can otherwise let Task
+        // settlement send the very same report again.
+        use crate::task::notification::{receipt_key, DeliveryState, ExplicitTextReceipt};
+        let pending = if let Some((task, session)) = turn {
+            let receipt = ExplicitTextReceipt {
+                key: receipt_key(target, text),
+                state: DeliveryState::Unknown,
+                ids: vec![],
+                accepted: 0,
+            };
+            if !crate::task_scheduler::get_task_scheduler()
+                .record_explicit_task_send(&task.task_id, &task.queue_id, session, receipt.clone())
+                .await
+            {
+                return json!({"status":"failed","target":target,"items":[],"error":"Task execution has already ended"});
+            }
+            Some((task, session, receipt))
+        } else {
+            None
+        };
+        let result = send_text(adapter, target, &transport, text, None).await;
+        if let Some((task, session, mut receipt)) = pending {
+            let progress = match &result {
+                Ok(p) | Err((p, _)) => p,
+            };
+            receipt.state = crate::task::notification::text_delivery_state(&result);
+            receipt.accepted = progress.accepted;
+            receipt.ids.clone_from(&progress.ids);
+            crate::task_scheduler::get_task_scheduler()
+                .record_explicit_task_send(&task.task_id, &task.queue_id, session, receipt)
+                .await;
+        }
+        match result {
             Ok(progress) => {
                 accepted += progress.accepted;
                 items.push(
@@ -717,7 +767,7 @@ mod tests {
         let path = dir.path().join("fixture.png");
         std::fs::write(&path, b"image").unwrap();
         let mut input = json!({"attachments":[{"path":path}]});
-        let run = |v| send_primary_message(&scope, serde_json::from_value(v).unwrap(), dir.path());
+        let run = |v| send_primary_message(&scope, serde_json::from_value(v).unwrap(), dir.path(), None);
         let result = run(input.clone()).await.unwrap();
         assert_eq!(result["status"], "partial");
         assert_eq!(result["delivered"][0]["target"]["id"], "online");

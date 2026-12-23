@@ -43,6 +43,8 @@ struct ActiveTaskExecution {
     usage_at_admission: Option<u32>,
     admitted: bool,
     notification_policy: Option<(String, crate::task::NotificationConfig)>,
+    // None closes the execution to new platform sends at settlement.
+    explicit_sends: Option<Vec<crate::task::notification::ExplicitTextReceipt>>,
     queue_id: String,
     canceled: bool,
     session_id: Option<String>,
@@ -1362,10 +1364,36 @@ impl TaskSchedulerController {
         Ok(true)
     }
 
-    /// Publish the concrete Session currently used by a local managed Task
-    /// batch. Exact queue authority gates the write, so a stop that wins first
-    /// prevents later Session dispatch; once published, `/task/stop` can target
-    /// the active SessionEngine turn.
+    /// A receipt may arrive after stop or a new execution of the same task.
+    pub(crate) async fn record_explicit_task_send(
+        &self,
+        task_id: &str,
+        queue: &str,
+        session: &str,
+        receipt: crate::task::notification::ExplicitTextReceipt,
+    ) -> bool {
+        use crate::task::notification::DeliveryState;
+        let mut active = self.executions.write().await;
+        let Some(turn) = active.get_mut(task_id).filter(|turn| {
+            !turn.canceled && turn.queue_id == queue && turn.session_id.as_deref() == Some(session)
+        }) else {
+            return false;
+        };
+        let Some(receipts) = turn.explicit_sends.as_mut() else {
+            return false;
+        };
+        if let Some(old) = receipts.iter_mut().find(|r| r.key == receipt.key) {
+            if !matches!(old.state, DeliveryState::Sent | DeliveryState::Partial)
+                || receipt.state == DeliveryState::Sent
+            {
+                *old = receipt;
+            }
+        } else {
+            receipts.push(receipt);
+        }
+        true
+    }
+
     pub(crate) async fn notification_policy_for_execution(&self, task_id: &str, queue_id: &str, session: &str) -> Result<(String, crate::task::NotificationConfig), String> {
         let active = self.executions.read().await;
         let execution = active.get(task_id).filter(|e| !e.canceled && e.queue_id == queue_id && e.session_id.as_deref() == Some(session)).ok_or("Task notification source execution is stale")?;
@@ -1421,6 +1449,7 @@ async fn claim_execution(executions: &ActiveExecutions, task_id: &str) -> Result
             scheduled: false,
             usage_at_admission: None,
             admitted: false,
+            explicit_sends: Some(Vec::new()),
             notification_policy: None,
             queue_id: queue_id.clone(),
             canceled: false,
@@ -1453,6 +1482,7 @@ async fn claim_execution_if_open(
             scheduled: false,
             usage_at_admission: None,
             admitted: false,
+            explicit_sends: Some(Vec::new()),
             notification_policy: None,
             queue_id: queue_id.clone(),
             canceled: false,
@@ -1486,6 +1516,7 @@ async fn claim_detector_invocation(
             scheduled: false,
             usage_at_admission: None,
             admitted: false,
+            explicit_sends: Some(Vec::new()),
             notification_policy: None,
             queue_id: queue_id.clone(),
             canceled: false,
@@ -1526,6 +1557,7 @@ async fn claim_pending_activation(
             scheduled: false,
             usage_at_admission: None,
             admitted: false,
+            explicit_sends: Some(Vec::new()),
             notification_policy: None,
             queue_id: queue_id.clone(),
             canceled: false,
@@ -3137,7 +3169,7 @@ async fn run_one_claimed(
     // Stop/Rerun waits until history, notifications, and any terminal status
     // transition all belong to this generation before creating the next one.
     let task_control = acquire_task_control(task_id).await;
-    let active = executions.read().await;
+    let mut active = executions.write().await;
     let authorized = active.get(task_id).is_some_and(|execution| {
         execution_authorizes_terminal_settlement(execution, queue_id, termination_unconfirmed)
     });
@@ -3147,6 +3179,11 @@ async fn run_one_claimed(
     if !authorized {
         return Ok(RunDisposition::Stop);
     }
+    // Taking the snapshot also closes admission. A delayed tool request must
+    // not slip between this commit and the later release of the Task claim.
+    let explicit_sends = active.get_mut(task_id)
+        .and_then(|turn| turn.explicit_sends.take()).unwrap_or_default();
+    let active = tokio::sync::RwLockWriteGuard::downgrade(active);
     // Runtime admission, not Detector activation, consumes the durable
     // Activation Event. A pre-admission failure still settles the Task attempt
     // through the shared retry policy, but leaves the outbox entry available
@@ -3178,6 +3215,7 @@ async fn run_one_claimed(
             trigger,
             task.status,
             TaskExecutionSettlement {
+                explicit_sends,
                 admitted,
                 result: if !admitted && task.limit_reason(Utc::now().timestamp_millis()).is_some() {
                     None
@@ -3438,6 +3476,7 @@ async fn settle_interrupted_turn(
             trigger,
             task.status,
             TaskExecutionSettlement {
+                explicit_sends: Vec::new(),
                 admitted: true,
                 success: false,
                 duration_ms: 0,
@@ -4743,6 +4782,7 @@ mod tests {
                 scheduled: false,
                 usage_at_admission: None,
                 admitted: false,
+                explicit_sends: Some(Vec::new()),
                 notification_policy: None,
                 queue_id: "queue-1".to_string(),
                 canceled: false,
@@ -5529,6 +5569,7 @@ mod tests {
                 TaskExecutionTrigger::Scheduled,
                 task.status,
                 TaskExecutionSettlement {
+                    explicit_sends: Vec::new(),
                     admitted: false,
                     result: Some(String::new()),
                     success: false,
@@ -5719,6 +5760,7 @@ mod tests {
                 scheduled: false,
                 usage_at_admission: None,
                 admitted: false,
+                explicit_sends: Some(Vec::new()),
                 notification_policy: Some((
                     "workspace".into(),
                     crate::task::NotificationConfig {
@@ -5743,11 +5785,27 @@ mod tests {
             .unwrap();
         assert_eq!(workspace, "workspace");
         assert!(!policy.desktop); assert_eq!(policy.events, Some(vec![]));
+        use crate::task::notification::{DeliveryState, ExplicitTextReceipt};
+        let mut receipt = ExplicitTextReceipt {
+            key: "same-report".into(), state: DeliveryState::Unknown, ids: vec![], accepted: 0,
+        };
+        assert!(scheduler.record_explicit_task_send("parent", "q1", "B", receipt.clone()).await);
+        assert_eq!(scheduler.executions.read().await["parent"].explicit_sends.as_ref().unwrap()[0].state, DeliveryState::Unknown);
+        receipt.state = DeliveryState::Sent;
+        receipt.accepted = 1;
+        receipt.ids.push("real-platform-id".into());
+        assert!(scheduler.record_explicit_task_send("parent", "q1", "B", receipt.clone()).await);
+        let captured = scheduler.executions.write().await.get_mut("parent").unwrap().explicit_sends.take().unwrap();
+        assert!(!scheduler.record_explicit_task_send("parent", "q1", "B", receipt.clone()).await);
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].ids, vec!["real-platform-id"]);
         for (task, queue, session) in [("other", "q1", "B"), ("parent", "q2", "B"), ("parent", "q1", "A")] {
             assert!(scheduler.notification_policy_for_execution(task, queue, session).await.is_err());
+            assert!(!scheduler.record_explicit_task_send(task, queue, session, receipt.clone()).await);
         }
         scheduler.executions.write().await.get_mut("parent").unwrap().canceled = true;
         assert!(scheduler.notification_policy_for_execution("parent", "q1", "B").await.is_err());
+        assert!(!scheduler.record_explicit_task_send("parent", "q1", "B", receipt).await);
     }
 
 }

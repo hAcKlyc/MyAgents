@@ -160,7 +160,7 @@ IM 与桌面共享「Session 拥有自身快照」策略：`configSnapshotAt` �
 
 `ChannelConfig.messageDeliveryMode` 支持 `auto`（默认）与 `tool_only`，通过配置写入口更新，下一轮生效且不重建 Session。模式在轮次实际开始执行时从 Rust 能力视图读取并冻结（实时追加复用当前轮，排队项在自身轮次开始时冻结），不可凭提示词或全局最近请求推断。
 
-- **规则区分**：自动推送（流式、终态、输入占位、失败提示、桌面镜像、Heartbeat、Goal 待投递）仅在 `auto` 模式发送；显式工具调用与必要控制流（管理命令、权限审批、必答提问）在两种模式下均放行（仍须过权限与目标校验）。`tool_only` 仍正常结束请求流、消费 Heartbeat 待发快照与 Goal outbox，不把执行失败改写为成功。
+- **规则区分**：自动推送（流式、终态、输入占位、失败提示、桌面镜像、Heartbeat、Goal 待投递）仅在 `auto` 模式发送；显式工具调用、用户明确指定的同会话 Task IM 结果回报与必要控制流（管理命令、权限审批、必答提问）在两种模式下均放行（仍须过权限与目标校验）。`tool_only` 仍正常结束请求流、消费 Heartbeat 待发快照与 Goal outbox，不把执行失败改写为成功。
 - **显式发送工具（`myagents im send-message`）**：统一走 Node handler → Rust Management API。Rust 校验调用 Sidecar 代次，按精确在线绑定（离线才读持久绑定）解析默认目标（有歧义即拒绝）；高级 `target` 仅限本 Agent 渠道且已绑定会话不可借 `channelId` 跨连接切换；无绑定会话仅经 `Project.agentId` 找所属 Agent，不凭工作目录反查认领其他 Agent 的 Bot。钉钉显式文本走单次 `send_text_message`（不误用流式开流接口），因无上传能力，`mediaTypes` 为空，混合媒体请求在发送前直接拒绝。附件先过工作区/临时目录规范路径、类型与体积校验；当前会话顺序发送、遇错即停；跨会话先导入目标工作区副本再交给目标 Session，不直接外发。工具能力与 Runtime 生命周期见 [自定义工具指南](sdk_custom_tools_guide.md#统一渠道消息工具)。
 
 ### 5.4 跨会话发送与协议身份归一化
@@ -225,9 +225,10 @@ OpenClaw 第三方渠道运行在独立 Node 进程中，绝不加载进 Rust �
 
 ### 9.2 Task 通知
 
-Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持久化待发记录并由 `src-tauri/src/im/task_notification.rs` 经 Inbox / `SessionEngine` 转述（状态机与重试策略见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)）：
+Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持久化待发记录并由 `src-tauri/src/im/task_notification.rs` 按目标选择直接发送或经 Inbox / `SessionEngine` 转述（状态机与重试策略见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)）：
 
 - **稳定地址解析**：自动回报使用 `ConversationRef { channelId, sessionKey }`。固定渠道的 `recent-private` 仅在该连接内选私聊，Agent 范围允许跨连接并复用 §9.1 的最近私聊规则（均不经 Heartbeat 队列）。首次解析后由 `TaskStore` 锁定聊天地址与连接归属：目标离线时等待，归属变化时失败，不改投其他联系人。
+- **同会话结果**。执行 Session 与目标相同时，渠道在绑定校验后直接发送 Task 结果，不广播给其他绑定，不再发起 Inbox 自我转述。工具发送模式仅放行显式配置的回报。既有显式发送回执按执行轮、准确目标和正文匹配，单独的进度更新不影响结果通知。
 - **交接与版本校验**：交接前在 `ChannelOwner` 的 `per-peer fence` 内准备目标 Session 并复用 Inbox 租约；排队与执行前按同一投递授权核对当前配置、Router 与主对话 `PrimaryPeerSessions`（回调复检期间不重取交接方 `per-peer fence`）。换绑使旧队列项失效并由通知作业重新解析同一聊天；`auto` / `tool_only` 均允许交接输入，仅控制外发方式。
 - **绑定文件版本一致性**：Task 与个人 Heartbeat 的最终 Rust 授权附带本地绑定文件版本，Sidecar 入队前比对版本；DSH 准备完原生输入后按 §4.3 文件锁序核对版本并写恢复日志（Rust 授权调用在文件锁外，Native RPC 在提交后发出）。Task 遇未确认原生回执一律按 `unknown` 结束，即便进程随后停止。
 

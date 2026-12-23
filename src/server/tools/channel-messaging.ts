@@ -41,6 +41,7 @@ export function channelPromptOptionsFromScope(scope?: Record<string, unknown> | 
 export async function sendChannelMessage(
   input: unknown,
   workspacePath: string,
+  taskTurn?: { taskId: string; queueId: string },
 ): Promise<ChannelMessageResult> {
   try {
     const parsed = channelMessageSchema.safeParse(input);
@@ -65,6 +66,7 @@ export async function sendChannelMessage(
     const response = await managementApi("/api/im/send-message", "POST", {
       sidecarId,
       request,
+      ...(taskTurn ? { taskTurn } : {}),
     });
     if (response.result) return response.result as ChannelMessageResult;
     return {

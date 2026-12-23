@@ -329,10 +329,116 @@ fn paired_admission(peer: &NotificationDelivery, session_id: &str) -> Option<Del
         // A binding may have changed after a local-only turn. Its receipt
         // does not establish IM handoff or make a second turn safe to run.
         DeliveryState::HandedOff if peer.primary_workspace_id.is_some() => Some(DeliveryState::Unknown),
-        DeliveryState::HandedOff => Some(DeliveryState::HandedOff),
+        DeliveryState::Sent | DeliveryState::HandedOff => Some(DeliveryState::HandedOff),
         DeliveryState::Unknown | DeliveryState::Partial => Some(DeliveryState::Unknown),
         _ => None,
     }
+}
+
+/// Called by the Channel owner only for the exact execution peer. Persist
+/// sending before platform I/O. A crash after this point is never retryable
+/// without an explicit user action, even if the receipt write failed.
+pub(crate) async fn deliver_execution_text<F, Fut>(
+    store: &TaskStore,
+    task_id: &str,
+    delivery: &NotificationDelivery,
+    session_id: &str,
+    target: &crate::im::channel_messaging::ChannelTarget,
+    mode: crate::im::types::ChannelDeliveryMode,
+    send: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<
+        Output = Result<
+            crate::im::channel_send::SendProgress,
+            (crate::im::channel_send::SendProgress, String),
+        >,
+    >,
+{
+    let attempt = delivery
+        .attempt_id
+        .as_deref()
+        .ok_or("Missing notification attempt")?;
+    let claimed = store
+        .mutate_notification(task_id, &delivery.id, Some(attempt), |d| {
+            if d.state != DeliveryState::Waiting
+                || d.primary_workspace_id.is_some()
+                || d.execution_session_id.as_deref() != Some(session_id)
+                || d.target != delivery.target
+                || d.target
+                    .as_ref()
+                    .is_none_or(|a| a.channel_id != target.channel_id)
+                || !matches!(
+                    d.policy.im,
+                    Some(
+                        NotificationTarget::Conversation { .. }
+                            | NotificationTarget::RecentPrivate { .. }
+                    )
+                )
+            {
+                return Err("Notification ownership changed".into());
+            }
+            d.target_session_id = Some(session_id.to_owned());
+            d.retry_at = None;
+            d.error = None;
+            d.accepted_parts = 0;
+            d.message_ids.clear();
+            let key = receipt_key(target, &d.result);
+            if let Some(receipt) = std::mem::take(&mut d.explicit_sends).into_iter().find(|r| {
+                r.key == key
+                    && matches!(
+                        r.state,
+                        DeliveryState::Sent | DeliveryState::Partial | DeliveryState::Unknown
+                    )
+            }) {
+                d.state = receipt.state;
+                d.message_ids = receipt.ids;
+                d.accepted_parts = receipt.accepted;
+            } else if !mode.allows_automatic()
+                && !matches!(d.policy.source.as_deref(), Some("explicit" | "current"))
+            {
+                // An inherited or implicit conversational default cannot authorize
+                // automatic transmission on a tools-only channel.
+                d.state = DeliveryState::Suppressed;
+                d.error =
+                    Some("Tool-only channel requires an explicit task notification target".into());
+            } else if matches!(d.result.trim(), "" | "NO_REPLY" | "<NO_REPLY>") {
+                d.state = DeliveryState::Suppressed;
+            } else {
+                d.state = DeliveryState::Sending;
+            }
+            if d.state != DeliveryState::Sending {
+                d.attempt_id = None;
+            }
+            Ok(())
+        })
+        .await?;
+    if claimed.state != DeliveryState::Sending {
+        return Ok(());
+    }
+
+    let result = send().await;
+    let state = text_delivery_state(&result);
+    let (progress, error) = match result {
+        Ok(progress) if progress.accepted > 0 => (progress, None),
+        Ok(progress) => (progress, Some("No platform acceptance".to_string())),
+        Err((progress, error)) => (progress, Some(error)),
+    };
+    store
+        .mutate_notification(task_id, &delivery.id, Some(attempt), |d| {
+            if d.state != DeliveryState::Sending {
+                return Err("Notification already settled".into());
+            }
+            d.state = state;
+            d.attempt_id = None;
+            d.accepted_parts = progress.accepted;
+            d.message_ids = progress.ids;
+            d.error = error;
+            Ok(())
+        })
+        .await?;
+    Ok(())
 }
 
 pub(crate) async fn deliver_result_to_session(

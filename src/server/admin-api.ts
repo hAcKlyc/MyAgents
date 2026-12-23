@@ -7633,7 +7633,9 @@ export async function handleImChannels(): Promise<AdminResponse> {
 
 export async function handleImSendMessage(payload: unknown): Promise<AdminResponse> {
   const { sendChannelMessage } = await import('./tools/channel-messaging');
-  const result = await sendChannelMessage(payload, getAgentState().agentDir);
+  const turn = getSessionEngine().getCurrentTurnIdentity();
+  const result = await sendChannelMessage(payload, getAgentState().agentDir,
+    turn?.owner.kind === 'task' ? { taskId: turn.owner.id, queueId: turn.queueId } : undefined);
   return { success: result.status === 'sent' || result.status === 'accepted', data: result, ...(result.error ? { error: result.error } : {}) };
 }
 

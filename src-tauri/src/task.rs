@@ -171,6 +171,7 @@ pub struct TaskLastExecution {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaskExecutionSettlement {
+    pub explicit_sends: Vec<notification::ExplicitTextReceipt>,
     pub admitted: bool,
     /// None when a separate status transition already owns the notification.
     pub result: Option<String>,
@@ -4568,7 +4569,7 @@ impl TaskStore {
         let result_session = updated.last_execution.as_ref().and_then(|e| e.session_id.clone());
         let execution_notice = settlement.result.as_deref().map(|text| (text, result_session.as_deref()));
         let notification_event = if transition.is_some() || execution_notice.is_some() {
-            notification::record_event(&mut updated, transition.as_ref(), execution_notice)
+            notification::record_execution_event(&mut updated, transition.as_ref(), execution_notice, settlement.explicit_sends)
         } else {
             None
         };
@@ -6494,6 +6495,7 @@ mod tests {
 
     fn successful_settlement() -> TaskExecutionSettlement {
         TaskExecutionSettlement {
+            explicit_sends: Vec::new(),
             admitted: true,
             result: Some(String::new()),
             success: true,
@@ -7151,6 +7153,7 @@ mod tests {
                     TaskExecutionTrigger::Scheduled,
                     current.status,
                     TaskExecutionSettlement {
+                        explicit_sends: Vec::new(),
                         admitted: true,
                         result: Some(String::new()),
                         success: false,
@@ -9935,6 +9938,165 @@ mod tests {
         assert!(rebuilt.mutate_notification(&created.id, &d.id, Some(attempt), |_| Ok(())).await.is_err());
         rebuilt.operate_notification(&created.id, &d.id, "cancel").await.unwrap();
         assert_eq!(rebuilt.get(&created.id).await.unwrap().execution_count, 1);
+    }
+
+    #[tokio::test]
+    async fn notification_same_session_sends_once_and_persists_the_platform_receipt() {
+        use crate::im::{
+            channel_messaging::ChannelTarget, channel_send::SendProgress,
+            types::ChannelDeliveryMode,
+        };
+        use notification::{ConversationRef, DeliveryState, NotificationTarget};
+        use notification_worker::deliver_execution_text;
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut task = store.create_direct(sample_direct_input(&ws)).await.unwrap();
+        let target = ChannelTarget {
+            channel_id: "channel".into(),
+            target_type: "user".into(),
+            id_type: "open_id".into(),
+            id: "recipient".into(),
+        };
+        for (case, expected) in [
+            ("current", DeliveryState::Sent),
+            ("auto", DeliveryState::Sent),
+            ("implicit", DeliveryState::Suppressed),
+            ("partial", DeliveryState::Partial),
+            ("unknown", DeliveryState::Unknown),
+            ("refused", DeliveryState::Failed),
+            ("already-sent", DeliveryState::Sent),
+            ("other-peer", DeliveryState::Sent),
+            ("still-sending", DeliveryState::Unknown),
+        ] {
+            let address = ConversationRef {
+                channel_id: "channel".into(),
+                session_key: "private:peer".into(),
+            };
+            task.notification = Some(NotificationConfig {
+                desktop: false,
+                im: Some(NotificationTarget::Conversation {
+                    address: address.clone(),
+                }),
+                source: Some(
+                    if case == "implicit" {
+                        "conversation"
+                    } else {
+                        "current"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            });
+            let mut other = target.clone();
+            if case == "other-peer" {
+                other.id = "someone-else".into();
+            }
+            let text = if matches!(case, "already-sent" | "other-peer" | "still-sending") {
+                "report"
+            } else {
+                "progress"
+            };
+            let pending = case == "still-sending";
+            let receipts = vec![notification::ExplicitTextReceipt {
+                key: notification::receipt_key(&other, text),
+                state: if pending {
+                    DeliveryState::Unknown
+                } else {
+                    DeliveryState::Sent
+                },
+                ids: if pending {
+                    vec![]
+                } else {
+                    vec!["manual".into()]
+                },
+                accepted: usize::from(!pending),
+            }];
+            notification::record_execution_event(
+                &mut task,
+                None,
+                Some(("report", Some("session"))),
+                receipts,
+            )
+            .unwrap();
+            let d = task.notification_deliveries.last_mut().unwrap();
+            d.target = Some(address);
+            let delivery_id = d.id.clone();
+            TaskStore::persist_locked(
+                &store.jsonl_path,
+                &HashMap::from([(task.id.clone(), task.clone())]),
+            )
+            .unwrap();
+            let store = TaskStore::new(dir.path().join("data"));
+            // Loading clears stale waiting attempts. Claim only after recovery,
+            // just as the worker would on the next scan.
+            let delivery = store
+                .mutate_notification(&task.id, &delivery_id, None, |d| {
+                    d.attempt_id = Some("attempt".into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mode = if case == "auto" {
+                ChannelDeliveryMode::Auto
+            } else {
+                ChannelDeliveryMode::ToolOnly
+            };
+            let send = || async {
+                assert!(!matches!(
+                    case,
+                    "implicit" | "already-sent" | "still-sending"
+                ));
+                let current = store.get(&task.id).await.unwrap();
+                assert_eq!(
+                    current.notification_deliveries.last().unwrap().state,
+                    DeliveryState::Sending
+                );
+                let progress = SendProgress {
+                    accepted: 1,
+                    ids: vec!["platform".into()],
+                };
+                match case {
+                    "partial" => Err((progress, "connection lost".into())),
+                    "unknown" => Err((SendProgress::default(), "timeout".into())),
+                    "refused" => Err((SendProgress::default(), "Feishu API error code 42".into())),
+                    _ => Ok(progress),
+                }
+            };
+            assert!(deliver_execution_text(
+                &store, &task.id, &delivery, "wrong", &target, mode, send
+            )
+            .await
+            .is_err());
+            deliver_execution_text(&store, &task.id, &delivery, "session", &target, mode, send)
+                .await
+                .unwrap();
+            assert!(deliver_execution_text(
+                &store, &task.id, &delivery, "session", &target, mode, send
+            )
+            .await
+            .is_err());
+            let reloaded = TaskStore::new(dir.path().join("data"))
+                .get(&task.id)
+                .await
+                .unwrap();
+            let settled = reloaded.notification_deliveries.last().unwrap();
+            assert_eq!(settled.state, expected, "{case}");
+            if matches!(expected, DeliveryState::Sent | DeliveryState::Partial) {
+                assert_eq!(
+                    settled.message_ids,
+                    vec![if case == "already-sent" {
+                        "manual"
+                    } else {
+                        "platform"
+                    }]
+                );
+                assert_eq!(settled.accepted_parts, 1);
+            }
+            task = reloaded;
+        }
     }
 
     #[tokio::test]

@@ -151,7 +151,8 @@ Rust `task::notification` 统一管理通知策略与持久化投递记录：
 | `recent-private(scope=agent)` | 在指定 Agent 的多个 Channel 中选取最近私聊 |
 
 - **投递持久化与状态机**：命中订阅的 IM / 主对话 / 策略错误意图在同一 `TaskStore` 事务写入 `notificationDeliveries`（受条目数与体积上限约束），由后台 `notification_worker` 独立恢复，不影响 Task 执行重试；桌面通知即时发出不持久重放。主对话与 IM 共用同一事件并分别记录反馈（同一目标 Session 共用一次接纳；投往其他 Session 的仅主对话通知关闭该轮 IM 镜像）。
-- **尝试、回执与恢复**：每条投递有稳定 `deliveryId`，每次尝试有独立 `attemptId`（同时作为 `queueId`）。`admitTaskNotification` 经 Inbox 与 `SessionEngine` 接纳，收到精确 `dispatchAcceptance` 后记录 `handed-off`（仅表示目标 Session 已接收，外发方式由目标本轮 `auto / tool_only` 决定；若执行 Session 即目标则复用结果、纯状态仅补历史）。排队后若渠道换绑则重解析既定目标；重启后状态不明的旧准备/发送转为 `unknown`，`unknown / partial` 均不自动重试，仅用户显式 `resend` 才重发；删除 Task 同事务取消未交接记录，停止/重跑/归档不取消已交接通知。
+- **同会话 IM 回报**。当任务在通知目标会话中执行时，由渠道直接发送已结算的执行结果，无需额外模型轮次。仅投固定的聊天地址。显式指定的通知（含 `current`）在 `tool_only` 下有效，隐式默认值、继承和无来源的旧配置不能绕过限制。相同执行、目标和正文已有显式发送回执时复用回执，进度消息不抵消最终结果。发送前先持久化 `sending`，按平台回执记录状态和消息 ID。结果不明或部分送达不自动重发。
+- **尝试、回执与恢复**：每条投递有稳定 `deliveryId`，每次尝试有独立 `attemptId`（同时作为 `queueId`）。`admitTaskNotification` 经 Inbox 与 `SessionEngine` 接纳，收到精确 `dispatchAcceptance` 后记录 `handed-off`（仅表示目标 Session 已接收，外发方式由目标本轮 `auto / tool_only` 决定；同会话的纯状态仅补历史）。排队后若渠道换绑则重解析既定目标；重启后状态不明的旧准备/发送转为 `unknown`，`unknown / partial` 均不自动重试，仅用户显式 `resend` 才重发；删除 Task 同事务取消未交接记录，停止/重跑/归档不取消已交接通知。
 
 ## 8. Goal 边界
 
