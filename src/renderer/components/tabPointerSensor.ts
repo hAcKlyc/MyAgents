@@ -42,8 +42,6 @@ export function trackTabPointer(
 ) {
   const { pointerId, clientX: startX, clientY: startY } = press;
   const capture = { signal, capture: true };
-  // Some native WebKit input sources report buttons=0 even on pointerdown.
-  // In that case only an active capture can justify lifting the tab.
   let sawPrimary = isPrimaryPointerButtonPressed(press.buttons);
   let x = startX;
   let bounds: DOMRect | undefined;
@@ -93,8 +91,8 @@ export function trackTabPointer(
   const cancel = (event: PointerEvent) => {
     if (event.pointerId === pointerId) finish(false);
   };
-  // A fresh primary press supersedes a missing release. Only pointerup
-  // commits a new position; compatibility events must never initiate a drop.
+  // A fresh primary press supersedes a missing release. A late mouseup or
+  // click can cancel a stale gesture but must never supply a drop position.
   window.addEventListener('pointerdown', event => {
     if (event.isPrimary && event.button === 0 && event.pointerType === press.pointerType) finish(false);
   }, capture);
@@ -106,16 +104,21 @@ export function trackTabPointer(
     };
     window.addEventListener('mouseup', endClick, capture);
     window.addEventListener('click', endClick, capture);
+    if (press.buttons === 0) {
+      // On macOS WebKit the button mask can be zero for both a trackpad tap
+      // and a native drag. Capture only routes events. In this one case the
+      // companion mousemove still identifies a left drag (which=1) vs hover.
+      window.addEventListener('mousemove', event => {
+        if (sawPrimary || event.target !== item) return;
+        if (!item.hasPointerCapture?.(pointerId)) return finish(false);
+        if (event.which !== 1 || event.buttons !== 0) return drop();
+        move(event);
+      }, capture);
+    }
   }
   item.addEventListener('lostpointercapture', cancel, { signal });
   window.addEventListener('pointercancel', cancel, capture);
-  window.addEventListener('pointermove', event => {
-    if (event.pointerId !== pointerId) return;
-    // WebKit can deliver a final move after release. Never promote that move
-    // into a new drag or use its coordinates as a drop position.
-    if (isPrimaryPointerButtonPressed(event.buttons)) sawPrimary = true;
-    else if (sawPrimary || event.buttons !== 0) return drop();
-    else if (!item.hasPointerCapture?.(pointerId)) return finish(false);
+  function move(event: MouseEvent) {
     x = event.clientX;
     if (!bounds) {
       const intent = getTabPointerDragDecision({ x: x - startX, y: event.clientY - startY });
@@ -126,6 +129,16 @@ export function trackTabPointer(
       track.addEventListener('scroll', schedule, { signal });
     }
     schedule();
+  }
+  window.addEventListener('pointermove', event => {
+    if (event.pointerId !== pointerId) return;
+    // WebKit can deliver a final move after release. Never promote that move
+    // into a new drag or use its coordinates as a drop position.
+    if (isPrimaryPointerButtonPressed(event.buttons)) sawPrimary = true;
+    else if (sawPrimary || event.buttons !== 0) return drop();
+    else if (!item.hasPointerCapture?.(pointerId)) return finish(false);
+    else if (press.pointerType === 'mouse') return;
+    move(event);
   }, capture);
   window.addEventListener('pointerup', event => {
     if (event.pointerId !== pointerId) return;

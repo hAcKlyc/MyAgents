@@ -16,6 +16,15 @@ function pointer(target: Element | Document, type: string, x: number, init: Poin
   fireEvent(target, event);
 }
 
+// In macOS WebKit a native left drag and a hover can both have buttons=0.
+// Only the compatibility mousemove distinguishes the two in that case.
+function webKitMove(target: Element, x: number, which: number) {
+  pointer(target, 'pointermove', x, { buttons: 0 });
+  const event = new MouseEvent('mousemove', { bubbles: true, clientX: x, buttons: 0 });
+  Object.defineProperty(event, 'which', { value: which });
+  fireEvent(target, event);
+}
+
 function setup() {
   const tabs: Tab[] = ['a', 'b', 'c'].map(id => ({ id, title: id, view: 'launcher' }));
   const props = {
@@ -68,20 +77,65 @@ describe('horizontal tab reorder', () => {
     expect(first.style.transform).toBe('');
   });
 
-  it('tracks captured native drags when even the initial press reports zero buttons', () => {
+  it.each(['hover', 'pointer only'])('keeps a tap a selection when release arrives after horizontal movement (%s)', mode => {
+    const { second, props, rerender, track, reorder } = setup();
+    pointer(second, 'pointerdown', 120, { buttons: 0 });
+    fireEvent.mouseDown(second, { buttons: 0 });
+    expect(props.onSelectTab).toHaveBeenCalledExactlyOnceWith('b');
+    rerender(<TabBar {...props} activeTabId="b" />);
+    // A captured tap can be followed by hover until the next click or blur,
+    // with no pointerup at all. Release it on the first pixel of hover.
+    for (const x of [121, 131, 144, 245]) {
+      if (mode === 'hover') webKitMove(second, x, 0);
+      else pointer(second, 'pointermove', x, { buttons: 0 });
+      paint();
+      expect(track).not.toHaveAttribute('data-reordering');
+      expect(second.style.transform).toBe('');
+      if (mode === 'hover') expect(second.hasPointerCapture(1)).toBe(false);
+    }
+    pointer(second, 'pointerup', 245);
+    expect(reorder).not.toHaveBeenCalled();
+    expect(second.hasPointerCapture(1)).toBe(false);
+  });
+
+  it('tracks confirmed native drags when even the initial press reports zero buttons', () => {
     const { first, reorder } = setup();
     pointer(first, 'pointerdown', 10, { buttons: 0 });
-    pointer(document, 'pointermove', 102, { buttons: 0 });
+    webKitMove(first, 102, 1);
     paint();
     expect(first).toHaveAttribute('data-dragging');
     expect(reorder).not.toHaveBeenCalled();
     pointer(document, 'pointerup', 112);
     expect(reorder).toHaveBeenCalledExactlyOnceWith('a', 'b');
     pointer(first, 'pointerdown', 10, { buttons: 0 });
-    pointer(document, 'pointermove', 208, { buttons: 0 });
+    webKitMove(first, 208, 1);
     pointer(first, 'lostpointercapture', 208, { buttons: 0 });
     pointer(document, 'pointerup', 208);
     expect(reorder).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends a native drag at its last held position when hover precedes release', () => {
+    const { first, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    webKitMove(first, 110, 1);
+    webKitMove(first, 225, 0);
+    paint();
+    expect(first).not.toHaveAttribute('data-dragging');
+    expect(first.hasPointerCapture(1)).toBe(false);
+    pointer(first, 'pointerup', 225);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('a', 'b');
+  });
+
+  it('prefers a real primary mask once available after a zero-button press', () => {
+    const { first, reorder } = setup();
+    pointer(first, 'pointerdown', 10, { buttons: 0 });
+    pointer(first, 'pointermove', 110);
+    fireEvent.mouseMove(first, { clientX: 110, buttons: 1 });
+    paint();
+    expect(first).toHaveAttribute('data-dragging');
+    webKitMove(first, 225, 1);
+    pointer(first, 'pointerup', 225);
+    expect(reorder).toHaveBeenCalledExactlyOnceWith('a', 'b');
   });
 
   it.each(['mouseup', 'click'])('ends an all-zero press on %s without waiting for a late pointerup', type => {
@@ -112,7 +166,7 @@ describe('horizontal tab reorder', () => {
     const { first, reorder } = setup();
     pointer(first, 'pointerdown', 10, { buttons: 0 });
     first.releasePointerCapture(1);
-    pointer(document, 'pointermove', 128, { buttons: 0 });
+    webKitMove(first, 128, 1);
     pointer(document, 'pointerup', 128);
     expect(reorder).not.toHaveBeenCalled();
   });
@@ -120,7 +174,7 @@ describe('horizontal tab reorder', () => {
   it('clears a lifted preview on mouseup without committing a late pointerup', () => {
     const { first, track, reorder } = setup();
     pointer(first, 'pointerdown', 10, { buttons: 0 });
-    pointer(document, 'pointermove', 110, { buttons: 0 });
+    webKitMove(first, 110, 1);
     paint();
     expect(first).toHaveAttribute('data-dragging');
     fireEvent.mouseUp(document);
