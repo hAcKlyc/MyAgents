@@ -2593,7 +2593,9 @@ function SessionRow({
   const { t: tLauncher, i18n } = useTranslation('launcher');
   const locale = isSupportedLocale(i18n.language) ? i18n.language : 'zh-CN';
   const [menuOpen, setMenuOpen] = useState(false);
-  const displayTitle = primary ? tLauncher('workspaceCard.mainChat') : getSessionDisplayText(session);
+  const displayTitle = primary && !(session.titleSource === 'user' && session.title?.trim())
+    ? tLauncher('workspaceCard.mainChat')
+    : getSessionDisplayText(session);
   const { t } = useTranslation('app');
   const status = activity?.status;
   const unread = !active && activity?.hasUnread;

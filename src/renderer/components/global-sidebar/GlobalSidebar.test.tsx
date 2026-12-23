@@ -1184,7 +1184,7 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.projects = [{ id: 'a', agentId: 'a', name: 'Mino', path: '/work/a' }];
     mocks.config.agents = [{ id: 'a', enabled: true, primarySessionId: 'initial' }];
     mocks.taskData.sessions = [
-      { id: 'initial', projectId: 'a', title: 'First conversation', lastTurnPreview: 'First response', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
+      { id: 'initial', projectId: 'a', title: 'First conversation', titleSource: 'user', lastTurnPreview: 'First response', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
       { id: 'other', projectId: 'a', title: 'Other conversation', createdAt: '2026-12-02', lastActiveAt: '2026-12-03', pinnedAt: '2026-12-04' },
     ];
     const { rerender } = renderSidebar();
@@ -1192,7 +1192,7 @@ describe('GlobalSidebar rail flyout', () => {
     fireEvent.click(within(card).getByRole('button', { expanded: false }));
     act(() => vi.advanceTimersByTime(16));
     const titles = () => [...document.querySelectorAll('[data-global-sidebar-session-title]')].map(node => node.textContent);
-    expect(titles()).toEqual(['主对话', 'Other conversation']);
+    expect(titles()).toEqual(['First conversation', 'Other conversation']);
     mocks.config.agents = [{ id: 'a', enabled: true, primarySessionId: 'replacement' }];
     mocks.taskData.sessions = [...mocks.taskData.sessions, { id: 'replacement', projectId: 'a', title: 'New Chat', createdAt: '2026-12-06' }];
     rerender(sidebar());
