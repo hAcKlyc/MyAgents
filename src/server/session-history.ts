@@ -23,11 +23,11 @@ import { sessionBelongsToWorkspace } from './utils/session-workspace-directories
 type Authority = {
   owner: string;
   scope: string;
-  delegation?: string;
   current?: string;
   executing?: boolean;
   remote?: boolean;
 };
+type LocalAuthority = Authority & { delegation: string; taskScope: string };
 type Response = Record<string, unknown>;
 type Search = (HistorySearch | { cursor: string }) & { agentId?: string; sessionId?: string };
 const unavailable = { success: false, code: 'SESSION_NOT_FOUND', error: 'Session not available.' };
@@ -148,9 +148,11 @@ export function historyDispatchGuard(id: string, incoming?: string, preceding?: 
   return guard;
 }
 
-export async function historyAuthority(caller: AdminCaller, credential?: string, targetTaskId?: string): Promise<Authority> {
-  if (caller.kind === 'external-cli') return { scope: 'personal', owner: hash(['external', credential]) };
-  const reject = { scope: 'deny', owner: '' };
+export async function historyAuthority(caller: AdminCaller, credential?: string, targetTaskId?: string): Promise<LocalAuthority> {
+  if (caller.kind === 'external-cli') {
+    return { scope: 'personal', delegation: 'personal', taskScope: 'personal', owner: hash(['external', credential]) };
+  }
+  const reject = { scope: 'deny', delegation: 'deny', taskScope: 'deny', owner: '' };
   const engine = getSessionEngine();
   const { sessionId: current, sessionMeta } = engine.getCurrentSessionContext();
   if (!current || !isCliProductSessionId(current) || process.env.MYAGENTS_SIDECAR_ROLE !== 'session')
@@ -177,11 +179,12 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
   const meta = getSessionMetadata(current) ?? sessionMeta;
   if (!meta || original !== meta.historyScope || meta.id !== current || meta.origin?.kind === 'registered-agent') return reject;
   const binding = result.binding;
+  let primaryGrant: string | undefined;
   if (binding === 'primary') {
     if (peer(meta.historyScope) || meta.historyScope === 'deny') return reject;
     if (conversation) {
-      if (!bound(result.grant)) return reject;
-      restrictions.push(result.grant);
+      if (!queueId || !bound(result.grant) || !result.grant.startsWith(`bound:${current}:`)) return reject;
+      primaryGrant = result.grant;
     }
   } else if (peer(binding)) {
     if (meta.historyScope && meta.historyScope !== binding && meta.historyScope !== 'deny') return reject;
@@ -210,11 +213,15 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
       meta.cronTaskId && !meta.historyScope && !restrictions.length)
     return reject;
   if (task) restrictions.push(typeof result.taskScope === 'string' ? result.taskScope : 'deny');
-  const delegation = intersectHistoryScopes(restrictions);
-  if (targetTaskId && delegation !== 'personal' && result.targetScope !== delegation) return reject;
+  // A verified primary DM manages tasks like the desktop. Keep its revocable
+  // grant for handoffs and never discard restrictions inherited from other work.
+  const taskScope = intersectHistoryScopes(restrictions);
+  const delegation = primaryGrant ? intersectHistoryScopes([taskScope, primaryGrant]) : taskScope;
+  if (delegation === 'deny' || (targetTaskId && taskScope !== 'personal' && result.targetScope !== taskScope)) return reject;
   return {
     owner: hash(['session', current, process.env.MYAGENTS_SIDECAR_GENERATION, delegation, queueId]),
     delegation,
+    taskScope,
     current,
     scope: bound(delegation) ? 'personal' : delegation,
     executing,
@@ -232,10 +239,10 @@ export async function taskTargetStillVisible(id: string, task: string, queue: st
   return !peer(meta.historyScope);
 }
 
-export function canBindTaskSession(id: string, auth: Authority) {
-  if (auth.scope === 'deny' || auth.delegation === 'deny') return false;
+export function canBindTaskSession(id: string, auth: LocalAuthority) {
+  if (auth.taskScope === 'deny') return false;
   const meta = getSessionMetadata(id);
-  return !!meta && (id === auth.current || readable(meta, { ...auth, scope: auth.delegation ?? auth.scope }, true));
+  return !!meta && (id === auth.current || readable(meta, { ...auth, scope: auth.taskScope }, true));
 }
 
 function readable(meta: SessionMetadata, auth: Authority, get = false) {

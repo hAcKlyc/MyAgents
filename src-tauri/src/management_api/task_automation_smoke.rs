@@ -57,4 +57,27 @@ async fn task_cli_smoke() {
     let rows = reopened.list(Default::default()).await;
     assert!(rows.len() >= 3);
     assert!(rows.iter().all(|task| task.execution_count == 0));
+    // A delegated reply can share the original primary DM's creation key,
+    // but it cannot retrieve the personal task or any of its state.
+    let key = rows.iter().find_map(|t| t.automation.as_ref()?.creation.as_ref()).unwrap();
+    let restricted = serde_json::from_value(serde_json::json!({
+        "keyDigest": key.key_digest,
+        "visibilityScope": format!("bound:source-session:{}", "a".repeat(64)),
+    })).unwrap();
+    let Json(hidden) = task_get_handler(Query(restricted)).await;
+    assert_eq!(hidden["code"], "TASK_NOT_FOUND");
+    assert!(hidden.get("task").is_none());
+    // A chat must not recover activity of these personal tasks via cron status.
+    let query = |scope: &str| Query(ListCronQuery {
+        visibility_scope: Some(scope.into()),
+        workspace_path: None,
+        source_bot_id: None,
+    });
+    let Json(personal) = status_cron_handler(query("personal")).await;
+    assert_eq!(personal["totalTasks"], rows.len());
+    let Json(status) = status_cron_handler(query(&format!("peer:{}", "a".repeat(64)))).await;
+    assert_eq!(status["ok"], true);
+    assert_eq!(status["totalTasks"], 0);
+    assert_eq!(status["runningTasks"], 0);
+    assert!(status["nextExecutionAt"].is_null());
 }

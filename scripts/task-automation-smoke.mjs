@@ -131,6 +131,9 @@ try {
   assert.equal(draft.nextExecutionAt, null);
   const enabled = task(['enable', draft.taskId]).data.receipt;
   assert.ok(enabled.nextExecutionAt > Date.now() + 29 * 60000);
+  const rejected = task(['update', draft.taskId, '--name', 'Rename while enabled'], false);
+  assert.equal(rejected.code, 'update_rejected_running');
+  assert.match(rejected.recoveryHint.message, /Task Center/);
   assert.equal(task(['enable', draft.taskId]).data.receipt.changed, false);
   task(['stop', draft.taskId]);
   const calendar = task([

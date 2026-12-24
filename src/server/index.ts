@@ -1483,61 +1483,62 @@ async function routeAdminApi(
   const taskSurface = route.startsWith('task/') || route.startsWith('cron/');
   const internal = caller.kind === 'internal' && !caller.terminal;
   const owner = taskSurface && internal ? getSessionEngine().getCurrentTurnIdentity()?.owner : undefined;
+  const taskMutation = ['task/update-status','task/update','task/rerun','task/stop','task/archive','task/delete','task/enable','task/start','task/run','task/check-now','task/run-now',
+    'cron/remove','cron/stop','cron/start','cron/update','cron/run-now'].includes(route);
   if (taskSurface) {
     payload = { ...payload };
     for (const key of ['principal','options','allowWaiting','keyDigest','visibilityScope','callerSession']) delete payload[key];
-    if (owner?.kind === 'task' && [payload.id, payload.taskId].includes(owner.id)
-      && ['task/update-status','task/update','task/rerun','task/stop','task/archive','task/delete','task/enable','task/start','task/run','task/check-now','task/run-now',
-        'cron/remove','cron/stop','cron/start','cron/update','cron/run-now'].includes(route)) {
+    if (taskMutation && owner?.kind === 'task' && [payload.id, payload.taskId].includes(owner.id)) {
       return { success: false, code: 'TASK_SELF_MUTATION', error: 'This turn cannot change its own Task. Use the authorized turn command in the reminder.' };
     }
   }
-  const delegated = ['task/create', 'task/wake', 'session/start', 'session/send', 'session/watch', 'task/create-direct',
+  const taskContext = ['task/create', 'task/wake', 'task/create-direct',
     'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
   // Authorize the same representation we forward to Rust. Only the host
   // validates the set of legal states and transitions.
   if (route === 'task/update-status' && typeof payload?.status !== 'string') {
     return { success: false, code: 'INVALID_TASK_STATUS', error: 'Task status must be a string.' };
   }
-  const trigger = ['task/enable', 'task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
-    'cron/start', 'cron/run-now'].includes(route)
-    // Running recurring tasks are resumed by the scheduler after restart.
-    || (route === 'task/update-status' && payload.status === 'running');
   let historyScope: string | undefined;
   let checkBoundPermission: import('./admin-api').CheckBoundPermission | undefined;
   const scoped = taskSurface && !['task/readme','cron/readme','cron/exit','task/reschedule','task/trigger/validate','task/create-attached'].includes(route);
-  if (delegated || trigger || scoped) {
-    if (payload.id && payload.taskId && payload.id !== payload.taskId) {
-      return {success:false,code:'TASK_ID_INVALID',error:'Conflicting Task identifiers.'};
+  if (scoped || ['session/start', 'session/send', 'session/watch'].includes(route)) {
+    // Reads, scheduling and edits must authorize the same Task ID the handler uses.
+    const taskId = scoped ? payload.taskId ?? payload.id : undefined;
+    if (scoped) {
+      if ((payload.id !== undefined && payload.taskId !== undefined && payload.id !== payload.taskId)
+        || ((taskMutation || taskId !== undefined) && (typeof taskId !== 'string' || !taskId.trim()))) {
+        return { success: false, code: 'TASK_ID_INVALID', error: 'Provide a single valid Task ID.' };
+      }
     }
-    const taskId = payload.taskId ?? payload.id;
     const { historyAuthority, canBindTaskSession } = await import('./session-history');
     const auth = await historyAuthority(taskSurface && caller.kind === 'internal' && caller.terminal
       ? { kind: 'external-cli' } : caller, credential,
-      (trigger || scoped) && typeof taskId === 'string' ? taskId : undefined);
-    historyScope = auth.delegation ?? auth.scope;
+      typeof taskId === 'string' ? taskId : undefined);
+    historyScope = scoped ? auth.taskScope : auth.delegation;
     if (scoped) {
       const current = auth.current;
       const modern = route === 'task/wake' || route === 'task/create';
       const requested = route === 'task/list' ? payload.session : payload.preselectedSessionId;
       const useCurrent = route === 'task/wake' || payload.bindCurrent === true || requested === 'current';
       const target = useCurrent ? current : requested;
-      if (useCurrent && (!internal || !current)) return { success: false, code: 'CURRENT_SESSION_UNAVAILABLE', error: 'Use current only inside a MyAgents session.' };
       if (historyScope === 'deny' || (target && (typeof target !== 'string' || !canBindTaskSession(target, auth)))) {
-        return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task or session unavailable.' };
+        return (await getAdminApi()).taskScopeDenied();
       }
+      if (useCurrent && (!internal || !current)) return { success: false, code: 'CURRENT_SESSION_UNAVAILABLE', error: 'Use current only inside a MyAgents session.' };
       if (internal && current && ['task/create','task/create-direct','task/wake','task/update-status','task/stop','task/enable','task/start','task/run','task/rerun','task/archive','task/delete'].includes(route)) {
         payload.actor = 'agent';
         payload.source = 'cli';
       }
-      if (route === 'cron/list') payload.visibilityScope = historyScope;
+      if (route === 'cron/list' || route === 'cron/status' || route === 'task/get') payload.visibilityScope = historyScope;
       if (route === 'task/list') {
         payload.session = target;
         payload.visibilityScope = historyScope;
         payload.callerSession = current;
       }
       if (useCurrent && route !== 'task/list') payload.preselectedSessionId = current;
-      if (modern || route === 'task/get') payload.principal = internal ? [current, historyScope] : auth.owner;
+      // Creation keys stay tied to the original caller across permission changes.
+      if (modern || route === 'task/get') payload.principal = internal ? [current, auth.delegation] : auth.owner;
       if (route === 'task/wake') {
         if (!internal || payload.runMode !== 'single-session' || (requested && requested !== current && requested !== 'current'))
           return { success: false, code: 'TASK_TARGET_INVALID', error: 'wake only targets the current session.' };
@@ -1568,9 +1569,6 @@ async function routeAdminApi(
         Object.keys(payload.patch as object).some(k => !['id','executionMode','dispatchAt','afterMinutes','forMinutes','budgetPatch','cronExpression','cronTimezone','intervalMinutes','startAt','firstAfterInterval'].includes(k))))
         return { success: false, code: 'TASK_PATCH_INVALID', error: 'Use rerun for time and budget changes on the same Task. Use update for other changes.' };
     }
-    if (trigger && (historyScope === 'deny' || typeof taskId !== 'string' || !taskId.trim())) {
-      return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task source not authorized.' };
-    }
   }
   if (route === 'session/workers') {
     const { handleAdminSessionWorkers } = await import('./inbox/worker-agents');
@@ -1594,7 +1592,7 @@ async function routeAdminApi(
     delete payload.localSessionId;
   }
 
-  if (route === 'task/create' || route === 'task/wake' || route === 'task/create-direct' || route === 'cron/create' || route === 'cron/add' || route === 'task/update' || route === 'cron/update') {
+  if (taskContext) {
     const { taskNotificationContext } = await import('./session-engine/task-notification');
     payload = taskNotificationContext(getSessionEngine(), payload, caller, historyScope);
   }
@@ -1944,7 +1942,7 @@ async function routeAdminApi(
       payload as Parameters<typeof api.handleTaskComment>[0],
     );
   if (route === 'task/create' || route === 'task/wake') return api.handleTaskCreateDirect(payload, route === 'task/wake' ? 'wake' : 'create');
-  if (route === 'task/enable') return api.handleTaskRun({ ...payload, id: String(payload.taskId), enable: true });
+  if (route === 'task/enable') return api.handleTaskRun({ ...payload, id: String(payload.taskId ?? payload.id), enable: true });
   if (route === 'task/create-direct')
     return await api.handleTaskCreateDirect(payload);
   if (route === 'task/create-attached')

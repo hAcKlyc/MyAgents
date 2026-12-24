@@ -12,6 +12,31 @@ pub(super) struct SourceContext {
     conversation: Option<ConversationRef>,
 }
 
+fn scope_denied() -> String {
+    task::TaskOpError::scope_denied().into()
+}
+
+// Match intersectHistoryScopes in src/server/session-history.ts. An invalid
+// grant would become "deny" the next time a task uses it.
+fn task_source_scope(scope: Option<String>) -> Result<String, String> {
+    scope
+        .filter(|value| {
+            if value == "personal" {
+                return true;
+            }
+            let mut parts = value.split(':');
+            match parts.next() {
+                Some("peer") => {}
+                Some("bound") if parts.next().is_some_and(|id| !id.is_empty()) => {}
+                _ => return false,
+            }
+            parts.next().is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }) && parts.next().is_none()
+        })
+        .ok_or_else(scope_denied)
+}
+
 pub(super) async fn creation_context(
     headers: &HeaderMap,
     context: Option<SourceContext>,
@@ -19,10 +44,14 @@ pub(super) async fn creation_context(
     let Some(context) = context else {
         return Ok(CreationContext::default());
     };
+    // Only a context-free caller gets the desktop default. A Session must
+    // have a usable delegation before a Task or a legacy Cron can be saved.
+    let history_scope = task_source_scope(context.history_scope)?;
     if context.queue_id.is_empty() {
-        return Err("Notification source has no active turn".into());
+        return Err(scope_denied());
     }
-    let source = channel_messaging::caller(headers, &context.sidecar_id)?;
+    let source =
+        channel_messaging::caller(headers, &context.sidecar_id).map_err(|_| scope_denied())?;
     let scope = im::channel_messaging::resolve_scope(
         get_agents(),
         get_im_bots(),
@@ -30,14 +59,15 @@ pub(super) async fn creation_context(
         &source.workspace_path,
         im::channel_messaging::ScopeRequest::TurnContext(None),
     )
-    .await?;
+    .await
+    .map_err(|_| scope_denied())?;
     let allowed_channels: Vec<_> = scope.channels.iter().map(|c| c.id.clone()).collect();
     if context
         .conversation
         .as_ref()
         .is_some_and(|c| !allowed_channels.contains(&c.channel_id))
     {
-        return Err("Notification source is outside the Session's Agent".into());
+        return Err(scope_denied());
     }
     let (parent_policy, parent_workspace_id) = match context.task_id {
         Some(task_id) => {
@@ -47,13 +77,14 @@ pub(super) async fn creation_context(
                     &context.queue_id,
                     &source.product_session_id,
                 )
-                .await?;
+                .await
+                .map_err(|_| scope_denied())?;
             (Some(policy), Some(workspace))
         }
         None => (None, None),
     };
     Ok(CreationContext {
-        history_scope: Some(context.history_scope.unwrap_or_else(|| "deny".into())),
+        history_scope: Some(history_scope),
         conversation: context.conversation,
         parent_policy,
         allowed_channels: Some(allowed_channels),
@@ -197,16 +228,20 @@ pub(super) async fn validate_update(
     input: &mut task::TaskUpdateInput,
 ) -> Result<(), String> {
     let context = creation_context(headers, context).await?;
-    task::notification::resolve_update_current(input, &context)?;
     let Some(store) = task::get_task_store() else {
         return Err("Task store unavailable".into());
     };
-    if let Some(scope) = context.history_scope.as_deref().filter(|s| *s != "personal") {
-        let task = store.get(&input.id).await.ok_or("Task unavailable")?;
-        if scope == "deny" || task.history_scope.as_deref() != Some(scope) {
-            return Err("Task unavailable in this conversation".into());
+    if let Some(scope) = context
+        .history_scope
+        .as_deref()
+        .filter(|s| *s != "personal")
+    {
+        let task = store.get(&input.id).await.ok_or_else(scope_denied)?;
+        if !task.visible_in_scope(Some(scope)) {
+            return Err(scope_denied());
         }
     }
+    task::notification::resolve_update_current(input, &context)?;
     if input.notification.is_none()
         && input
             .notification_patch
@@ -240,4 +275,36 @@ pub(super) async fn validate_update(
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_task_creation_rejects_deny_or_missing_scope_before_using_host_services() {
+        let hash = "a".repeat(64);
+        for scope in [
+            "personal".to_owned(),
+            format!("peer:{hash}"),
+            format!("bound:session:{hash}"),
+        ] {
+            assert_eq!(task_source_scope(Some(scope.clone())).unwrap(), scope);
+        }
+        for scope in [
+            None,
+            Some("deny"),
+            Some(""),
+            Some("peer:"),
+            Some("bound:session:bad"),
+            Some(&format!("bound::{hash}")),
+            Some(&format!("peer:{hash}:extra")),
+        ] {
+            let error = task_source_scope(scope.map(str::to_owned)).unwrap_err();
+            let Json(response) = task_validation_error_response(error);
+            assert_eq!(response["code"], "TASK_SCOPE_DENIED");
+        }
+        let desktop = creation_context(&HeaderMap::new(), None).await.unwrap();
+        assert!(desktop.history_scope.is_none());
+    }
 }

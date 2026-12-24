@@ -710,6 +710,16 @@ pub struct Task {
 }
 
 impl Task {
+    /// A verified primary DM and a delegated reply can share a creation
+    /// key. The stored task's scope still governs access to the result.
+    pub(crate) fn visible_in_scope(&self, scope: Option<&str>) -> bool {
+        match scope {
+            Some("personal") => true,
+            None | Some("" | "deny") => false,
+            Some(scope) => self.history_scope.as_deref() == Some(scope),
+        }
+    }
+
     pub fn creation_key_matches(&self, key: &str) -> bool {
         self.automation
             .as_ref()
@@ -1622,6 +1632,13 @@ pub struct TaskOpError {
 }
 
 impl TaskOpError {
+    pub(crate) fn scope_denied() -> Self {
+        Self {
+            code: "TASK_SCOPE_DENIED".into(),
+            message: "Task operation unavailable in this conversation".into(),
+        }
+    }
+
     fn invalid_transition(from: TaskStatus, to: TaskStatus) -> Self {
         Self {
             code: "invalid_transition".to_string(),
@@ -2659,12 +2676,13 @@ impl TaskStore {
 
     // ---- Create ----
 
-    pub async fn find_creation(&self, digest: &str) -> Option<Task> {
+    pub async fn find_creation(&self, digest: &str, scope: Option<&str>) -> Option<Task> {
         self.inner
             .read()
             .await
             .values()
             .find(|task| task.creation_key_matches(digest))
+            .filter(|task| task.visible_in_scope(scope))
             .cloned()
     }
 
@@ -2882,6 +2900,9 @@ impl TaskStore {
                 .values()
                 .find(|item| item.creation_key_matches(&key.key_digest))
             {
+                if !previous.visible_in_scope(t.history_scope.as_deref()) {
+                    return Err(TaskOpError::scope_denied().into());
+                }
                 if previous.deleted {
                     return Err("TASK_DELETED: the original Task was deleted".into());
                 }
@@ -6194,6 +6215,41 @@ mod tests {
             tags: vec!["MyAgents".to_string()],
             notification: None,
         }
+    }
+
+    #[tokio::test]
+    async fn creation_replay_checks_task_scope_before_returning_a_previous_result() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let grant = format!("bound:main:{}", "a".repeat(64));
+        let create = |key: &str, scope: &str, request: &str| {
+            let mut input = sample_direct_input(dir.path());
+            input.options.creation = Some(automation::Creation {
+                key_digest: key.into(),
+                request_digest: request.into(),
+                target_at: None,
+            });
+            store.create_direct_with_history(
+                input, TransitionActor::Agent, Some(TransitionSource::Cli), Some(scope.into()),
+            )
+        };
+        let personal = create("new", "personal", "request").await.unwrap();
+        assert!(store.find_creation("new", Some(&grant)).await.is_none());
+        assert!(store.find_creation("new", None).await.is_none());
+        for request in ["request", "different"] {
+            let error = create("new", &grant, request).await.unwrap_err();
+            assert!(error.contains("TASK_SCOPE_DENIED"));
+        }
+        assert_eq!(create("new", "personal", "request").await.unwrap().id, personal.id);
+        let old = create("legacy", &grant, "request").await.unwrap();
+        for scope in [grant.as_str(), "personal"] {
+            assert_eq!(store.find_creation("legacy", Some(scope)).await.unwrap().id, old.id);
+            let replay = create("legacy", scope, "request").await.unwrap();
+            assert_eq!(replay.id, old.id);
+            assert_eq!(replay.history_scope, old.history_scope);
+        }
+        assert_eq!(store.list(TaskListFilter::default()).await.len(), 2);
     }
 
     #[tokio::test]

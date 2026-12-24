@@ -1863,6 +1863,7 @@ struct CreateCronResponse {
 #[serde(rename_all = "camelCase")]
 struct ListCronQuery {
     visibility_scope: Option<String>,
+    #[serde(alias = "botId")] // Legacy cron/status spelling.
     source_bot_id: Option<String>,
     workspace_path: Option<String>,
 }
@@ -2131,7 +2132,7 @@ async fn create_cron_handler(headers: HeaderMap, Json(req): Json<CreateCronReque
 
     let context = match task_notifications::creation_context(&headers, req.notification_context).await {
         Ok(context) => context,
-        Err(error) => return Json(serde_json::json!({"ok":false,"error":error})),
+        Err(error) => return task_validation_error_response(error),
     };
     match manager.create_task_with_notification_context(config, context).await {
         Ok(task) => {
@@ -2170,7 +2171,7 @@ async fn create_cron_handler(headers: HeaderMap, Json(req): Json<CreateCronReque
     }
 }
 
-async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
+async fn visible_cron_tasks(query: ListCronQuery) -> Result<Vec<CronTask>, Json<serde_json::Value>> {
     let manager = cron_task::get_cron_task_manager();
 
     let mut tasks = if let Some(bot_id) = &query.source_bot_id {
@@ -2183,7 +2184,7 @@ async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_jso
     tasks.retain(|t| !is_managed_cron_task(t));
     if let Some(scope) = query.visibility_scope.filter(|s| s != "personal") {
         let Some(store) = task::get_task_store() else {
-            return Json(serde_json::json!({"ok":false,"error":"Store unavailable"}));
+            return Err(Json(serde_json::json!({"ok":false,"error":"Store unavailable"})));
         };
         let visible: std::collections::HashSet<_> = store
             .list(task::TaskListFilter::default())
@@ -2194,11 +2195,18 @@ async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_jso
             .collect();
         tasks.retain(|t| visible.contains(&t.id));
     }
+    Ok(tasks)
+}
 
+async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
+    let tasks = match visible_cron_tasks(query).await {
+        Ok(tasks) => tasks,
+        Err(response) => return response,
+    };
     // PRD 0.2.5 R9 — single snapshot of "currently executing" set, applied
     // to all summaries. Avoids N separate lock acquisitions; correct for
     // a moment-in-time read (the field is transient by design).
-    let executing = manager.executing_snapshot().await;
+    let executing = cron_task::get_cron_task_manager().executing_snapshot().await;
     let summaries: Vec<CronTaskSummary> = tasks
         .into_iter()
         .map(|t| {
@@ -2228,7 +2236,7 @@ async fn update_cron_handler(headers: HeaderMap, Json(req): Json<UpdateCronReque
         if let Some(notification) = input.notification { patch["notification"] = serde_json::to_value(notification).map_err(|error| error.to_string())?; }
         Ok::<_, String>(())
     }.await;
-    if let Err(error) = validation { return Json(serde_json::json!({"ok":false,"error":error})); }
+    if let Err(error) = validation { return task_validation_error_response(error); }
     match manager.update_task_fields(&req.task_id, patch).await {
         Ok(updated) => {
             // Issue #115 — return the enriched task so callers can echo
@@ -2369,23 +2377,11 @@ async fn runs_cron_handler(Query(params): Query<RunsQuery>) -> Json<serde_json::
     Json(serde_json::json!({ "ok": true, "runs": runs }))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusQuery {
-    bot_id: Option<String>,
-    workspace_path: Option<String>,
-}
-
-async fn status_cron_handler(Query(params): Query<StatusQuery>) -> Json<serde_json::Value> {
-    let manager = cron_task::get_cron_task_manager();
-    let mut tasks = if let Some(bot_id) = &params.bot_id {
-        manager.get_tasks_for_bot(bot_id).await
-    } else if let Some(workspace) = &params.workspace_path {
-        manager.get_tasks_for_workspace(workspace).await
-    } else {
-        manager.get_all_tasks().await
+async fn status_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
+    let tasks = match visible_cron_tasks(query).await {
+        Ok(tasks) => tasks,
+        Err(response) => return response,
     };
-    tasks.retain(|task| !is_managed_cron_task(task));
 
     let total = tasks.len();
     let running = tasks
@@ -4029,6 +4025,7 @@ struct TaskGetQuery {
     #[serde(default)]
     id: String,
     key_digest: Option<String>,
+    visibility_scope: Option<String>,
 }
 
 async fn task_get_handler(Query(mut q): Query<TaskGetQuery>) -> Json<serde_json::Value> {
@@ -4039,7 +4036,7 @@ async fn task_get_handler(Query(mut q): Query<TaskGetQuery>) -> Json<serde_json:
         }));
     };
     if let Some(digest) = q.key_digest {
-        match store.find_creation(&digest).await {
+        match store.find_creation(&digest, q.visibility_scope.as_deref()).await {
             Some(t) if t.deleted => {
                 return Json(
                     serde_json::json!({"ok":false,"code":"TASK_DELETED","error":"Task deleted"}),
@@ -4111,6 +4108,13 @@ fn task_application_error_response(
     error: crate::task_application::TaskApplicationError,
 ) -> Json<serde_json::Value> {
     Json(task_error_response_value(error.code(), error.to_string()))
+}
+
+fn task_validation_error_response(error: String) -> Json<serde_json::Value> {
+    Json(task_error_response_value(
+        crate::task_application::TaskApplicationErrorCode::InvalidState,
+        error,
+    ))
 }
 
 fn task_error_response_value(
@@ -4192,7 +4196,7 @@ async fn task_create_direct_handler(
     };
     let context = match task_notifications::creation_context(&headers, req.notification_context).await {
         Ok(context) => context,
-        Err(error) => return Json(serde_json::json!({"ok":false,"error":error})),
+        Err(error) => return task_validation_error_response(error),
     };
     let actor = req.actor.unwrap_or(task::TransitionActor::User);
     let source = req.source.or(Some(task::TransitionSource::Cli));
@@ -4264,7 +4268,9 @@ struct TaskUpdateApiRequest {
 }
 async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateApiRequest>) -> Json<serde_json::Value> {
     let mut input = request.input;
-    if let Err(error) = task_notifications::validate_update(&headers, request.notification_context, &mut input).await { return Json(serde_json::json!({"ok":false,"error":error})); }
+    if let Err(error) = task_notifications::validate_update(&headers, request.notification_context, &mut input).await {
+        return task_validation_error_response(error);
+    }
 
     let application = match crate::task_application::TaskApplication::from_globals() {
         Ok(application) => application,

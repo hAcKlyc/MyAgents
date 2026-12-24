@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { historyRead, historySearch } from '../shared/sessionHistoryQuery';
+import { taskNotificationContext } from './session-engine/task-notification';
+import { getSessionEngine } from './session-engine/selector';
 
 const mocks = vi.hoisted(() => ({
   manage: vi.fn(),
@@ -27,6 +29,7 @@ vi.mock('./utils/agent-workspace-identity', () => ({
 vi.mock('./utils/management-api-client', () => ({ managementApi: mocks.manage }));
 vi.mock('./admin-api', () => ({ handleSessionGet: mocks.get, projectSessionList: mocks.list }));
 import {
+  canBindTaskSession,
   guardHistoryMix,
   historyAuthority,
   historyDispatchGuard,
@@ -185,16 +188,73 @@ describe('history callers, workspace and snapshot routing', () => {
     expect(mocks.manage).toHaveBeenLastCalledWith('/api/session/history-context','POST',
       expect.objectContaining({originChannelId:undefined,originSessionKey:undefined}));
   });
+  const grant = 'bound:a:' + 'c'.repeat(64);
+  const origin = { channelId: 'wecom', sessionKey: 'private' };
+  const activeChat = { ...engine, getHistoryOrigin: () => origin, getNotificationConversation: () => origin };
+  it.each([
+    { binding: 'primary', expected: 'personal' },
+    { binding: peer, expected: peer },
+  ])('uses the task scope of a live $binding chat for creation and edits', async ({ binding, expected }) => {
+    vi.stubEnv('MYAGENTS_SIDECAR_ID', 'fixture');
+    mocks.engine.mockReturnValue(activeChat);
+    mocks.store.mockReturnValue([row('a', { historyScope: binding }), row('desktop')]);
+    mocks.manage.mockResolvedValue({ ...host, binding, grant: binding === 'primary' ? grant : undefined, targetScope: expected });
+    for (const id of [undefined, 'existing']) {
+      const auth = await historyAuthority(local, undefined, id);
+      expect(auth.taskScope).toBe(expected);
+      expect(auth.delegation).toBe(binding === 'primary' ? grant : peer);
+      expect(canBindTaskSession('desktop', auth)).toBe(binding === 'primary');
+      const request = taskNotificationContext(getSessionEngine(), { id, historyScope: 'personal' }, local, auth.taskScope);
+      expect(request.notificationContext).toEqual({
+        sidecarId: 'fixture', queueId: 'queue', conversation: origin, historyScope: expected,
+      });
+    }
+  });
+  it('allows a verified primary DM to manage desktop and previous bound tasks until unbound', async () => {
+    mocks.engine.mockReturnValue(activeChat);
+    mocks.store.mockReturnValue([row('a', { historyScope: 'primary' })]);
+    for (const targetScope of ['personal', grant]) {
+      mocks.manage.mockResolvedValueOnce({ ...host, binding: 'primary', grant, targetScope });
+      expect(await historyAuthority(local, undefined, 'task')).toMatchObject({
+        scope: 'personal', taskScope: 'personal', delegation: grant,
+      });
+    }
+    expect(mocks.manage).toHaveBeenLastCalledWith('/api/session/history-context', 'POST',
+      expect.objectContaining({ originChannelId: 'wecom', originSessionKey: 'private', targetTaskId: 'task' }));
+    for (const result of [
+      { ok: false }, { binding: null }, { binding: peer },
+      { binding: 'primary' }, { binding: 'primary', grant: 'bound:another:' + 'c'.repeat(64) },
+    ]) {
+      mocks.manage.mockResolvedValueOnce({ ...host, targetScope: 'personal', ...result });
+      expect((await historyAuthority(local, undefined, 'task')).scope).toBe('deny');
+    }
+    // A stale channel snapshot after the turn ends must not act as the desktop.
+    mocks.engine.mockReturnValue({ ...activeChat, getExecutionTurnId: () => null });
+    mocks.manage.mockResolvedValueOnce({ ...host, binding: 'primary', grant });
+    expect((await historyAuthority(local)).taskScope).toBe('deny');
+  });
+  it('never elevates an inherited restriction to personal through a primary Session', async () => {
+    mocks.store.mockReturnValue([row('a', { historyScope: 'primary' })]);
+    mocks.manage.mockResolvedValue({ ...host, binding: 'primary', grant, targetScope: 'personal' });
+    for (const restriction of [peer, grant, 'deny']) {
+      mocks.engine.mockReturnValue({ ...activeChat, getHistoryRestrictions: () => [restriction] });
+      expect((await historyAuthority(local, undefined, 'desktop-task')).taskScope).toBe('deny');
+    }
+    mocks.engine.mockReturnValue({ ...engine, getHistoryRestrictions: () => [peer] });
+    expect((await historyAuthority(local)).taskScope).toBe(peer);
+    mocks.engine.mockReturnValue({ ...engine, getCurrentTurnIdentity: () => ({ owner: { kind: 'task', id: 'parent' } }) });
+    mocks.manage.mockResolvedValueOnce({ ...host, binding: 'primary', taskScope: peer, targetScope: 'personal' });
+    expect((await historyAuthority(local, undefined, 'desktop-task')).taskScope).toBe('deny');
+  });
   it('revalidates a primary chat grant on a restarted worker and its descendants', async () => {
-    const grant = 'bound:a:' + 'c'.repeat(64);
     mocks.store.mockReturnValue([row('a', {historyScope: 'primary'})]);
     mocks.engine.mockReturnValue({...engine, getHistoryOrigin: () => ({channelId: 'c',sessionKey: 'key'})});
     mocks.manage.mockResolvedValueOnce({...host, binding:'primary',grant});
-    expect(await historyAuthority(local)).toMatchObject({scope:'personal', delegation: grant});
+    expect(await historyAuthority(local)).toMatchObject({scope:'personal', delegation: grant, taskScope: 'personal'});
     mocks.store.mockReturnValue([row('a', {historyScope: grant})]);
     mocks.engine.mockReturnValue({...engine, getHistoryRestrictions: () => [grant]});
     mocks.manage.mockResolvedValueOnce({...host, binding:null});
-    expect(await historyAuthority(local)).toMatchObject({scope:'personal', delegation: grant});
+    expect(await historyAuthority(local)).toMatchObject({scope:'personal', delegation: grant, taskScope: grant});
     expect(mocks.manage).toHaveBeenLastCalledWith('/api/session/history-context', 'POST',
       expect.objectContaining({ grants: [grant] }));
     mocks.manage.mockResolvedValueOnce({ok:false});

@@ -221,6 +221,16 @@ async function sidecarSelf(
   }
 }
 
+/** Use the same receipt for unknown and out-of-scope tasks, including host rechecks. */
+export function taskScopeDenied(): AdminResponse {
+  return {
+    success: false,
+    code: 'TASK_SCOPE_DENIED',
+    error: 'This conversation is not authorized for the requested Task operation.',
+    recoveryHint: { message: 'Use the original authorized conversation or open Task Center in the MyAgents desktop app.' },
+  };
+}
+
 /**
  * Build an AdminResponse error from a Management API failure, preserving any
  * `recoveryHint` the helper attached (currently: unreachable-backend cases).
@@ -243,6 +253,7 @@ function mgmtError(
       }
     } catch { /* Plain text errors stay unchanged. */ }
   }
+  if (resp.code === 'TASK_SCOPE_DENIED') return taskScopeDenied();
   const response: AdminResponse = {
     success: false,
     error: String(resp.error ?? fallbackMsg),
@@ -254,6 +265,8 @@ function mgmtError(
   const hint = resp.recoveryHint;
   if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
     response.recoveryHint = hint as RecoveryHint;
+  } else if (response.code === 'update_rejected_running') {
+    response.recoveryHint = { message: 'Open Task Center in the MyAgents desktop app to edit an enabled Task. Wait for any active execution or verification to finish.' };
   }
   return response;
 }
@@ -4913,7 +4926,7 @@ Related:
     output: 'Authoritative updated Task and docs.',
     example: 'myagents task update <taskId> --every 30m --json',
     recovery:
-      'Inspect task get first. For changes beyond time and budget, stop only when authorized to interrupt.',
+      'Use the original authorized conversation. To edit an enabled Task without stopping its schedule, open Task Center in the MyAgents desktop app.',
   }),
 
   'task/run': taskLeafHelp({
@@ -6480,11 +6493,12 @@ export async function handleTaskRuns(payload: {
 }
 
 export async function handleCronStatus(payload: {
+  visibilityScope?: string;
   workspacePath?: string;
 }): Promise<AdminResponse> {
   const explicit = Boolean(payload.workspacePath);
   const workspacePath = payload.workspacePath ?? defaultCronWorkspace();
-  const qs = `?workspacePath=${encodeURIComponent(workspacePath)}`;
+  const qs = qsFrom({ workspacePath, visibilityScope: payload.visibilityScope });
   const resp = await managementApi(`/api/cron/status${qs}`);
   const wrapped = wrapMgmtResponse(resp);
   // Same workspace-scoping as `cron list` → same "0 ≠ none anywhere" misread
@@ -6955,7 +6969,7 @@ export async function handleTaskNotification(payload: Record<string, unknown>): 
 }
 
 export async function handleTaskGet(payload: {
-  id?: string; idempotencyKey?: string; principal?: unknown;
+  id?: string; idempotencyKey?: string; principal?: unknown; visibilityScope?: string;
 }): Promise<AdminResponse> {
   let keyDigest: string | undefined;
   if (payload.idempotencyKey !== undefined) {
@@ -6963,9 +6977,10 @@ export async function handleTaskGet(payload: {
     if ('response' in resolved) return resolved.response;
     keyDigest = taskKey(resolved.payload.workspaceId, payload.principal, payload.idempotencyKey);
   }
-  const resp = await managementApi(
-    `/api/task/get${qsFrom({ id: payload.id, keyDigest })}`,
-  );
+  // A creation key only identifies the task. Its visibility is checked by
+  // the host after lookup, before loading documents or execution state.
+  const visibilityScope = keyDigest ? payload.visibilityScope : undefined;
+  const resp = await managementApi(`/api/task/get${qsFrom({ id: payload.id, keyDigest, visibilityScope })}`);
   if (resp.ok) {
     return withTaskAgentReceipt(
       { success: true, data: (resp as Record<string, unknown>).task },

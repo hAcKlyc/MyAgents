@@ -661,6 +661,44 @@ fn should_suppress_silent_reply(source_type: &ImSourceType, text: &str) -> bool 
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_current_personal_primary_and_bound_private_peer_match() {
+        let agents: Vec<AgentConfigRust> = serde_json::from_value(json!([{
+            "id": "a", "name": "Assistant", "enabled": true,
+            "channels": [{"id": "bot", "type": "telegram", "enabled": true}],
+            "primarySessionId": "main",
+            "primarySessionImBindings": [{"channelId":"bot","sessionKey":"agent:a:telegram:private:user"}]
+        }])).unwrap();
+        let role = |session: &str, purpose: &str| {
+            let project = serde_json::from_value(json!({
+                "id": "project", "agentId": "a", "purpose": purpose
+            })).unwrap();
+            PrimaryPeerSessions::snapshot_in(&agents, Some(session), &[project]).1
+        };
+        assert!(role("main", "team-ai").is_none());
+        assert!(role("independent", "general").is_none());
+        let (_, bindings) = role("main", "general").unwrap();
+        let bound = SessionChannelTarget {
+            adapter: Arc::new(AnyAdapter::Bridge(Arc::new(super::super::bridge::BridgeAdapter::new(
+                "test".into(), 0,
+            )))),
+            channel_id: "bot".into(),
+            session_key: "agent:a:telegram:private:user".into(),
+            chat_id: "user".into(),
+            source_type: ImSourceType::Private,
+            name: None,
+        };
+        let live = [
+            SessionChannelTarget { source_type: ImSourceType::Group, ..bound.clone() },
+            SessionChannelTarget { session_key: "other".into(), ..bound.clone() },
+            SessionChannelTarget { channel_id: "other".into(), ..bound.clone() },
+            bound,
+        ];
+        let matches = ordered_primary_targets(&live, &bindings);
+        assert_eq!(matches.len(), 1);
+        assert!(std::ptr::eq(matches[0], &live[3]));
+    }
+
     #[tokio::test]
     async fn mirror_excludes_exact_origin_and_tool_only_but_delivers_past_a_failed_route() {
         use super::super::bridge::BridgeAdapter;

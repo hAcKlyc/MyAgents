@@ -23,6 +23,7 @@ let management: Server;
 let scratch: string;
 let cliBundle: string;
 let allowStartupNotification: () => void;
+let chatBinding: string | undefined;
 
 // Launch only with explicit fixture inputs; never inherit user credentials or
 // connect these production processes to the user's App/data directories.
@@ -183,10 +184,13 @@ beforeAll(async () => {
         JSON.stringify({ ok: true, allowed: body.token === externalToken,
           ...(body.token === 'fixture-disabled' ? { code: 'external_cli_disabled' } : {}) }),
       );
-    } else if (path === '/api/session/history-context' && body.targetTaskId) {
-      const binding = 'peer:' + 'f'.repeat(64);
-      response.end(JSON.stringify({ok:true, sessionId:'source-session', binding,
-        targetScope: body.targetTaskId === 'same-chat' ? binding : 'personal'}));
+    } else if (path === '/api/session/history-context' && chatBinding) {
+      response.end(JSON.stringify({ok:true, sessionId:'source-session', binding: chatBinding,
+        targetScope: body.targetTaskId === 'same-chat' ? chatBinding :
+          body.targetTaskId === 'legacy' ? null : body.targetTaskId === 'denied' ? 'deny' : 'personal'}));
+    } else if (path === '/api/task/update') {
+      // This fixture has no active turn. The host rechecks the queue before editing.
+      response.end(JSON.stringify({ ok: false, code: 'TASK_SCOPE_DENIED', error: 'Task operation unavailable' }));
     } else if (path === '/api/agent-network/diagnose') {
       response.end(JSON.stringify({ ok: true, data: { networks: [{ connectionId: body.network, data: { complete: true } }] } }));
     } else if (path === '/api/task/update-status') {
@@ -690,26 +694,64 @@ describe("shipped channel CLI through the production Session router", () => {
     ] } });
     expect(calls.filter(call => call.path === "/api/im/send-message")).toHaveLength(before + 1);
   });
-  it('checks chat ownership for both starting and stopping a recurring Task', async () => {
-    const {port,home} = hosts.session;
+  async function taskRequest(route: string, body: Record<string, unknown>) {
+    const response = await fetch(`http://127.0.0.1:${hosts.session.port}/api/admin/${route}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', [INTERNAL_CLI_TOKEN_HEADER]: internalToken },
+      body: JSON.stringify(body),
+    });
+    return response.json();
+  }
+  const denied = {
+    success: false, code: 'TASK_SCOPE_DENIED',
+    recoveryHint: { message: expect.stringContaining('Task Center') },
+  };
+  it('rejects unverified creation before forwarding even if the caller supplies a scope', async () => {
+    const start = calls.length;
+    for (const route of ['task/create-direct', 'task/create', 'task/wake', 'cron/add']) {
+      expect(await taskRequest(route, { name: 'sample', historyScope: 'personal' })).toMatchObject(denied);
+    }
+    expect(calls.slice(start).filter(c => c.path.startsWith('/api/task/') || c.path.startsWith('/api/cron/'))).toEqual([]);
+  });
+  it('checks chat ownership before stopping, editing or revealing the state of a recurring Task', async ({ onTestFinished }) => {
+    const {home} = hosts.session;
+    chatBinding = 'peer:' + 'f'.repeat(64);
+    onTestFinished(() => { chatBinding = undefined; });
     seedRows(home, [{
-      id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
+      id:'source-session', agentDir:join(home,'workspace'), historyScope:chatBinding,
       title:'Task trigger', createdAt:'t',lastActiveAt:'t',
     }]);
-    const update = async (id: string, status: unknown) => {
-      const response = await fetch(`http://127.0.0.1:${port}/api/admin/task/update-status`, {
-        method:'POST',headers:{'Content-Type':'application/json',[INTERNAL_CLI_TOKEN_HEADER]:internalToken},
-        body:JSON.stringify({id,status}),
-      });
-      return response.json();
-    };
+    const update = (id: string, status: unknown) => taskRequest('task/update-status', { id, status });
     const start = calls.length;
     for (const status of [undefined, null, 1, [], {}]) {
       expect(await update('personal', status)).toMatchObject({success:false, code:'INVALID_TASK_STATUS'});
     }
-    expect(await update('personal','running')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
+    for (const id of ['personal', 'denied', 'legacy']) {
+      for (const route of ['task/stop', 'task/start', 'task/enable', 'cron/stop', 'cron/start', 'cron/update']) {
+        expect(await taskRequest(route, { taskId: id })).toMatchObject(denied);
+      }
+      for (const route of ['task/run', 'task/rerun', 'task/update', 'task/get']) {
+        expect(await taskRequest(route, { id })).toMatchObject(denied);
+      }
+    }
+    expect(await taskRequest('task/update', { id: 'personal', taskId: '' })).toMatchObject({ code: 'TASK_ID_INVALID' });
+    expect(await update('personal','running')).toMatchObject(denied);
+    expect(await update('personal','stopped')).toMatchObject(denied);
+    expect(calls.slice(start).filter(c => c.path.startsWith('/api/task/') || c.path.startsWith('/api/cron/'))).toEqual([]);
+    expect(await taskRequest('task/update', { id: 'same-chat', name: 'renamed' })).toMatchObject(denied);
+    expect(calls.findLast(c => c.path === '/api/task/update')?.body.notificationContext).toMatchObject({
+      historyScope: chatBinding, queueId: '',
+    });
+    for (const route of ['cron/list', 'cron/status']) {
+      await taskRequest(route, { visibilityScope: 'personal' });
+      const url = calls.findLast(c => c.path.startsWith(`/api/${route}?`))!.path;
+      expect(new URLSearchParams(url.split('?')[1]).get('visibilityScope')).toBe(chatBinding);
+    }
+    await taskRequest('task/get', { idempotencyKey: 'reminder', workspaceId: 'target-project', visibilityScope: 'personal' });
+    const lookup = calls.findLast(c => c.path.startsWith('/api/task/get?'))!.path;
+    const query = new URLSearchParams(lookup.split('?')[1]);
+    expect(query.get('keyDigest')).toBeTruthy();
+    expect(query.get('visibilityScope')).toBe(chatBinding);
     expect(await update('same-chat','running')).toMatchObject({success:true});
-    expect(await update('personal','stopped')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
     expect(await update('same-chat','stopped')).toMatchObject({success:true});
     expect(calls.slice(start).filter(c => c.path === '/api/task/update-status').map(c => c.body.id))
       .toEqual(['same-chat','same-chat']);
