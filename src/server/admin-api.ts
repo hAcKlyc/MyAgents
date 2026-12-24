@@ -5950,7 +5950,8 @@ A return already being delivered remains pending until its settlement.`,
 Read network protocol/capabilities and paginated device appVersion and identity
 metadata on demand. For each data.networks[] entry, use its connectionId
 with --network and its data.nextCursor with --cursor for the next device page.
-Check each network's data.complete and data.error before inferring absence.`,
+Check each network's data.complete and data.error before inferring absence.
+When disconnected, data.error.stage and data.error.code identify the last failed connection step. No identity reset is performed.`,
   'session/watch': `myagents session watch <sessionId> — Observe without assigning work
 
 WHEN TO CALL

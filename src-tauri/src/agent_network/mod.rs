@@ -27,6 +27,8 @@ pub(crate) struct NetworkError {
     pub code: String,
     pub retryable: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<serde_json::Value>,
     #[serde(skip)]
     pub retry_after: Option<std::time::Duration>,
@@ -36,6 +38,7 @@ impl NetworkError {
         Self {
             code: code.into(),
             retryable: code == "NETWORK_QUERY_FAILED",
+            stage: None,
             details: None,
             retry_after: None,
         }
@@ -53,9 +56,17 @@ impl NetworkError {
                 "NETWORK_ACCOUNT_UNAVAILABLE".into()
             },
             retryable: status == 429 || status >= 500,
+            stage: None,
             details: None,
             retry_after: None,
         }
+    }
+    /// Connection diagnostics expose the bounded code and local stage only.
+    /// Cloud mutation details never belong in the connection snapshot.
+    pub(crate) fn at_stage(mut self, stage: &'static str) -> Self {
+        self.stage.get_or_insert(stage);
+        self.details = None;
+        self
     }
 }
 impl std::fmt::Display for NetworkError {
@@ -69,6 +80,7 @@ impl From<crypto::CryptoError> for NetworkError {
         Self {
             code: error.to_string(),
             retryable: false,
+            stage: None,
             details: None,
             retry_after: None,
         }

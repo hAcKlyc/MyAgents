@@ -16,6 +16,7 @@ export type CallableAgent = z.infer<
 >["items"][number];
 export interface NetworkFailure {
   code: string;
+  stage?: string;
   retryable: boolean;
   details?: unknown;
 }

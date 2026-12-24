@@ -192,7 +192,10 @@ beforeAll(async () => {
       // This fixture has no active turn. The host rechecks the queue before editing.
       response.end(JSON.stringify({ ok: false, code: 'TASK_SCOPE_DENIED', error: 'Task operation unavailable' }));
     } else if (path === '/api/agent-network/diagnose') {
-      response.end(JSON.stringify({ ok: true, data: { networks: [{ connectionId: body.network, data: { complete: true } }] } }));
+      response.end(JSON.stringify({ ok: true, data: { complete: false, networks: [{
+        connectionId: body.network, state: 'disconnected',
+        data: { complete: false, error: { stage: 'upgrade', code: 'NETWORK_TRANSPORT_FAILED' } },
+      }] } }));
     } else if (path === '/api/task/update-status') {
       response.end(JSON.stringify({ok:true,task:{id:body.id,status:body.status}}));
     } else if (path === '/api/session/text-page') {
@@ -310,7 +313,10 @@ describe("production external CLI Session collaboration routing", () => {
     };
     const { stdout } = await run(process.execPath, [cliBundle, 'agent', 'network-diagnose',
       '--network', 'office', '--cursor', 'next', '--limit', '3', '--json'], { env });
-    expect(JSON.parse(stdout).data.networks[0].connectionId).toBe('office');
+    expect(JSON.parse(stdout).data.networks[0]).toMatchObject({
+      connectionId: 'office', state: 'disconnected',
+      data: { complete: false, error: { stage: 'upgrade', code: 'NETWORK_TRANSPORT_FAILED' } },
+    });
     expect(calls.findLast(call => call.path === '/api/agent-network/diagnose')?.body)
       .toMatchObject({ network: 'office', cursor: 'next', limit: 3 });
   });

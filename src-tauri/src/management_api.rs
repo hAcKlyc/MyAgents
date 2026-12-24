@@ -1075,6 +1075,10 @@ fn network_diagnostic_device(device: &serde_json::Value, local_device_id: Option
     })
 }
 
+fn network_diagnostic_failure(error: crate::agent_network::NetworkError, stage: &'static str) -> serde_json::Value {
+    serde_json::json!({"complete": false, "error": error.at_stage(stage)})
+}
+
 async fn agent_network_diagnose_handler(
     headers: HeaderMap,
     Json(request): Json<NetworkDiagnoseRequest>,
@@ -1117,16 +1121,30 @@ async fn agent_network_diagnose_handler(
         let cursor = request.cursor.clone();
         let limit = request.limit;
         let local_device_id = local_device_id.as_deref();
-        reads.push(async move{
-            let data=match connection{
-                Ok(connection)=>{
-                    let (network,devices)=tokio::join!(connection.request(MetadataRequest::Network),connection.request(MetadataRequest::Devices{cursor,limit}));
-                    match (network,devices){
-                        (Ok(network),Ok(devices))=>{let items:Vec<_>=devices["items"].as_array().into_iter().flatten().map(|device| network_diagnostic_device(device, local_device_id)).collect();
-                            serde_json::json!({"protocol":network["protocol"],"capabilities":network["capabilities"],"devices":items,"nextCursor":devices["nextCursor"],"complete":devices["complete"]})},
-                        _=>serde_json::json!({"complete":false,"error":{"code":"NETWORK_DIAGNOSTIC_UNAVAILABLE"}}),
+        reads.push(async move {
+            // Metadata commands require Ready. During backoff or a new attempt
+            // the connector snapshot owns the last failure for this account.
+            let data = match connection {
+                _ if view.snapshot.state != "ready" => network_diagnostic_failure(
+                    view.snapshot.error.unwrap_or_else(|| crate::agent_network::NetworkError::new("CONNECTOR_NOT_READY")),
+                    view.snapshot.state,
+                ),
+                Ok(connection) => {
+                    let (network, devices) = tokio::join!(
+                        connection.request(MetadataRequest::Network),
+                        connection.request(MetadataRequest::Devices { cursor, limit })
+                    );
+                    match (network, devices) {
+                        (Ok(network), Ok(devices)) => {
+                            let items: Vec<_> = devices["items"].as_array().into_iter().flatten()
+                                .map(|device| network_diagnostic_device(device, local_device_id)).collect();
+                            serde_json::json!({"protocol":network["protocol"],"capabilities":network["capabilities"],"devices":items,"nextCursor":devices["nextCursor"],"complete":devices["complete"]})
+                        }
+                        (Err(error), _) => network_diagnostic_failure(error, "metadata"),
+                        (_, Err(error)) => network_diagnostic_failure(error, "devices"),
                     }
-                },Err(error)=>serde_json::json!({"complete":false,"error":error}),
+                }
+                Err(error) => network_diagnostic_failure(error, "registry"),
             };
             serde_json::json!({"connectionId":view.id,"networkName":view.name,"state":view.snapshot.state,"data":data})
         });
@@ -5981,6 +5999,17 @@ mod task_automation_smoke;
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn network_diagnose_keeps_the_original_stage_without_cloud_details() {
+        let mut error = crate::agent_network::NetworkError::cloud("DEVICE_IDENTITY_CONFLICT", 409)
+            .at_stage("hello");
+        error.details = Some(serde_json::json!({"private": "not-for-diagnostics"}));
+        let result = network_diagnostic_failure(error, "disconnected");
+        assert_eq!(result, serde_json::json!({
+            "complete":false, "error":{"code":"DEVICE_IDENTITY_CONFLICT","stage":"hello","retryable":false}
+        }));
+    }
 
     #[test]
     fn network_diagnose_preserves_device_connection_state_without_private_metadata() {

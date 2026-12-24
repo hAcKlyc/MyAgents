@@ -466,6 +466,20 @@ function AgentNetworkContent({
                     ? "agentNetwork.reconnecting"
                     : `agentNetwork.errors.${networkErrorKey(snapshot.error)}`,
             )}
+            {snapshot.error?.stage && (
+              <span className="mt-1 block break-words">
+                {t("agentNetwork.lastFailure", {
+                  stage: snapshot.error.stage,
+                  code: snapshot.error.code,
+                })}{" "}
+                {snapshot.error.code === "DEVICE_IDENTITY_CONFLICT"
+                  ? t("agentNetwork.checkOtherInstance")
+                  : (snapshot.error.stage === "upgrade" && snapshot.error.code === "NETWORK_TRANSPORT_FAILED")
+                      || ["NETWORK_UPGRADE_REJECTED", "NETWORK_HELLO_TIMEOUT", "NETWORK_CONNECTION_CLOSED", "NETWORK_CONNECTION_TIMEOUT"].includes(snapshot.error.code)
+                    ? t("agentNetwork.checkWebSocket")
+                    : t("agentNetwork.reportFailure")}
+              </span>
+            )}
           </p>
         )}
         {showSetup && (
