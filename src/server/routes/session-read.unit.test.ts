@@ -9,11 +9,15 @@ const mocks = vi.hoisted(() => ({
     getLatestAssistantResult: vi.fn(() => ({ sessionId: 'sid', latestResult: 'latest answer' })),
     getLiveSessionOverlay: vi.fn<() => Record<string, unknown>>(() => ({ isActive: false })),
   },
+  canDeliver: vi.fn(),
   getSessionData: vi.fn(),
   isHistoryVisibleSession: vi.fn(() => true),
   pendingSessionWatchCount: vi.fn(() => 1),
   registerPendingSessionWatch: vi.fn(watch => watch),
 }));
+
+vi.mock('../session-history-visibility', () => ({canDeliverObservation: mocks.canDeliver}));
+vi.mock('../external-cli-admission', () => ({hasValidInternalCliCredential: () => true}));
 
 vi.mock('../session-engine', () => ({
   getSessionEngine: () => mocks.engine,
@@ -117,6 +121,24 @@ describe('handleSessionReadRoute', () => {
       sessionId: 'sid',
       latestResult: 'latest answer',
     });
+  });
+
+  it('checks the observer before idle reads and registers a neutral label on the active target', async () => {
+    const url = new URL('http://local/api/session-watch/register');
+    const register = () => handleSessionReadRoute(url.pathname, new Request(url, {
+      method: 'POST',
+      body: JSON.stringify({ watchId: 'watch', watcherSessionId: 'caller', targetSessionId: 'sid',
+        historyScope: 'peer:' + 'a'.repeat(64), targetLabel: 'untrusted title' }),
+    }), url);
+    mocks.engine.getLiveSessionState.mockReturnValue({ sessionState:'idle', isBusy:false });
+    mocks.canDeliver.mockResolvedValueOnce(false);
+    expect((await register())?.status).toBe(403);
+    expect(mocks.engine.getLatestAssistantResult).not.toHaveBeenCalled();
+    expect(mocks.registerPendingSessionWatch).not.toHaveBeenCalled();
+    mocks.engine.getLiveSessionState.mockReturnValue({ sessionState:'running', isBusy:true });
+    mocks.canDeliver.mockResolvedValueOnce(true);
+    expect((await register())?.status).toBe(200);
+    expect(mocks.registerPendingSessionWatch).toHaveBeenCalledWith(expect.objectContaining({targetLabel:'Session'}));
   });
 
   it('registers a pending watch only when the target matches active engine identity', async () => {

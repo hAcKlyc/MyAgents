@@ -10,7 +10,7 @@ import OverlayBackdrop from '@/components/OverlayBackdrop';
 
 interface ConfirmDialogProps {
     title: string;
-    message: string;
+    message: React.ReactNode;
     confirmText?: string;
     cancelText?: string;
     confirmLabel?: string; // Deprecated, use confirmText

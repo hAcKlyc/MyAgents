@@ -184,6 +184,7 @@ fn memory_evolution_enable_is_current(request: &ConfigureMemoryEvolutionTasksReq
     workspace_id == request.workspace_id && read_agent_configs_from_disk().into_iter().any(|agent| {
         agent.id == request.agent_id
             && agent.enabled
+            && crate::im::primary_session::effective_mode(&agent.id, true) != crate::im::types::AgentWorkspaceMode::TeamAi
             && agent.memory_evolution.as_ref().is_some_and(|config| config.enabled)
             && crate::cron_task::normalize_path(&agent.resolved_workspace_path) == crate::cron_task::normalize_path(&request.workspace_path)
             && !is_agent_workspace_archived(&agent)

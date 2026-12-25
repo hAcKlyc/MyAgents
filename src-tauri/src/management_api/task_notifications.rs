@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct SourceContext {
     sidecar_id: String,
+    #[serde(default)]
+    direct_primary: bool,
     queue_id: String,
     task_id: Option<String>,
     history_scope: Option<String>,
@@ -26,7 +28,7 @@ fn task_source_scope(scope: Option<String>) -> Result<String, String> {
             }
             let mut parts = value.split(':');
             match parts.next() {
-                Some("peer") => {}
+                Some("peer" | "team") => {}
                 Some("bound") if parts.next().is_some_and(|id| !id.is_empty()) => {}
                 _ => return false,
             }
@@ -83,7 +85,11 @@ pub(super) async fn creation_context(
         }
         None => (None, None),
     };
+    let direct_team_primary = scope.primary_agent_id.filter(|agent|
+        scope.team_primary && context.direct_primary && context.conversation.is_none()
+            && parent_policy.is_none() && history_scope == im::primary_session::team_scope(agent));
     Ok(CreationContext {
+        direct_team_primary,
         history_scope: Some(history_scope),
         conversation: context.conversation,
         parent_policy,
@@ -141,8 +147,8 @@ pub(super) async fn authorize(headers: HeaderMap, Json(request): Json<Receipt>) 
         if let Some(project_id) = d.primary_workspace_id.as_deref() {
             let evidence = request.include_binding_evidence.then(||
                 super::binding_evidence::observe(d.agent_id.as_deref(), None, false)).transpose()?;
-            let agent = im::primary_session::personal_agent_for_project(project_id)
-                .filter(|agent| Some(&agent.id) == d.agent_id.as_ref());
+            let agent = im::primary_session::primary_agent_for_project(project_id)
+                .filter(|agent| Some(&agent.id) == d.agent_id.as_ref() && d.policy.matches_primary(agent));
             return Ok(match agent {
                 None => json!({"ok":true,"accepted":false,"code":"failed","error":task::notification::PRIMARY_UNAVAILABLE}),
                 Some(agent) if agent.primary_session_id != d.target_session_id => json!({"ok":true,"accepted":false,"code":"binding_changed","error":"Primary chat changed before dispatch"}),
@@ -231,11 +237,7 @@ pub(super) async fn validate_update(
     let Some(store) = task::get_task_store() else {
         return Err("Task store unavailable".into());
     };
-    if let Some(scope) = context
-        .history_scope
-        .as_deref()
-        .filter(|s| *s != "personal")
-    {
+    if let Some(scope) = context.history_scope.as_deref() {
         let task = store.get(&input.id).await.ok_or_else(scope_denied)?;
         if !task.visible_in_scope(Some(scope)) {
             return Err(scope_denied());
@@ -287,6 +289,7 @@ mod tests {
         for scope in [
             "personal".to_owned(),
             format!("peer:{hash}"),
+            format!("team:{hash}"),
             format!("bound:session:{hash}"),
         ] {
             assert_eq!(task_source_scope(Some(scope.clone())).unwrap(), scope);

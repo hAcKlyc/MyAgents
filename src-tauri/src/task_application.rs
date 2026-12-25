@@ -237,10 +237,14 @@ impl<'a> TaskApplication<'a> {
         if config.primary_session == Some(true) && primary_project.is_none() {
             return Err(TaskApplicationError::mutation(crate::task::notification::PRIMARY_UNAVAILABLE.into()));
         }
-        if let Some((project_id, _)) = primary_project {
-            if config.primary_session.is_none() {
-                config.primary_session = Some(context.parent_primary_for(&project_id).unwrap_or(true));
+        if let Some((project_id, owner)) = primary_project {
+            if source == Some(crate::task::TransitionSource::Ui)
+                && config.primary_session == Some(true) && !config.matches_primary(&owner) {
+                return Err(TaskApplicationError::mutation("Primary chat changed. Select the current recipient again.".into()));
             }
+            context.resolve_primary(&mut config, &project_id, &owner);
+        } else {
+            config.primary_team_agent_id = None;
         }
         if config.source.as_deref() != Some("parent-task") { crate::task::notification::freeze_channel_owner(&mut config).map_err(TaskApplicationError::mutation)?; }
         if let Some(app) = crate::logger::get_app_handle() {

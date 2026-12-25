@@ -15,7 +15,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React 前端提供多
 ### 核心术语约定
 
 - **Project 与 Agent** 通过 `Project.agentId` 关联。Project 管理工作区目录和用途，Agent 管理默认配置与渠道。路径可变，按[工作区身份](../src/shared/agentWorkspaceIdentity.ts)核对归属。
-- **Agent 模式** 由[共享策略](../src/shared/proactiveAgentPolicy.ts)判定。Project 的 `purpose` 为 `team-ai` 时优先使用 Team AI。其他工作区按 Agent 的 `enabled` 区分项目工作区（`standard`）和 Agent 助理（`personal-proactive`）。仅后者提供桌面与已绑定私聊共享的**主对话**。
+- **Agent 模式** 由[共享策略](../src/shared/proactiveAgentPolicy.ts)判定。Project 的 `purpose` 为 `team-ai` 时优先使用 Team AI。其他工作区按 Agent 的 `enabled` 区分项目工作区（`standard`）和 Agent 助理（`personal-proactive`）。Team AI 与 Agent 助理按需创建桌面**主对话**，只有后者可绑定私聊。模式切换保留原会话历史，按新角色重新建立主对话。
 - **工作 Agent** 是工作区内的专家预设，派发后在独立会话执行。**内置小助理**使用自己的内部工作区，其当前会话和默认配置属于小助理自己。
 - **Record** 保存文字和录音。**Task** 跟踪可独立调度的工作。**会话 Goal** 复用当前会话续跑。**Space Goal** 在云端组织 Issue。
 - **AgentNet** 让设备上的 Agent 即时协作。**Space** 管理成员、Issue 与注册身份。开放 Agent 与在 Space 注册 Agent 各自授权。

@@ -25,6 +25,9 @@ import ScheduleTypeTabs from '@/components/scheduled-tasks/ScheduleTypeTabs';
 import CustomSelect from '@/components/CustomSelect';
 import NotificationConfigEditor from '@/components/task-center/NotificationConfigEditor';
 import type { NotificationConfig } from '@/../shared/types/task';
+import { useConfig } from '@/hooks/useConfig';
+import { primaryNotificationChecked } from '@/config/services/agentConfigService';
+import { workspacePathsEqual } from '@/../shared/workspacePath';
 import { useDeliveryChannels } from '@/hooks/useDeliveryChannels';
 import { type EndMode, deriveInitialEndMode } from './cronEndMode';
 
@@ -148,6 +151,9 @@ function CronTaskSettingsForm({
     : (executionTarget === 'current_session' ? 'single_session' : 'new_session');
 
   const [notification, setNotification] = useState<NotificationConfig>(initialConfig?.notification ?? { desktop: initialConfig?.notifyEnabled ?? true, version: 1, im: { type: 'off' } });
+  const { config, projects } = useConfig();
+  const matches = projects.filter(project => workspacePath && workspacePathsEqual(project.path, workspacePath));
+  const primarySession = primaryNotificationChecked(config, matches.length === 1 ? matches[0] : undefined, notification, !editingTask);
   const [notifyEnabled, setNotifyEnabled] = useState(initialConfig?.notifyEnabled ?? true);
   const [deliveryBotId, setDeliveryBotId] = useState(initialConfig?.delivery?.botId ?? '');
   const { options: deliveryOptions, hasChannels, resolveDelivery } = useDeliveryChannels(workspacePath);
@@ -250,9 +256,9 @@ function CronTaskSettingsForm({
       executionTarget,
       schedule: schedule ?? undefined,
       delivery: isGoalMode ? delivery : undefined,
-      notification: isGoalMode ? undefined : notification,
+      notification: isGoalMode ? undefined : { ...notification, primarySession },
     });
-  }, [isValid, isGoalMode, notification, taskKind, initialPrompt, schedule, intervalMinutes, runMode, notifyEnabled, deliveryBotId, resolveDelivery, endMode, aiCanExit, useDeadline, deadline, useMaxExecutions, maxExecutions, executionTarget, isAtSchedule, onConfirm]);
+  }, [isValid, isGoalMode, notification, primarySession, taskKind, initialPrompt, schedule, intervalMinutes, runMode, notifyEnabled, deliveryBotId, resolveDelivery, endMode, aiCanExit, useDeadline, deadline, useMaxExecutions, maxExecutions, executionTarget, isAtSchedule, onConfirm]);
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center">

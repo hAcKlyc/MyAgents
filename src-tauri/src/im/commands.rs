@@ -1906,6 +1906,7 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
     if patch.enabled.is_some()
         || patch.memory_auto_update_config_json.is_some()
         || patch.memory_evolution_config_json.is_some()
+        || patch.reconcile_primary_mode
     {
         let updated_agent = read_agent_configs_from_disk()
             .into_iter()
@@ -1913,10 +1914,12 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
             .ok_or_else(|| format!("Agent {} not found in persisted config", agent_id))?;
         let archived = is_agent_workspace_archived(&updated_agent);
 
-        if patch.enabled.is_some() || patch.memory_auto_update_config_json.is_some() {
+        let personal = super::primary_session::effective_mode(&agent_id, updated_agent.enabled)
+            == super::types::AgentWorkspaceMode::PersonalProactive;
+        if patch.enabled.is_some() || patch.reconcile_primary_mode || patch.memory_auto_update_config_json.is_some() {
             let mut memory_auto_update = updated_agent.memory_auto_update.clone();
             if let Some(config) = memory_auto_update.as_mut() {
-                config.enabled = updated_agent.enabled && config.enabled && !archived;
+                config.enabled = personal && config.enabled && !archived;
             }
             crate::memory_auto_update::configure_memory_auto_update_task(
                 crate::memory_auto_update::ConfigureMemoryAutoUpdateTaskRequest {
@@ -1929,8 +1932,8 @@ pub(crate) async fn reload_agent_config_from_disk<R: Runtime>(
             .await?;
         }
 
-        if patch.enabled.is_some() || patch.memory_evolution_config_json.is_some() {
-            let evolution_enabled = updated_agent.enabled
+        if patch.enabled.is_some() || patch.reconcile_primary_mode || patch.memory_evolution_config_json.is_some() {
+            let evolution_enabled = personal
                 && updated_agent
                     .memory_evolution
                     .as_ref()

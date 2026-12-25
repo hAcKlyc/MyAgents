@@ -3,7 +3,7 @@ import type {HistoryPicker,HistoryReturn} from '../search/history';
 import '../history-search.css';
 import { BulkCloseContext, type RegisterBulkCloseBlocker } from '@/tab-workspace/bulkClose';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
-import { resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
+import { currentPrimaryId, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import { resolveAgentWorkspaceProjections, selectUsableAgentWorkspaceRecords } from '../../../shared/agentWorkspaceIdentity';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import {
@@ -678,8 +678,8 @@ export default memo(function GlobalSidebar({
     const ids = new Map<string, string | undefined>();
     const { agentProjections } = resolveAgentWorkspaceProjections(projects, config.agents ?? []);
     for (const { project, agent } of agentProjections) {
-      if (project?.agentId === agent.id && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) === 'personal-proactive') {
-        ids.set(project.id, agent.primarySessionId ?? undefined);
+      if (project?.agentId === agent.id && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) !== 'standard') {
+        ids.set(project.id, currentPrimaryId(agent, project.purpose));
       }
     }
     return ids;

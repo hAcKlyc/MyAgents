@@ -188,6 +188,12 @@ beforeAll(async () => {
       response.end(JSON.stringify({ok:true, sessionId:'source-session', binding: chatBinding,
         targetScope: body.targetTaskId === 'same-chat' ? chatBinding :
           body.targetTaskId === 'legacy' ? null : body.targetTaskId === 'denied' ? 'deny' : 'personal'}));
+    } else if (path.startsWith('/api/task/list?')) {
+      response.end(JSON.stringify({ ok: true, tasks: [
+        { id: 'desktop', historyScope: 'personal' },
+        { id: 'member', historyScope: 'peer:' + 'f'.repeat(64) },
+        { id: 'team', historyScope: 'team:' + 'b'.repeat(64) },
+      ] }));
     } else if (path === '/api/task/update') {
       // This fixture has no active turn. The host rechecks the queue before editing.
       response.end(JSON.stringify({ ok: false, code: 'TASK_SCOPE_DENIED', error: 'Task operation unavailable' }));
@@ -718,6 +724,15 @@ describe("shipped channel CLI through the production Session router", () => {
     }
     expect(calls.slice(start).filter(c => c.path.startsWith('/api/task/') || c.path.startsWith('/api/cron/'))).toEqual([]);
   });
+  it('retains authorized app-wide Task access outside a model Session', async () => {
+    const response = await fetch(`http://127.0.0.1:${hosts.global.port}/api/admin/task/list`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${externalToken}` },
+      body: JSON.stringify({ workspaceId: 'target-project', visibilityScope: 'deny' }),
+    });
+    expect(await response.json()).toMatchObject({ success: true, data: [
+      { id: 'desktop' }, { id: 'member' }, { id: 'team' },
+    ] });
+  });
   it('checks chat ownership before stopping, editing or revealing the state of a recurring Task', async ({ onTestFinished }) => {
     const {home} = hosts.session;
     chatBinding = 'peer:' + 'f'.repeat(64);
@@ -752,6 +767,8 @@ describe("shipped channel CLI through the production Session router", () => {
       const url = calls.findLast(c => c.path.startsWith(`/api/${route}?`))!.path;
       expect(new URLSearchParams(url.split('?')[1]).get('visibilityScope')).toBe(chatBinding);
     }
+    expect(await taskRequest('task/list', { workspaceId: 'target-project', visibilityScope: 'personal' }))
+      .toMatchObject({ success: true, data: [{ id: 'member' }] });
     await taskRequest('task/get', { idempotencyKey: 'reminder', workspaceId: 'target-project', visibilityScope: 'personal' });
     const lookup = calls.findLast(c => c.path.startsWith('/api/task/get?'))!.path;
     const query = new URLSearchParams(lookup.split('?')[1]);

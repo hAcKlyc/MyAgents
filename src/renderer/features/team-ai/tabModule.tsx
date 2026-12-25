@@ -7,6 +7,7 @@ import type { SessionMetadata } from '@/api/sessionClient';
 const TeamAi = lazy(() => import('@/pages/TeamAi'));
 export interface TeamAiBinding {
   onCreate: () => void;
+  onOpenPrimarySession?: (project: Project) => void;
   onOpenSession: (session: SessionMetadata, project: Project) => unknown;
   onSelectProject: (tabId: string, projectId: string) => void;
 }

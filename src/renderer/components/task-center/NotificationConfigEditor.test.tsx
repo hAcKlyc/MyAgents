@@ -26,8 +26,8 @@ vi.mock("react-i18next", () => ({
 vi.mock("@/features/team-ai/client", () => ({ teamChannels: loadPeers }));
 vi.mock("@/hooks/useConfig", () => ({
   useConfig: () => ({
-    config: { agents: [{ id: "assistant", enabled: true }, { id: "project", enabled: false }] },
-    projects: [{ id: "assistant", agentId: "assistant" }, { id: "project", agentId: "project" }],
+    config: { agents: [{ id: "assistant", enabled: true }, { id: "project", enabled: false }, { id: "team", enabled: false }] },
+    projects: [{ id: "assistant", agentId: "assistant" }, { id: "project", agentId: "project" }, { id: "team", agentId: "team", purpose: "team-ai" }],
   }),
 }));
 vi.mock("@/hooks/useDeliveryChannels", () => ({
@@ -92,6 +92,14 @@ describe("shared Task notification editor", () => {
     expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ desktop: true, primarySession: false }));
     rerender(editor("assistant", false));
     expect(screen.getByRole("switch", { name: "notifications.primaryTitle" })).not.toBeChecked();
+    rerender(editor("team", true));
+    expect(screen.getByRole("switch", { name: "notifications.primaryTitle" })).not.toBeChecked();
+    fireEvent.click(screen.getByRole("switch", { name: "notifications.primaryTitle" }));
+    expect(changed).toHaveBeenLastCalledWith(expect.objectContaining({ primarySession: true, primaryTeamAgentId: "team" }));
+    rerender(<NotificationConfigEditor workspaceId="team" value={{ desktop: true, primarySession: true }} onChange={changed} />);
+    expect(screen.getByRole("switch", { name: "notifications.primaryTitle" })).not.toBeChecked();
+    rerender(<NotificationConfigEditor workspaceId="team" value={{ desktop: true, primarySession: true, primaryTeamAgentId: "team" }} onChange={changed} />);
+    expect(screen.getByRole("switch", { name: "notifications.primaryTitle" })).toBeChecked();
     rerender(editor("project", true));
     expect(screen.queryByRole("switch", { name: "notifications.primaryTitle" })).not.toBeInTheDocument();
   });

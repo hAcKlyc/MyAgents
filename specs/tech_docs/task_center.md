@@ -140,7 +140,8 @@ Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 
 
 Rust `task::notification` 统一管理通知策略与持久化投递记录：
 
-- **目标与主对话开关继承**：创建 Task 时 IM 目标优先级为「显式参数 → 当前执行父 Task 策略（含关闭）→ 宿主验证的发起聊天 → 关闭」（GUI 与无宿主上下文 CLI 不猜测来源）；桌面开关与订阅事件分别继承。「投送到主对话」为独立开关（仅 Agent 助理工作区具备主对话，按「显式值 → 同工作区父 Task 设置 → 工作区默认」解析，旧任务缺省关闭）。Node 仅从内部 `SessionEngine` 快照生成来源上下文并丢弃调用方自报的 `notificationContext`，Management API 复验 Sidecar 代次、父 Task 与队列项；CLI 接入见 [`cli_architecture.md#task-通知`](cli_architecture.md#task-通知)。
+- **主对话回报范围**。Agent 助理默认开启。Team AI 仅从当前团队主对话直接指令或心跳创建时默认开启，成员聊天默认回原聊天。配置与派发快照通过 `primaryTeamAgentId` 记录团队收件人，缺失表示原个人角色。模式切换关闭失效开关并终结未接纳旧通知，结算、重新派发和接纳时核对所属角色。换新只更新同角色的未接纳投递目标。旧团队轮次在切回个人模式后创建任务时不继承个人默认开关。编辑时迁移工作区不转移旧授权，宿主会核验整表提交的收件人与当前角色。
+- **目标与主对话开关继承**：创建 Task 时 IM 目标优先级为「显式参数 → 当前执行父 Task 策略（含关闭）→ 宿主验证的发起聊天 → 关闭」（GUI 与无宿主上下文 CLI 不猜测来源）；桌面开关与订阅事件分别继承。「投送到主对话」为独立开关（显式值优先，其次继承同工作区且角色匹配的父策略，旧任务缺省关闭）。Node 仅从内部 `SessionEngine` 快照生成来源上下文并丢弃调用方自报的 `notificationContext`，Management API 复验 Sidecar 代次、父 Task 与队列项；CLI 接入见 [`cli_architecture.md#task-通知`](cli_architecture.md#task-通知)。
 - **事件订阅与合并**：普通任务默认订阅 `notification::DEFAULT_EVENTS`（`execution, done, blocked, endCondition`），有父任务时继承其订阅。`task wake` 未指定事件时再与 `done, blocked, endCondition` 取交集。显式列表替换默认值，空数组关闭全部事件。事件选择与投递目标独立。单次收尾命中的多个事件（如自然结束同时命中 `execution, done, endCondition`）合并为一条通知；`lastExecution.notification` 在同一收尾事务内写入本次决策原因（`not-subscribed / disabled / internal-task / desktop-only / delivery-recorded`）与可选 `deliveryId`，后续策略修改不改写历史快照。
 - **IM 互斥目标（v1）**：`current` 为输入简写，落盘前须解析为以下四类之一（旧 `botChannelId` 按唯一归属兼容，未知版本使 Store 只读）：
 

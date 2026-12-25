@@ -173,7 +173,7 @@ Node `src/server/admin-api.ts::validateTaskOverrides()` 在落盘前联合校验
 
 ### Task 计划入口
 
-个人助理主对话中，宿主核验了当前绑定的私聊直发指令与桌面指令按同一 `personal` 范围管理任务，新建任务也保存为 `personal`。独立私聊、群聊和 Team AI 聊天按各自的 `peer` 范围管理。跨会话委派和创建幂等键保留原绑定来源，解绑后无法继续以该绑定调用。进入主对话的委派和父任务仍受原来源限制。已有任务不改写归属。按键查询和重复创建均按当前权限复核原任务范围，查询不可见的键与查询不存在的键返回相同结果。
+个人助理主对话中，宿主核验了当前绑定的私聊直发指令与桌面指令按同一 `personal` 范围管理任务，新建任务也保存为 `personal`。独立私聊与群聊各自使用 `peer` 范围。Team AI 主对话及其委派工作使用宿主核验的 `team` 范围。状态与观察在读取标签和最新结果前也要检查范围。混合历史保持不可读，绑定仍匹配的固定任务可在原聊天执行。跨会话委派和创建幂等键保留原绑定来源，解绑后无法继续以该绑定调用。进入主对话的委派和父任务仍受原来源限制。已有任务不改写归属。按键查询和重复创建均按当前权限复核原任务范围，查询不可见的键与查询不存在的键返回相同结果。
 
 会话内的普通 Task 和兼容 Cron 操作按当前聊天与委派来源校验。来源无法确认时拒绝创建。受限来源只能查看和管理范围相同的任务，停止与恢复共用此检查。拒绝时返回 `TASK_SCOPE_DENIED` 和桌面任务中心提示，不透露任务是否存在或正在运行。旧任务缺少范围或记录为 `deny` 时不自动改写归属，可在桌面任务中心管理。通过授权后，已启用或验证中的普通字段编辑返回 `update_rejected_running`。等待中计划的时间与预算调整沿用原有规则。
 
@@ -195,7 +195,7 @@ Node `src/server/admin-api.ts::validateTaskOverrides()` 在落盘前联合校验
 <a id="task-通知"></a>
 ### Task 通知
 
-Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用方自报的 `notificationContext`，仅从当前内部 `SessionEngine` 活跃轮次提取 Channel 快照或父 Task 执行身份，再由 Rust 校验 Sidecar 代次、作用域与执行记录（外部 CLI 与无活动上下文的 Global Sidecar 不可借用其他 Session 来源）。`--notificationPrimarySession true|false` 独立控制 Agent 助理工作区的主对话通知，与 IM 通知分别配置；`task notification` 仅管理投递记录，重试不重跑业务。策略与状态机见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)。
+Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用方自报的 `notificationContext`，仅从当前内部 `SessionEngine` 活跃轮次提取 Channel 快照或父 Task 执行身份，再由 Rust 校验 Sidecar 代次、作用域与执行记录（外部 CLI 与无活动上下文的 Global Sidecar 不可借用其他 Session 来源）。`--notificationPrimarySession true|false` 独立控制 Agent 助理或 Team AI 的主对话通知，与 IM 通知分别配置；`task notification` 仅管理投递记录，重试不重跑业务。策略与状态机见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)。
 
 - **Record 与官方内置工具（AnyDoc / Speech / Vision）**：
   - `myagents record`（`list/get/create/delete`）为统一入口，`get` 返回含正文的完整记录，`delete` 先取消关联转写再经 Rust `RecordStore` 删除；`myagents thought` 仅作历史兼容保留。

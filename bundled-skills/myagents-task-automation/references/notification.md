@@ -6,7 +6,7 @@
 
 从普通 Agent 或 Team AI 的 Channel 对话发起时，IM 通知默认回到原 Channel 和 sessionKey。GUI 或无宿主上下文的 CLI 默认关闭 IM。Task 内创建后续任务时默认继承父任务本轮的 IM 策略，包括关闭。不要从提示词猜测来源 ID。
 
-在 Agent 助理工作区，新普通 Task 默认把命中的结果交给主对话 Agent 响应。优先使用同工作区父 Task 已保存的主对话设置。用 `--notificationPrimarySession true|false` 显式覆盖。更新时省略此参数保留原设置。`--notificationTarget off` 只关闭 IM。通过 `task get` 核对主对话策略和交接，`handed-off` 表示该会话已接纳输入。
+在 Agent 助理工作区，新普通 Task 默认把命中的结果交给主对话 Agent 响应。Team AI 主对话的直接委托或心跳创建 Task 时默认回报主对话。成员私聊和群聊只默认回原聊天，桌面手动新建和外部 CLI 默认不回报主对话。优先使用同工作区且仍适用的父 Task 主对话设置。切换个人和团队模式后，向新角色回报需要重新开启。用 `--notificationPrimarySession true|false` 显式覆盖。在同一工作区和角色下更新时省略此参数保留原设置。迁移任务到其他工作区时，需要重新选择主对话投送。`--notificationTarget off` 只关闭 IM。通过 `task get` 核对主对话策略和交接，`handed-off` 表示该会话已接纳输入。
 
 ## 筛选通知事件
 

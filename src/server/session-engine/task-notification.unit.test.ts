@@ -165,6 +165,19 @@ describe("Task result Session handoff", () => {
 });
 
 describe("Task notification source admission", () => {
+  it("distinguishes direct team turns from forwarded instructions", () => {
+    const scope = "team:" + "c".repeat(64);
+    const source = {
+      getExecutionTurnId: () => "queue",
+      getCurrentTurnIdentity: () => null,
+      getNotificationConversation: () => null,
+      getHistoryRestrictions: vi.fn((): string[] => []),
+    } as unknown as SessionEngine;
+    const request = () => taskNotificationContext(source, { notificationContext: { directPrimary: true } }, { kind:"internal" }, scope);
+    expect(request()).toMatchObject({notificationContext:{ directPrimary:true, historyScope:scope }});
+    vi.mocked(source.getHistoryRestrictions).mockReturnValue([scope]);
+    expect(request().notificationContext).not.toHaveProperty("directPrimary");
+  });
   it("strips forged context for external/global callers and uses only the frozen internal turn", () => {
     const source = {
       getExecutionTurnId: vi.fn(() => "q1"),

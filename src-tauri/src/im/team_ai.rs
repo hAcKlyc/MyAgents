@@ -416,7 +416,8 @@ async fn known_session(
         || history
             .iter()
             .any(|p| p.session_key == key && p.session_ids.iter().any(|id| id == session));
-    if !known {
+    if !known || super::primary_session::has_committed_primary_pointer(session)
+        || crate::session_metadata::persisted_history_scope(session).is_some_and(|s| s.starts_with("team:") || s == "primary") {
         return Err("Session is not associated with this conversation".into());
     }
     metadata(&cfg.resolved_workspace_path, session).await?;

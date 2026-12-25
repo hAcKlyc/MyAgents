@@ -76,8 +76,10 @@ export class SiblingBoardCursor {
   private async observe(id: string, liveIds: readonly string[]): Promise<SiblingBoard | undefined> {
     const all = getAllSessionMetadata();
     const current = all.find(row => row.id === id);
-    if (!current) return;
-    const rows = all.filter(row => row.id !== id && !row.systemMaintenanceKind && isHistoryVisibleSession(row)
+    if (!current || current.historyScope?.startsWith('team:')) return;
+    const rows = all.filter(row => row.id !== id && !row.historyScope?.startsWith('team:')
+      && !row.historyScope?.startsWith('peer:') && row.historyScope !== 'deny'
+      && !row.systemMaintenanceKind && isHistoryVisibleSession(row)
       && sessionBelongsToWorkspace(row, current.projectId ?? undefined, current.agentDir));
     const live = new Set(liveIds);
     const activity = new Map<string, Activity>();

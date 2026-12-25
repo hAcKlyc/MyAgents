@@ -1052,7 +1052,7 @@
         "team-ai": "在 Team AI 中管理团队会话"
       },
       "leaveTeamTitle": "移出 Team AI",
-      "leaveTeamMessage": "切换模式会将此工作区移出 Team AI。",
+      "leaveTeamMessage": "团队主对话保留为历史，不会绑定成员私聊。请检查共享清单 HEARTBEAT.md，按新模式重新设置任务回报。",
       "proactiveTitle": "主动 Agent 模式",
       "proactiveDescription": "统一开启心跳感知、夜间记忆更新和长期记忆进化，让 AI 持续感知并维护工作区。",
       "enabled": "主动 Agent 模式已开启",
@@ -1219,6 +1219,7 @@
       "lastRunFailure": "上次执行失败 · {{time}}"
     },
     "heartbeat": {
+      "teamDescription": "心跳在团队主对话运行，不会自动发送给任何成员。",
       "title": "心跳感知",
       "descriptionPrefix": "定期检查",
       "descriptionSuffix": "中的任务，清单为空时跳过。",

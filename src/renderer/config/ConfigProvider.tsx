@@ -1009,7 +1009,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Otherwise only a real Project catalog change (e.g. unhiding) needs fanout.
         if (catalogChanged && !identityResult.changed) notifyConfigChanged('addProject');
 
-        const modeAgentIds = new Set(identityResult.createdAgents.filter(agent => agent.enabled).map(agent => agent.id));
+        const modeAgentIds = new Set(identityResult.createdAgents.filter(agent => agent.enabled || agent.teamHeartbeatIndependent).map(agent => agent.id));
         // Full mode reconciliation can change primarySessionId, so include existing Agents in the reload below.
         if (reconcileMode === 'primary' && project.agentId) modeAgentIds.add(project.agentId);
         for (const agentId of modeAgentIds) await reconcileProjectAgentMode(agentId, 'primary');
@@ -1017,6 +1017,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
             await reconcileProjectAgentMode(project.agentId, 'heartbeat');
         }
         for (const createdAgent of identityResult.createdAgents) {
+            if (createdAgent.teamHeartbeatIndependent) continue;
             if (createdAgent.memoryAutoUpdate?.enabled) {
                 try {
                     await configureMemoryAutoUpdateTaskForAgent(createdAgent, project.path);

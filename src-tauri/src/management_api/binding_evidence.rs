@@ -97,7 +97,7 @@ pub(super) fn observe(
                 key: "agentId",
                 values: &agent_id,
             }],
-            fields: &["id", "path", "purpose", "archivedAt"],
+            fields: &["id", "path", "purpose", "archivedAt", "hidden"],
         }],
     )?;
     let agent_row = [
@@ -110,9 +110,9 @@ pub(super) fn observe(
     let mut config_checks = vec![Check {
         steps: &agent_row,
         fields: if heartbeat {
-            &["enabled", "primarySessionId", "heartbeat.enabled"]
+            &["enabled", "primarySessionId", "teamPrimary", "heartbeat.enabled", "teamHeartbeatIndependent"]
         } else {
-            &["enabled", "primarySessionId"]
+            &["enabled", "primarySessionId", "teamPrimary"]
         },
     }];
     if let Some(peer) = peer {

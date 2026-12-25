@@ -1502,7 +1502,7 @@ async function routeAdminApi(
   let historyScope: string | undefined;
   let checkBoundPermission: import('./admin-api').CheckBoundPermission | undefined;
   const scoped = taskSurface && !['task/readme','cron/readme','cron/exit','task/reschedule','task/trigger/validate','task/create-attached'].includes(route);
-  if (scoped || ['session/start', 'session/send', 'session/watch'].includes(route)) {
+  if (scoped || ['session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
     // Reads, scheduling and edits must authorize the same Task ID the handler uses.
     const taskId = scoped ? payload.taskId ?? payload.id : undefined;
     if (scoped) {
@@ -1511,11 +1511,18 @@ async function routeAdminApi(
         return { success: false, code: 'TASK_ID_INVALID', error: 'Provide a single valid Task ID.' };
       }
     }
-    const { historyAuthority, canBindTaskSession } = await import('./session-history');
+    const { historyAuthority, canBindTaskSession, canObserveSession } = await import('./session-history');
     const auth = await historyAuthority(taskSurface && caller.kind === 'internal' && caller.terminal
       ? { kind: 'external-cli' } : caller, credential,
       typeof taskId === 'string' ? taskId : undefined);
     historyScope = scoped ? auth.taskScope : auth.delegation;
+    if (route === 'session/state' || route === 'session/watch') {
+      const id = route === 'session/watch' ? payload.targetSessionId : payload.sessionId;
+      const remote = typeof id === 'string' && (await import('@myagents/agent-network-protocol')).isNetworkReference(id);
+      if (remote ? auth.scope !== 'personal' : !canObserveSession(id, auth)) {
+        return { success: false, code: 'SESSION_NOT_FOUND', error: 'Session not available.' };
+      }
+    }
     if (scoped) {
       const current = auth.current;
       const modern = route === 'task/wake' || route === 'task/create';
@@ -1530,10 +1537,12 @@ async function routeAdminApi(
         payload.actor = 'agent';
         payload.source = 'cli';
       }
-      if (route === 'cron/list' || route === 'cron/status' || route === 'task/get') payload.visibilityScope = historyScope;
+      if (route === 'task/get' || (internal && (route === 'cron/list' || route === 'cron/status'))) payload.visibilityScope = historyScope;
       if (route === 'task/list') {
         payload.session = target;
-        payload.visibilityScope = historyScope;
+        // Authenticated app administration has no model Session. Match its
+        // by-ID access and never use a client-provided visibility scope.
+        if (internal) payload.visibilityScope = historyScope;
         payload.callerSession = current;
       }
       if (useCurrent && route !== 'task/list') payload.preselectedSessionId = current;
@@ -3972,6 +3981,7 @@ async function main() {
           runtime?: string;
           runtimeSource?: RuntimeSource;
           seedMaxPermission?: boolean;
+          historyScope?: string;
           /** Rust marks an explicit selection separately from an inherited primary snapshot. */
           validateRuntimeSelection?: boolean;
           providerExecutionIdentity?: RuntimeBackedProviderIdentity;
@@ -4304,6 +4314,8 @@ async function main() {
         // Ordinary desktop births use their own Sidecar above and never wait here.
         const session = await createSession(agentDirValue, {
           ...baseSnapshot,
+          ...(typeof payload.historyScope === 'string' && /^team:[a-f0-9]{64}$/.test(payload.historyScope)
+            ? { historyScope: payload.historyScope } : {}),
           ...(selectedWorkspace ? {
             projectId: selectedWorkspace.projectId,
             relatedWorkspacePaths: selectedWorkspace.relatedWorkspacePaths,
@@ -11970,7 +11982,8 @@ description: >
                 if (!validation.accepted) return { queued: false, error: validation.error };
                 images = await channelHandoffImages(handoff, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd(), eventId);
               }
-              if (sessionMeta?.historyScope?.startsWith('peer:') && sessionMeta.historyScope !== inboxMeta?.historyScope) {
+              if ((sessionMeta?.historyScope?.startsWith('peer:') || sessionMeta?.historyScope?.startsWith('team:')) &&
+                  sessionMeta.historyScope !== inboxMeta?.historyScope) {
                 const { historyDispatchGuard } = await import('./session-history');
                 beforeDispatch = historyDispatchGuard(sessionId, inboxMeta?.historyScope, beforeDispatch);
               }

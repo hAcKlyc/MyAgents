@@ -118,7 +118,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     const { project, agent, config, mode, identityError } = useWorkspaceSettingsTarget(openingPath, stableProjectId);
     if (!stableProjectId && project) setOpeningProjectId(project.id);
     const agentDir = project?.path ?? openingPath;
-    const assistant = mode === 'personal-proactive';
+    const hasHeartbeat = mode !== 'standard';
     const runtime = resolveAgentRuntimeSelection(agent, config.defaultIntegratedRuntime);
     const showPlugins = !!project && !identityError && (runtime === 'builtin' || runtime === 'dsh' || agentUsesManagedCodexProvider(agent))
         && config.plugins?.some(plugin => config.enabledPlugins?.[plugin.id] === true);
@@ -152,7 +152,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     // Map legacy 'agent' tab to 'general' for backward compat (Settings page passes 'agent')
     const resolvedInitialTab: Tab | 'tasks' = initialTab === 'agent' ? 'general' : (initialTab ?? 'general');
     const [tab, setActiveTab] = useState<Page>(initialSelect?.scope === 'project' ? 'skills' : resolvedInitialTab);
-    const activeTab = tab === 'memory' && !assistant ? 'general' : tab;
+    const activeTab = tab === 'memory' && !hasHeartbeat ? 'general' : tab;
     if (activeTab !== tab) setActiveTab(activeTab);
     // Lazy-init from initialSelect — overlay re-mounts on each open, so first-mount
     // capture is enough; the user cannot trigger a second "设置" while the overlay
@@ -301,7 +301,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
         setDetailView({ type: 'none' });
         setActiveTab(next);
     };
-    const label = (key: Page) => t(`agentSettings.panel.tabs.${pages[key][0]}`);
+    const label = (key: Page) => key === 'memory' && mode === 'team-ai' ? t('agentSettings.heartbeat.title') : t(`agentSettings.panel.tabs.${pages[key][0]}`);
     const navItem = (key: Page) => {
         const Icon = pages[key][1];
         return (
@@ -337,7 +337,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
                         {navItem('general')}
                         <h3 className="px-3 pt-5 pb-1 text-xs font-medium text-[var(--ink-muted)]">{t('agentSettings.panel.proactive')}</h3>
                         {navItem('tasks')}
-                        {assistant && navItem('memory')}
+                        {hasHeartbeat && navItem('memory')}
                         <h3 className="px-3 pt-5 pb-1 text-xs font-medium text-[var(--ink-muted)]">{t('agentSettings.panel.content')}</h3>
                         {navItem('system-prompts')}
                         <div ref={setFileSlot} />

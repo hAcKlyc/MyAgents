@@ -335,6 +335,7 @@ impl ChannelOwner {
         let HandoffRequest {
             conversation,
             source_session,
+            from_team_primary,
             source_world,
             text,
             context,
@@ -395,6 +396,9 @@ impl ChannelOwner {
         let world = conversation.world(channel, &self.adapter.routing_platform()?);
         let imported = import_attachments(&workspace, &message.message_id, attachments).await?;
         let mut handoff = json!({"target":world,"context":context});
+        if from_team_primary {
+            handoff["teamPrimarySource"] = json!(source_session);
+        }
         if let Some(source) = source_world {
             handoff["source"] = source;
         }
@@ -433,6 +437,7 @@ impl ChannelOwner {
 pub(crate) struct HandoffRequest {
     pub conversation: Conversation,
     pub source_session: String,
+    pub from_team_primary: bool,
     pub source_world: Option<Value>,
     pub text: String,
     pub context: String,

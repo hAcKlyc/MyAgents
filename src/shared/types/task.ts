@@ -220,6 +220,8 @@ export interface NotificationConfig {
   version?: 1;
   desktop: boolean;
   primarySession?: boolean;
+  /** Selected team recipient. The host verifies this against the current Project. */
+  primaryTeamAgentId?: string;
   im?: NotificationTarget;
   source?: string;
   error?: string;

@@ -63,7 +63,9 @@ it('validates an explicit primary Runtime at the Global birth boundary before pu
       expect(await (await birth(managed)).json()).toMatchObject({ success: true, session: managed });
       expect((await birth({ ...managed, runtimeSource: 'system-cli' })).status).toBe(409);
     }
-    const old = await (await birth({ validateRuntimeSelection: false })).json();
+    const historyScope = 'team:' + 'c'.repeat(64);
+    const old = await (await birth({ validateRuntimeSelection: false, historyScope })).json();
+    expect(old.session.historyScope).toBe(historyScope);
     expect(old.session).toMatchObject({ runtime: 'builtin', providerId: 'anthropic-api', model: 'claude-sonnet-5-5' });
     Object.assign(config.agents[0], { runtime: 'dsh', providerId: 'deepseek', model: 'deepseek-v4-pro' });
     writeFileSync(configFile, JSON.stringify(config));

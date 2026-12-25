@@ -8,6 +8,7 @@ use crate::im::channel_messaging::{
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct ChannelContextRequest {
     sidecar_id: String,
+    team_primary_source: Option<String>,
     origin_channel_id: Option<String>,
     origin_session_key: Option<String>,
 }
@@ -74,9 +75,34 @@ pub(super) async fn channel_context_handler(
         )
         .await?;
         let mut projection = scope.projection();
+        if let Some(sender) = request.team_primary_source {
+            let channel = scope.binding.as_ref().ok_or("Target no longer bound")?;
+            let agent = scope.channels.iter().find(|c| c.id == channel.channel_id)
+                .and_then(|c| c.agent_id.as_deref()).ok_or("Target Agent unavailable")?;
+            let key = scope.session_key.as_deref().ok_or("Target chat unavailable")?;
+            let keys = im::router::peer_binding_keys(Some(agent), key);
+            let keys: Vec<_> = keys.iter().map(String::as_str).collect();
+            let evidence = super::binding_evidence::observe(Some(agent), Some(&super::binding_evidence::PeerEvidence {
+                state: im::health::agent_channel_health_path(agent, &channel.channel_id),
+                channel_id: &channel.channel_id, keys: &keys,
+            }), false)?;
+            let owner = im::channel_handoff::channel_owner(get_agents(), get_im_bots(), &channel.channel_id).await?;
+            if owner.current_notification_peer(key).await?.is_none_or(|peer| peer.session_id != source.product_session_id) {
+                return Err("Target chat changed before handoff".to_owned());
+            }
+            if !im::primary_session::primary_agent_for_project(
+                &im::config_store::project_id_for_agent(agent).ok_or("Team unavailable")?
+            ).is_some_and(|owner| owner.team_primary && owner.primary_session_id.as_ref() == Some(&sender)) {
+                return Err("Source Team main chat changed".to_owned());
+            }
+            projection["bindingEvidence"] = evidence;
+        }
         if scope.primary_bindings.is_some() {
             if let Some(agent_id) = scope.primary_agent_id.as_deref() {
                 projection["primaryAgentId"] = json!(agent_id);
+            }
+            if scope.team_primary {
+                return Ok(projection);
             }
             let project_id = crate::session_metadata::local_session_project_binding(&source.product_session_id).flatten();
             if let Some(manager) = get_sidecar_state().and_then(|shared| shared.lock().ok()) {
@@ -348,7 +374,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
         ScopeRequest::Strict,
     )
     .await?;
-    if scope.primary_bindings.is_some() {
+    if scope.primary_bindings.is_some() && !scope.team_primary {
         return send_primary_message(&scope, input, &source.workspace_path, turn).await;
     }
     let explicit = input.target.is_some();
@@ -442,6 +468,7 @@ async fn execute(headers: &HeaderMap, request: SendRequest) -> Result<Value, Str
                 im::channel_handoff::HandoffRequest {
                     conversation: resolved.ok_or("Explicit target required")?,
                     source_session: source.product_session_id.clone(),
+                    from_team_primary: scope.team_primary,
                     source_world,
                     text: text.ok_or("text required")?,
                     context: context.ok_or("context required")?,
@@ -755,6 +782,7 @@ mod tests {
                 health_path: Default::default(),
             }],
             primary_bindings: Some(Vec::new()),
+            team_primary: false,
             primary_agent_id: Some("a".into()),
             primary_live_targets: vec![target("offline"), target("online")],
             live_adapters: std::collections::HashMap::from([("bot".into(), adapter)]),
@@ -1018,6 +1046,7 @@ pub(super) struct HistoryContext {
     queue_id: Option<String>,
     task_id: Option<String>,
     target_task_id: Option<String>,
+    observer_session_id: Option<String>,
     #[serde(default)]
     grants: Vec<String>,
 }
@@ -1041,10 +1070,23 @@ fn current_grant(grant: &str) -> bool {
         .is_some_and(|bindings| bindings.iter().any(|b| primary_grant(session,&agent,b)==grant))
 }
 
+fn history_binding(scope: &ResolvedChannelScope) -> Result<Option<String>, String> {
+    use sha2::{Digest, Sha256};
+    if scope.team_primary {
+        return Ok(Some(im::primary_session::team_scope(scope.primary_agent_id.as_deref().ok_or("Unknown team")?)));
+    }
+    if scope.primary_bindings.is_some() {
+        return Ok(Some("primary".to_string()));
+    }
+    let Some((target, key)) = scope.binding.as_ref().zip(scope.session_key.as_ref()) else { return Ok(None) };
+    let channel = scope.channels.iter().find(|c| c.id == target.channel_id).ok_or("Unknown channel")?;
+    let identity = json!([channel.agent_id, channel.id, key, scope.source_type, target.id]);
+    Ok(Some(format!("peer:{:x}", Sha256::digest(identity.to_string().as_bytes()))))
+}
+
 pub(super) async fn history_context_handler(
     headers: HeaderMap, Json(request): Json<HistoryContext>,
 ) -> Json<Value> {
-    use sha2::{Digest, Sha256};
     let result = async {
         let source = caller(&headers, &request.sidecar_id)?;
         let origin = match (&request.origin_channel_id, &request.origin_session_key) {
@@ -1067,13 +1109,15 @@ pub(super) async fn history_context_handler(
             }
             _ => None,
         };
-        let bound = if resolved.primary_bindings.is_some() {
-            Some("primary".to_string())
-        } else if let Some((target,key))=live {
-            let Some(channel)=resolved.channels.iter().find(|c|c.id==target.channel_id) else {return Err("Unknown channel".into())};
-            let identity=json!([channel.agent_id,channel.id,key,resolved.source_type,target.id]);
-            Some(format!("peer:{:x}",Sha256::digest(identity.to_string().as_bytes())))
-        }else{None};
+        let bound = history_binding(&resolved)?;
+        // A watch is delivered by the observed Sidecar. Re-resolve the
+        // original observer instead of trusting its registration-time role.
+        let observer = if let Some(id) = request.observer_session_id.as_deref() {
+            let workspace = crate::session_metadata::persisted_session_workspace(id).ok_or("Observer missing")?;
+            let scope = resolve_scope(get_agents(), get_im_bots(), id, std::path::Path::new(&workspace.agent_dir),
+                ScopeRequest::TurnContext(None)).await?;
+            history_binding(&scope)?
+        } else { None };
         let inherited=if let Some(id)=request.task_id {
             let queue=request.queue_id.ok_or("Missing execution")?;
             crate::task_scheduler::get_task_scheduler().notification_policy_for_execution(
@@ -1091,7 +1135,7 @@ pub(super) async fn history_context_handler(
         if caller(&headers,&request.sidecar_id)?.product_session_id!=source.product_session_id {
             return Err("Session changed".to_string());
         }
-        Ok::<_,String>(json!({"ok":true,"sessionId":source.product_session_id,"binding":bound,"taskScope":inherited,"targetScope":target_scope,"grant":grant}))
+        Ok::<_,String>(json!({"ok":true,"sessionId":source.product_session_id,"binding":bound,"observerBinding":observer,"taskScope":inherited,"targetScope":target_scope,"grant":grant}))
     }.await;
     Json(result.unwrap_or_else(|_|json!({"ok":false,"code":"SESSION_HISTORY_UNAVAILABLE"})))
 }

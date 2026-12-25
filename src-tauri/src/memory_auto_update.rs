@@ -926,7 +926,8 @@ fn apply_heartbeat_timezone_fallback(
 fn load_disk_memory_auto_update_agents() -> Result<Vec<DiskMemoryAutoUpdateAgent>, String> {
     let mut agents = crate::im::read_agent_configs_from_disk();
     for agent in &mut agents {
-        if crate::im::is_agent_workspace_archived(agent) {
+        if crate::im::is_agent_workspace_archived(agent)
+            || crate::im::primary_session::effective_mode(&agent.id, agent.enabled) == crate::im::types::AgentWorkspaceMode::TeamAi {
             // Keep the managed task record converged to disabled while the
             // Project lifecycle gate is closed. Do not mutate config.json.
             agent.enabled = false;
@@ -1020,6 +1021,9 @@ fn collect_candidates(
         // Missing/malformed metadata fails open. A recent JSONL mtime also
         // fails open, covering a durable append whose metadata write failed.
         let metadata = Value::Object(session.other.clone());
+        if metadata["historyScope"].as_str().is_some_and(|scope| scope.starts_with("team:") || scope.starts_with("peer:") || scope == "deny") {
+            continue;
+        }
         let format = match crate::session_transcript::session_format(
             myagents_dir,
             &session.id,
@@ -1374,7 +1378,8 @@ fn enabled_memory_auto_update_agent_by_id_with_archive_gate(
 ) -> Option<(String, MemoryAutoUpdateConfig, Option<HeartbeatConfig>)> {
     let agent = agents
         .into_iter()
-        .find(|agent| agent.id == agent_id && agent.enabled)?;
+        .find(|agent| agent.id == agent_id && agent.enabled
+            && crate::im::primary_session::effective_mode(agent_id, true) != crate::im::types::AgentWorkspaceMode::TeamAi)?;
     if is_archived(&agent) {
         return None;
     }

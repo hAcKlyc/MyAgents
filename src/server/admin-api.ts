@@ -4717,7 +4717,7 @@ Task notifications:
            {"type":"recent-private","scope":"channel","channelId":"…"};
            {"type":"recent-private","scope":"agent","agentId":"…"}
   --notificationDesktop true|false        Independent desktop toggle
-  --notificationPrimarySession true|false Send Task results to the Agent assistant workspace’s main chat. Defaults on for new Tasks in an Agent assistant workspace, unless inherited from a Task in that workspace. Omit on update to keep the saved setting.
+  --notificationPrimarySession true|false Send results to the workspace main chat. Defaults on for an Agent assistant or direct Team AI main-chat and heartbeat work. An applicable parent Task setting takes precedence. Omit on update to keep the saved setting.
   --notificationEvents <comma-separated events>  Optional filter; explicit lists replace the default/inherited events; [] subscribes to none
   For ordinary delegation without a parent Task, omit --notificationEvents to receive every successful/failed AI execution result through enabled notification targets.
   For task create and create-direct, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
@@ -4889,7 +4889,7 @@ Related:
     effect:
       'Creates a Todo Task in the current workspace. Omit workspace flags normally; pass both only for explicit cross-workspace creation.',
     options:
-      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time with offset or Z\n  --runMode new-session (default) | single-session\n  --preselectedSessionId current|<id>  Required for single-session. In-app current binds this Session at creation.\n  --intervalMinutes <n> Fixed interval (min 5). --startAt controls the first tick\n  --deadline <ISO> / --maxExecutions <n> / --aiCanExit true|false  Limits for scheduled or recurring work\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --notificationPrimarySession true|false Deliver results to the Agent assistant workspace’s main chat (default on)\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
+      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time with offset or Z\n  --runMode new-session (default) | single-session\n  --preselectedSessionId current|<id>  Required for single-session. In-app current binds this Session at creation.\n  --intervalMinutes <n> Fixed interval (min 5). --startAt controls the first tick\n  --deadline <ISO> / --maxExecutions <n> / --aiCanExit true|false  Limits for scheduled or recurring work\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --notificationPrimarySession true|false Deliver results to the workspace main chat (Team AI defaults on only for direct main-chat and heartbeat work)\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
     mutation:
       'Persists Todo only; does not start AI. A recurring interval without startAt gets its first tick about 2 seconds after task run.',
     output:
@@ -5286,7 +5286,7 @@ Commands:
                                       Send text and/or local attachments; - reads stdin
   send-media --file <path> [--caption <text>]
                                       Compatibility alias for one attachment
-  wake [--text <text>]                Request a heartbeat in IM or a personal Agent's main chat
+  wake [--text <text>]                Request a heartbeat in IM or the Agent's main chat
   readme                              Full reference + when-to-use guidance
 
 Use 'myagents im channels' to discover channels; --notificationTarget selects off, current, a conversation, or a recent-private scope.
@@ -6945,7 +6945,7 @@ export async function handleTaskList(payload: {
       : tasks;
     const visible = matched.filter(t => (!session || (t.runMode === 'single-session' && t.preselectedSessionId === session))
       && (!active || t.status === 'running')
-      && (!visibilityScope || visibilityScope === 'personal' || visibilityScope === t.historyScope));
+      && (!visibilityScope || (visibilityScope === 'personal' && !(typeof t.historyScope === 'string' && /^(team|peer):/.test(t.historyScope))) || visibilityScope === t.historyScope));
     if (session || active) visible.sort((a, b) => Number(a.nextExecutionAt ?? Infinity) - Number(b.nextExecutionAt ?? Infinity));
     const limited = limit === undefined ? visible : visible.slice(0, Number(limit));
     return {
@@ -7582,11 +7582,20 @@ export async function handleImWake(payload: {
   text?: string;
 }): Promise<AdminResponse> {
   let botId = getImMediaContext()?.botId;
+  let sidecarId: string | undefined;
   if (!botId && process.env.MYAGENTS_SIDECAR_ID) {
     try {
       const { readChannelScope } = await import('./tools/channel-messaging');
       const scope = await readChannelScope();
       if (scope?.isPrimarySession === true && typeof scope.primaryAgentId === 'string') {
+        if (scope.isTeamPrimary) {
+          const engine = getSessionEngine();
+          if (engine.getHistoryOrigin() || engine.getCurrentTurnIdentity() ||
+              engine.getHistoryRestrictions().length || !engine.getExecutionTurnId()) {
+            return { success: false, error: 'Team AI wake requires a direct main chat turn.' };
+          }
+          sidecarId = process.env.MYAGENTS_SIDECAR_ID;
+        }
         botId = scope.primaryAgentId;
       }
     } catch (error) {
@@ -7594,10 +7603,11 @@ export async function handleImWake(payload: {
     }
   }
   if (!botId) {
-    return { success: false, error: 'Heartbeat wake requires an IM conversation or a personal Agent primary session.' };
+    return { success: false, error: 'Heartbeat wake requires an IM conversation or a current primary session.' };
   }
   const resp = await managementApi('/api/im/wake', 'POST', {
     botId,
+    ...(sidecarId ? { sidecarId } : {}),
     text: payload.text || undefined,
   });
   if (resp.ok) {
@@ -7943,7 +7953,8 @@ Other commands:
   send-media --file <path> [--caption <text>]
       Published compatibility alias for one attachment to the default target.
   wake [--text <text>]
-      Request a heartbeat for the bound channel or the personal Agent's main chat.
+      Request a heartbeat for the bound channel or the Agent's main chat.
+      Team AI accepts wake only from the current main chat, with heartbeat enabled.
   channels
       Session: scoped Agent connections and exact default target.
       App administration: configured channels for notification settings.

@@ -160,6 +160,7 @@ pub(crate) struct ResolvedChannelScope {
     pub channels: Vec<ChannelCapability>,
     pub binding: Option<ChannelTarget>,
     pub primary_bindings: Option<Vec<PrimaryImBinding>>,
+    pub team_primary: bool,
     pub primary_agent_id: Option<String>,
     pub primary_live_targets: Vec<ChannelTarget>,
     pub live_adapters: std::collections::HashMap<String, std::sync::Arc<super::AnyAdapter>>,
@@ -233,7 +234,8 @@ pub(crate) fn resolve_scope_from_channels(
             channel.platform = adapter.routing_platform()?;
         }
     }
-    let (primary_agent_id, primary_bindings) = role.unzip();
+    let team_primary = role.as_ref().is_some_and(|(_, _, team)| *team);
+    let (primary_agent_id, primary_bindings) = role.map(|(agent, bindings, _)| (agent, bindings)).unzip();
     let live_targets = match &primary_bindings {
         Some(primary) => session_delivery::ordered_primary_targets(live, primary),
         None => live
@@ -353,6 +355,7 @@ pub(crate) fn resolve_scope_from_channels(
         primary_live_targets,
         primary_bindings,
         primary_agent_id,
+        team_primary,
         binding,
         source_type,
         binding_name,
@@ -362,7 +365,7 @@ pub(crate) fn resolve_scope_from_channels(
 
 impl ResolvedChannelScope {
     pub fn projection(&self) -> Value {
-        json!({"ok":true,"isPrimarySession":self.primary_bindings.is_some(),"primaryBindings":self.primary_bindings.as_deref().unwrap_or_default(),"defaultTarget": self.binding,"conversationRef":self.binding.as_ref().zip(self.session_key.as_ref()).map(|(b,k)| json!({"channelId":b.channel_id,"sessionKey":k})),"sourceType":self.source_type,"bindingName":self.binding_name,"channels":self.channels.iter().map(|channel| json!({
+        json!({"ok":true,"isTeamPrimary":self.team_primary,"isPrimarySession":self.primary_bindings.is_some(),"primaryBindings":self.primary_bindings.as_deref().unwrap_or_default(),"defaultTarget": self.binding,"conversationRef":self.binding.as_ref().zip(self.session_key.as_ref()).map(|(b,k)| json!({"channelId":b.channel_id,"sessionKey":k})),"sourceType":self.source_type,"bindingName":self.binding_name,"channels":self.channels.iter().map(|channel| json!({
             "channelId":channel.id,"platform":channel.platform.to_string(),"name":channel.name,"mode":channel.mode,
             "groupActivation":channel.group_activation.as_deref().unwrap_or("mention"),"targetTypes":target_types(&channel.platform),"mediaTypes":media_types(&channel.platform)
         })).collect::<Vec<_>>()})
@@ -423,7 +426,7 @@ mod primary_tests {
             (&[], &Default::default()),
             "s",
             Path::new("/synthetic"),
-            Some(("a".into(), Vec::new())),
+            Some(("a".into(), Vec::new(), false)),
             ScopeRequest::TurnContext(None),
             &Default::default(),
         )
@@ -471,6 +474,7 @@ mod primary_tests {
                         session_key: session_key.into(),
                         source_id: Some("local".into()),
                     }],
+                    false,
                 )),
                 request,
                 &Default::default(),
@@ -530,7 +534,7 @@ mod primary_tests {
                 (&live, &Default::default()),
                 "s",
                 Path::new("/synthetic"),
-                bindings.map(|bindings| ("a".into(), bindings)),
+                bindings.map(|bindings| ("a".into(), bindings, false)),
                 ScopeRequest::TurnContext(origin),
                 &Default::default(),
             )

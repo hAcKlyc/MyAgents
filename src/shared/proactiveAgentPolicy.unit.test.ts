@@ -1,5 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { buildProactiveAgentTogglePatch, resolveAgentWorkspaceMode } from './proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, currentPrimaryId, heartbeatOnTeamEntry, resolveAgentWorkspaceMode } from './proactiveAgentPolicy';
+
+describe('Team AI entry', () => {
+  it('never projects a pointer from the previous role, even with zero bindings', () => {
+    const agent = {id:'a', name:'Agent', permissionMode:'plan', channels:[], enabled:true, primarySessionId:'main'};
+    expect(currentPrimaryId(agent)).toBe('main');
+    expect(currentPrimaryId(agent, 'team-ai')).toBeUndefined();
+    expect(currentPrimaryId({...agent, teamPrimary:true})).toBeUndefined();
+    expect(currentPrimaryId({...agent, teamPrimary:true, enabled:false}, 'team-ai')).toBe('main');
+  });
+  it('preserves the legacy effective gate and schedule on entry', () => {
+    expect(heartbeatOnTeamEntry({enabled:false})).toMatchObject({enabled:false, intervalMinutes:240});
+    const heartbeat = {enabled:false,intervalMinutes:67};
+    expect(heartbeatOnTeamEntry({enabled:true, heartbeat})).toEqual(heartbeat);
+    expect(heartbeatOnTeamEntry({enabled:true})).toMatchObject({enabled:true, activeHours:{timezone:'Asia/Shanghai'}});
+  });
+});
 
 describe('buildProactiveAgentTogglePatch', () => {
   it('creates all child configs and enables them together', () => {

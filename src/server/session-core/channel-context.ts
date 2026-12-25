@@ -25,6 +25,7 @@ const channelSchema = z.object({
 });
 export const channelScopeSchema = z.object({
   isPrimarySession: z.boolean().optional(),
+  isTeamPrimary: z.boolean().optional(),
   primaryAgentId: z.string().min(1).optional(),
   primaryBindings: z.array(z.object({channelId: z.string(), sessionKey: z.string(), sourceId: z.string().optional()})).optional(),
   liveSiblingSessionIds: z.array(z.string()).optional(),
@@ -336,7 +337,7 @@ export function channelContextForInput(
       ? scope.channels.filter(item => primaryChannels.has(item.channelId))
           .map(({ channelId, platform, mode }) => ({ channelId, platform, deliveryMode: mode }))
       : undefined,
-    primaryFanout: scope.isPrimarySession && delivery.assistant !== 'none' && delivery.assistant !== 'reply-router'
+    primaryFanout: scope.isPrimarySession && !scope.isTeamPrimary && delivery.assistant !== 'none' && delivery.assistant !== 'reply-router'
       ? delivery.assistant : undefined,
     data: isIm ? inbound!.data : emptyChannelContextData(),
     configuredInstructions: isIm ? inbound!.configuredInstructions : undefined,

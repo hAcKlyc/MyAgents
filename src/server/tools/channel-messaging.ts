@@ -7,7 +7,7 @@ import {
 import { assertSafeFilePath } from "../utils/safe-file-path";
 import { managementApi } from "../utils/management-api-client";
 
-export async function readChannelScope(origin?: { originChannelId: string; originSessionKey: string }): Promise<Record<
+export async function readChannelScope(origin?: { originChannelId: string; originSessionKey: string } | { teamPrimarySource: string }): Promise<Record<
   string,
   unknown
 > | null> {
@@ -23,7 +23,7 @@ export async function readChannelScope(origin?: { originChannelId: string; origi
 }
 
 /** Channel prompts require the exact Session binding, not Agent-wide capabilities. */
-export async function readChannelPromptOptions(): Promise<{ channelBound: boolean; isPrimarySession: boolean }> {
+export async function readChannelPromptOptions(): Promise<{ channelBound: boolean; isPrimarySession: boolean; isTeamPrimary?: boolean }> {
   return channelPromptOptionsFromScope(await readChannelScope());
 }
 
@@ -33,6 +33,7 @@ export function channelPromptOptionsFromScope(scope?: Record<string, unknown> | 
   return {
     channelBound: !!scope?.defaultTarget || (isPrimarySession && Array.isArray(configuredBindings) && configuredBindings.length > 0),
     isPrimarySession,
+    ...(isPrimarySession && scope?.isTeamPrimary === true ? { isTeamPrimary: true } : {}),
   };
 }
 

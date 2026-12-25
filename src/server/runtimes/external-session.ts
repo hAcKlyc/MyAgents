@@ -2260,7 +2260,7 @@ async function prepareExternalChannelInput(
   context.channelDelivery = effectiveChannelDelivery(snapshot ?? null, context.channelDelivery);
   const nativeCommand = (operation.inputSource !== 'im' || snapshot?.scope.sourceType === 'private')
     && isExternalNativeCommand(text, operation.images, context, operation.inputSource);
-  context.siblingBoard = !nativeCommand && snapshot?.scope.isPrimarySession
+  context.siblingBoard = !nativeCommand && snapshot?.scope.isPrimarySession && !snapshot.scope.isTeamPrimary
     ? await prepareSiblingBoardForBinding(context.sessionId, snapshot.scope.liveSiblingSessionIds ?? [])
     : undefined;
   context.workerUpdate = nativeCommand ? undefined : workers?.prepare();

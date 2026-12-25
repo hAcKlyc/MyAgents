@@ -26,6 +26,7 @@ import { orderWorkspaceSelectorProjects } from '@/components/launcher/WorkspaceS
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Popover } from '@/components/ui/Popover';
+import { heartbeatOnTeamEntry } from '../../shared/proactiveAgentPolicy';
 import { AtIcon, CheckIcon, ChevronDownIcon, CloseIcon, FolderIcon, FolderOpenIcon, MessageIcon, PlusIcon, SettingsIcon } from '@/components/icons';
 import { ChannelOverlay, type ChannelOverlayEntry } from '@/components/AgentSettings/sections/AgentChannelsSection';
 import { getAgentById } from '@/config/services/agentConfigService';
@@ -63,6 +64,7 @@ export default function TeamAi({
   isActive,
   onCreate,
   onOpenSession,
+  onOpenPrimarySession,
   projectId,
   onSelectProject,
 }: Omit<TeamAiBinding, 'onSelectProject'> & {
@@ -90,6 +92,7 @@ export default function TeamAi({
   const [pending, setPending] = useState<TeamPending | null>(null);
   const [note, setNote] = useState<{ key: string; note: TeamNote } | null>(null);
   const [confirmation, setConfirmation] = useState<ConfirmRequest | null>(null);
+  const [joiningProject, setJoiningProject] = useState<Project>();
   const [joining, setJoining] = useState(false);
   // Agent settings opens the whole settings panel; a Bot or "add Channel" opens only that Channel page.
   // One overlay at a time, so a Channel page can never stack over (and later reveal) the settings panel.
@@ -190,7 +193,24 @@ export default function TeamAi({
     });
   };
 
-  const picker = joining && (
+  const joiningAgent = joiningProject?.agentId ? getAgentById(config, joiningProject.agentId) : undefined;
+  const heartbeat = joiningAgent && heartbeatOnTeamEntry(joiningAgent);
+  const picker = joiningProject ? (
+    <ConfirmDialog
+      title={t('teamAi.joinTitle', { name: joiningProject.displayName || joiningProject.name })}
+      message={<>{t('teamAi.joinMessage')} {' '}
+        {heartbeat?.enabled ? t('teamAi.heartbeatOn', { minutes: heartbeat.intervalMinutes }) : t('teamAi.heartbeatOff')}
+        {heartbeat?.enabled && heartbeat.activeHours && ` ${heartbeat.activeHours.start}–${heartbeat.activeHours.end} (${heartbeat.activeHours.timezone})`}
+        <br />
+        <button className="text-[var(--accent)] underline" onClick={() => {
+          void openPathExternal({ fullPath: joiningProject.path, workspace: joiningProject.path }).catch(failure => setError(errorText(failure)));
+        }}>{t('teamAi.reviewChecklist')}</button></>}
+      confirmText={t('teamAi.join')}
+      confirmVariant="primary"
+      onConfirm={() => { setJoiningProject(undefined); void join(joiningProject); }}
+      onCancel={() => setJoiningProject(undefined)}
+    />
+  ) : joining && (
     <AgentWorkspacePickerDialog
       projects={candidates}
       title={t('teamAi.selectWorkspaceTitle')}
@@ -199,7 +219,7 @@ export default function TeamAi({
       onClose={() => setJoining(false)}
       onSelect={target => {
         setJoining(false);
-        void join(target);
+        setJoiningProject(target);
       }}
     />
   );
@@ -225,6 +245,10 @@ export default function TeamAi({
           onJoin={() => setJoining(true)}
         />
         <div className="flex-1" />
+        <button className={ghostButton} aria-label={t('teamAi.primary')} title={t('teamAi.primary')} onClick={() => onOpenPrimarySession?.(project)}>
+          <MessageIcon className="h-4 w-4" />
+          <span className="hidden @[560px]/team-ai:inline">{t('teamAi.primary')}</span>
+        </button>
         <button className={ghostButton} aria-label={t('teamAi.agentSettings')} title={t('teamAi.agentSettings')} onClick={() => setOverlay({ kind: 'settings' })}>
           <SettingsIcon className="h-4 w-4" />
           <span className="hidden @[560px]/team-ai:inline">{t('teamAi.agentSettings')}</span>

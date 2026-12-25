@@ -114,6 +114,17 @@ describe('Channel handoff contract', () => {
 });
 
 
+it('rechecks a Team main chat at admission even when the member is still bound', async () => {
+  const read = vi.fn(async () => scope());
+  const guard = channelHandoffGuard({ target, context:'release', teamPrimarySource:'team-session' },
+    'private-session', () => 'private-session', read);
+  read.mockRejectedValueOnce(new Error('Source Team main chat changed'));
+  expect(await guard()).toMatchObject({ accepted:false, code:'CHANNEL_HANDOFF_SCOPE_UNAVAILABLE' });
+  expect(read).toHaveBeenCalledWith({teamPrimarySource:'team-session'});
+  // An old host which omitted the commit evidence cannot authorize the send.
+  expect(await guard.recheckBeforeAdmission?.()).toMatchObject({ accepted:false });
+});
+
 it('distinguishes unreadable scope from a changed destination and identifies the changed field', async () => {
   const read = vi.fn(async () => scope());
   const guard = channelHandoffGuard(event().channelHandoff!, 'session', () => 'session', read);

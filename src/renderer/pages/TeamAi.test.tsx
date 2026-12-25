@@ -71,6 +71,14 @@ beforeEach(() => {
 });
 
 describe('Team AI list', () => {
+  it('opens the desktop main chat even without a channel', async () => {
+    mocks.channels.mockResolvedValue({ channels: [] });
+    const open = vi.fn();
+    render(<TeamAi {...props()} onOpenPrimarySession={open} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.primary' }));
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: 'workspace' }));
+  });
+
   it('lists every peer flat, most recent first, with its kind and Bot', async () => {
     render(<TeamAi {...props()} />);
     const options = await screen.findAllByRole('option');
@@ -379,6 +387,8 @@ describe('Team AI workspaces', () => {
     const dialog = screen.getByRole('dialog', { name: 'teamAi.selectWorkspaceTitle' });
     expect(within(dialog).getAllByRole('button')).toHaveLength(2); // close + sole eligible workspace
     fireEvent.click(within(dialog).getByRole('button', { name: /Support department/ }));
+    expect(mocks.patch).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'teamAi.join' }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('workspace', { purpose: 'team-ai' }));
     expect(page.onSelectProject).toHaveBeenCalledWith('workspace');
   });

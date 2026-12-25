@@ -105,13 +105,15 @@ vi.mock('@/hooks/useConfig', () => ({
       },
       {
         id: 'workspace-2',
+        agentId: 'research-agent',
+        purpose: 'team-ai',
         name: 'research',
         displayName: 'Research Agent',
         path: '/Users/me/research',
         isHidden: false,
       },
     ],
-    providers: modelProviders, config: {}, apiKeys: {}, providerVerifyStatus: {},
+    providers: modelProviders, config: { agents: [{ id: 'research-agent', enabled: false }] }, apiKeys: {}, providerVerifyStatus: {},
   }),
 }));
 
@@ -1016,6 +1018,7 @@ describe('Task Center UX refinements', () => {
           executionMode: 'once',
           runMode: 'single-session',
           preselectedSessionId: 'legacy-session',
+          notification: { desktop: true, primarySession: true },
           trigger: {
             source: { type: 'time' },
             detector: {
@@ -1039,6 +1042,7 @@ describe('Task Center UX refinements', () => {
         expect.objectContaining({
           workspaceId: 'workspace-2',
           workspacePath: '/Users/me/research',
+          notification: expect.objectContaining({ desktop: true, primarySession: false }),
           executionMode: 'once',
           runMode: 'new-session',
           preselectedSessionId: '',
@@ -1093,6 +1097,20 @@ describe('Task Center UX refinements', () => {
       'aria-selected',
       'true',
     );
+  });
+
+  it('freezes the Team AI default at manual submission after a workspace change', async () => {
+    taskApiMocks.taskCreateDirect.mockResolvedValue(task());
+    render(<DispatchTaskDialog defaultWorkspacePath="/Users/me/mino" initialMode="manual"
+      onClose={vi.fn()} onDispatched={vi.fn()} onDiscuss={vi.fn()} />);
+    fireEvent.click(screen.getByRole('button', { name: 'mino' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Research Agent' }));
+    fireEvent.change(screen.getByLabelText('任务名称'), { target: { value: '整理交付清单' } });
+    fireEvent.change(screen.getByLabelText('任务内容'), { target: { value: '清单' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(taskApiMocks.taskCreateDirect).toHaveBeenCalledWith(expect.objectContaining({
+      workspaceId: 'workspace-2', notification: expect.objectContaining({ primarySession: false }),
+    })));
   });
 
   it('keeps the same creation dialog alive until the submitted run settles', async () => {

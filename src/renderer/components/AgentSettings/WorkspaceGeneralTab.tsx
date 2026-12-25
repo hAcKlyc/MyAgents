@@ -118,12 +118,15 @@ export default function WorkspaceGeneralTab({
     </div>
   );
 
-  if (page === 'memory') return agent && mode === 'personal-proactive' ? (
+  if (page === 'memory') return agent && mode !== 'standard' ? (
     <div className={inset}>
       <div className="space-y-5 divide-y divide-[var(--line)] [&>div]:pb-5">
+        {mode === 'team-ai' && <p className="text-sm text-[var(--ink-muted)]">{t('agentSettings.heartbeat.teamDescription')}</p>}
         <AgentHeartbeatSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
+        {mode === 'personal-proactive' && <>
         <AgentMemoryUpdateSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
         <AgentMemoryEvolutionSection agent={agent} workspaceId={project.id} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
+        </>}
       </div>
     </div>
   ) : null;

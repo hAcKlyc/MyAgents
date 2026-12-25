@@ -170,6 +170,8 @@ fn proactive_memory_evolution_agent_by_id<'a>(
     agents.iter().find(|agent| {
         agent.id == agent_id
             && agent.enabled
+            && crate::im::primary_session::effective_mode(agent_id, agent.enabled)
+                == crate::im::types::AgentWorkspaceMode::PersonalProactive
             && agent
                 .memory_evolution
                 .as_ref()

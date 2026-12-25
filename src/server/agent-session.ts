@@ -14684,7 +14684,7 @@ async function* messageGenerator(
         let appendedChannelReminder: string | undefined;
         if (item.channelSnapshot) {
           const context = channelContextForInput(item.channelSnapshot, item.channelDelivery, source, inbound);
-          item.siblingBoard = !preserveCommand && item.channelSnapshot.scope.isPrimarySession
+          item.siblingBoard = !preserveCommand && item.channelSnapshot.scope.isPrimarySession && !item.channelSnapshot.scope.isTeamPrimary
             ? await prepareSiblingBoardForBinding(getCurrentProductSessionId(), item.channelSnapshot.scope.liveSiblingSessionIds ?? [])
             : undefined;
           const board = item.siblingBoard?.text;

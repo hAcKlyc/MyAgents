@@ -2200,7 +2200,7 @@ async fn visible_cron_tasks(query: ListCronQuery) -> Result<Vec<CronTask>, Json<
         manager.get_all_tasks().await
     };
     tasks.retain(|t| !is_managed_cron_task(t));
-    if let Some(scope) = query.visibility_scope.filter(|s| s != "personal") {
+    if let Some(scope) = query.visibility_scope {
         let Some(store) = task::get_task_store() else {
             return Err(Json(serde_json::json!({"ok":false,"error":"Store unavailable"})));
         };
@@ -2208,7 +2208,7 @@ async fn visible_cron_tasks(query: ListCronQuery) -> Result<Vec<CronTask>, Json<
             .list(task::TaskListFilter::default())
             .await
             .into_iter()
-            .filter(|t| t.history_scope.as_ref() == Some(&scope))
+            .filter(|t| t.visible_in_scope(Some(&scope)))
             .map(|t| t.id)
             .collect();
         tasks.retain(|t| visible.contains(&t.id));
@@ -2922,6 +2922,7 @@ async fn goal_update_handler(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WakeRequest {
+    sidecar_id: Option<String>,
     bot_id: String,
     text: Option<String>,
 }
@@ -3155,68 +3156,30 @@ async fn list_im_channels_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "channels": channels }))
 }
 
-async fn wake_bot_handler(Json(payload): Json<WakeRequest>) -> Json<serde_json::Value> {
+async fn wake_bot_handler(headers: HeaderMap, Json(payload): Json<WakeRequest>) -> Json<serde_json::Value> {
     if let Some(agents) = get_agents() {
-        if let Some(result) = im::config_store::wake_primary_agent(&agents, &payload.bot_id, payload.text.clone()).await {
+        let source = match payload.sidecar_id.as_deref().map(|id| channel_messaging::caller(&headers, id)).transpose() {
+            Ok(source) => source,
+            Err(error) => return Json(serde_json::json!({"ok":false, "error":error})),
+        };
+        if let Some(result) = im::config_store::wake_primary_agent(&agents, &payload.bot_id,
+            source.as_ref().map(|s| s.product_session_id.as_str()), payload.text.clone()).await {
             return Json(match result {
                 Ok(()) => serde_json::json!({ "ok": true }),
                 Err(error) => serde_json::json!({ "ok": false, "error": error }),
             });
         }
     }
+    if payload.sidecar_id.is_some() {
+        return Json(serde_json::json!({"ok":false, "error":"Team AI main chat unavailable"}));
+    }
     let refs = match find_bot_refs(&payload.bot_id).await {
         Some(refs) => refs,
         None => return Json(serde_json::json!({ "ok": false, "error": "Bot not found" })),
     };
 
-    if let Some(agent_id) = refs.agent_id {
-        let agents = match get_agents() {
-            Some(agents) => agents,
-            None => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": "Agent state not available"
-                }))
-            }
-        };
-        let route = match im::resolve_agent_heartbeat_route(agents, &agent_id).await {
-            im::AgentHeartbeatRouteResolution::Target(route) => route,
-            im::AgentHeartbeatRouteResolution::NoPrivateTarget => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": "No private heartbeat target for this Agent"
-                }))
-            }
-            im::AgentHeartbeatRouteResolution::AgentMissing => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": "Agent not found"
-                }))
-            }
-        };
-
-        if let Some(ref text) = payload.text {
-            post_manual_wake_text(&route.router, Some(&route.target.session_key), text).await;
-        }
-
-        if let Some(wake_tx) = route.wake_tx {
-            let wake = im::types::HeartbeatWake::targeted(
-                im::types::WakeReason::Manual,
-                route.target.session_key,
-            );
-            match wake_tx.send(wake).await {
-                Ok(_) => Json(serde_json::json!({ "ok": true })),
-                Err(e) => Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("Wake failed: {}", e)
-                })),
-            }
-        } else {
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "Heartbeat not configured for this Agent"
-            }))
-        }
+    if refs.agent_id.is_some() {
+        Json(serde_json::json!({"ok": false, "error": "Agent heartbeat unavailable"}))
     } else {
         if let Some(ref text) = payload.text {
             post_manual_wake_text(&refs.router, None, text).await;

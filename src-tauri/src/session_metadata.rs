@@ -34,6 +34,10 @@ fn persisted_session_row(session_id: &str) -> Option<Value> {
         .flatten()
 }
 
+pub(crate) fn persisted_history_scope(session_id: &str) -> Option<String> {
+    persisted_session_row(session_id)?["historyScope"].as_str().map(str::to_owned)
+}
+
 pub(crate) fn persisted_session_workspace(session_id: &str) -> Option<SessionWorkspace> {
     serde_json::from_value(persisted_session_row(session_id)?).ok()
 }

@@ -74,6 +74,13 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
     return jsonResponse({ accepted: false, reason: 'target session mismatch' }, 409);
   }
 
+  if (!networkReturn && body.historyScope) {
+    const { canDeliverObservation } = await import('../session-history-visibility');
+    if (!await canDeliverObservation(body.targetSessionId, body.watcherSessionId, body.historyScope)
+        || body.targetSessionId !== engine.getRuntimeIdentity().sessionId) {
+      return jsonResponse({ accepted: false, reason: 'Session unavailable' }, 403);
+    }
+  }
   const targetSessionState = projectSessionActivity(engine.getLiveSessionState());
   if (targetSessionState === 'idle') {
     const terminal = engine.getSessionCompletionTerminal();
@@ -99,7 +106,8 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
     watcherSessionId: body.watcherSessionId,
     watcherResumeWorkspacePath: body.watcherResumeWorkspacePath,
     targetSessionId: body.targetSessionId,
-    targetLabel: deriveSessionLabel(getSessionMetadata(body.targetSessionId) ?? null),
+    targetLabel: body.historyScope && body.historyScope !== 'personal'
+      ? 'Session' : deriveSessionLabel(getSessionMetadata(body.targetSessionId) ?? null),
     targetStateAtRegistration: targetSessionState,
     registeredAt: new Date().toISOString(),
     turnId,

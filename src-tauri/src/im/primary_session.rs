@@ -84,12 +84,14 @@ pub(crate) fn has_committed_primary_pointer(session_id: &str) -> bool {
 
 pub(super) fn primary_config(session_id: &str) -> Option<AgentConfigRust> {
     let mut agent: AgentConfigRust = serde_json::from_value(configured_primary_row(session_id)?).ok()?;
-    if effective_mode(&agent.id, agent.enabled) != AgentWorkspaceMode::PersonalProactive
+    if !agent.primary_matches(effective_mode(&agent.id, agent.enabled))
         || project_id_for_agent(&agent.id).is_none()
     {
         return None;
     }
-    if let Some(bindings) = &mut agent.primary_session_im_bindings {
+    if agent.team_primary {
+        agent.primary_session_im_bindings = None;
+    } else if let Some(bindings) = &mut agent.primary_session_im_bindings {
         normalize_binding_keys(&agent.id, bindings);
     }
     Some(agent)
@@ -109,8 +111,8 @@ pub(crate) fn primary_agent_for_session(session_id: &str) -> Option<String> {
 
 pub(super) fn primary_heartbeat_agent(agent_id: &str) -> Option<AgentConfigRust> {
     let projects = read_current_projects_for_agent_projection().ok()?;
-    let (_, agent) = current_personal_agent(agent_id, &projects)?;
-    (agent.effective_heartbeat().enabled
+    let (_, agent) = current_primary_agent(agent_id, &projects)?;
+    (agent.heartbeat_for(effective_mode_in(&projects, &agent)).enabled
         && super::config_store::has_visible_heartbeat_project(&projects, agent_id))
         .then_some(agent)
 }
@@ -292,6 +294,11 @@ async fn change_primary<R: Runtime>(
     first_private: Option<PrimaryImBinding>,
 ) -> Result<PrimarySessionChange, String> {
     let manager = app.state::<ManagedSidecarManager>();
+    let mode = effective_mode(&agent.id, agent.enabled);
+    let team = mode == AgentWorkspaceMode::TeamAi;
+    if !agent.primary_matches(mode) || (team && (channel_birth || first_private.is_some() || update_runtime)) {
+        return Err("stale_primary".into());
+    }
     let previous = agent.primary_session_id.as_deref();
     let mut bindings = agent
         .primary_session_im_bindings
@@ -314,7 +321,10 @@ async fn change_primary<R: Runtime>(
     if channel_birth {
         birth["seedMaxPermission"] = json!(true);
     }
-    if update_runtime {
+    if team {
+        birth["historyScope"] = json!(team_scope(&agent.id));
+    }
+    if update_runtime || (team && selection.is_some()) {
         birth["validateRuntimeSelection"] = Value::Bool(true);
     }
     let client = crate::local_http::json_client(Duration::from_secs(30));
@@ -332,6 +342,8 @@ async fn change_primary<R: Runtime>(
         let _lifecycle = acquire_session_lifecycle(&[&target]).await;
         if !super::team_ai::sync_defaults::settings_sync_birth_matches(&birth, &published) {
             Err("The selected Session configuration is no longer available".to_string())
+        } else if team && crate::session_metadata::persisted_history_scope(&target) != Some(team_scope(&agent.id)) {
+            Err("Team primary Session was published without its history scope".into())
         } else if !runtime_matches {
             Err("The selected Runtime is unavailable for this workspace".to_string())
         } else if persisted_session_workspace(&target)
@@ -342,8 +354,8 @@ async fn change_primary<R: Runtime>(
             Err("Primary Session was not published for this workspace".to_string())
         } else {
             update_agent(&agent.id, |current| {
-                if effective_mode(&agent.id, current["enabled"] == true)
-                    != AgentWorkspaceMode::PersonalProactive
+                if effective_mode(&agent.id, current["enabled"] == true) != mode
+                    || project_id_for_agent(&agent.id).as_ref() != Some(&project_id)
                 {
                     return Err("not_personal_proactive".into());
                 }
@@ -351,6 +363,7 @@ async fn change_primary<R: Runtime>(
                     return Err("stale_primary".into());
                 }
                 current["primarySessionId"] = json!(target);
+                current["teamPrimary"] = json!(team);
                 if first_private.is_some() {
                     commit_first_binding(current, &bindings)?;
                 }
@@ -438,9 +451,20 @@ fn set_runtime_default(agent: &mut Value, snapshot: &Value) -> Result<(), String
     Ok(())
 }
 
+pub(crate) fn team_scope(agent_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("team:{:x}", Sha256::digest(agent_id.as_bytes()))
+}
+
+fn require_primary(agent_id: &str) -> Result<AgentConfigRust, String> {
+    let projects = read_current_projects_for_agent_projection()?;
+    current_primary_agent(agent_id, &projects).map(|(_, agent)| agent)
+        .ok_or_else(|| "Primary Session unavailable or workspace mode changing".to_string())
+}
+
 fn require_personal(agent_id: &str) -> Result<AgentConfigRust, String> {
     let agent = read_agent(agent_id)?;
-    if effective_mode(agent_id, agent.enabled) != AgentWorkspaceMode::PersonalProactive
+    if agent.team_primary || effective_mode(agent_id, agent.enabled) != AgentWorkspaceMode::PersonalProactive
         || project_id_for_agent(agent_id).is_none()
     {
         return Err("not_personal_proactive".into());
@@ -448,28 +472,32 @@ fn require_personal(agent_id: &str) -> Result<AgentConfigRust, String> {
     Ok(agent)
 }
 
-pub(crate) fn personal_agent_for_project(project_id: &str) -> Option<AgentConfigRust> {
+pub(crate) fn primary_agent_for_project(project_id: &str) -> Option<AgentConfigRust> {
     let projects = read_current_projects_for_agent_projection().ok()?;
     let agent_id = agent_id_for_project_in(&projects, project_id)?;
-    let (current_project, agent) = current_personal_agent(agent_id, &projects)?;
+    let (current_project, agent) = current_primary_agent(agent_id, &projects)?;
     (current_project == project_id).then_some(agent)
 }
 
-fn current_personal_agent<'a>(agent_id: &str, projects: &'a [PartialProjectEntry]) -> Option<(&'a str, AgentConfigRust)> {
+fn current_primary_agent<'a>(agent_id: &str, projects: &'a [PartialProjectEntry]) -> Option<(&'a str, AgentConfigRust)> {
     let project_id = project_id_for_agent_in(projects, agent_id)?;
-    let agent = read_agent(agent_id).ok()?;
-    (effective_mode_in(projects, &agent) == AgentWorkspaceMode::PersonalProactive
+    let mut agent = read_agent(agent_id).ok()?;
+    let mode = effective_mode_in(projects, &agent);
+    if agent.primary_session_id.is_none() {
+        agent.team_primary = mode == AgentWorkspaceMode::TeamAi;
+    }
+    (agent.primary_matches(mode)
         && !is_agent_workspace_archived_in(&agent, projects)).then_some((project_id, agent))
 }
 
 /// Legacy Cron stored the Agent ID as the Task workspace ID. Resolve that
 /// historical shape only when its saved path still identifies that Agent.
 pub(crate) fn primary_task_project(workspace_id: &str, workspace_path: &str) -> Option<(String, AgentConfigRust)> {
-    if let Some(agent) = personal_agent_for_project(workspace_id) {
+    if let Some(agent) = primary_agent_for_project(workspace_id) {
         return Some((workspace_id.to_owned(), agent));
     }
     let project_id = project_id_for_agent(workspace_id)?;
-    let agent = personal_agent_for_project(&project_id)?;
+    let agent = primary_agent_for_project(&project_id)?;
     let matched = agent.id == workspace_id && crate::cron_task::normalize_path(workspace_path)
         == crate::cron_task::normalize_path(&agent.resolved_workspace_path);
     matched.then_some((project_id, agent))
@@ -480,7 +508,7 @@ pub(crate) async fn ensure_primary_session<R: Runtime>(
     agent_id: &str,
 ) -> Result<String, String> {
     let mutation = primary_mutation_lock(agent_id).lock_owned().await;
-    let agent = require_personal(agent_id)?;
+    let agent = require_primary(agent_id)?;
     let manager = app.state::<ManagedSidecarManager>();
     if let Some(id) = agent.primary_session_id.as_ref() {
         if crate::sidecar::session_lifecycle::session_exists_for_continuation(&manager, id)? {
@@ -500,11 +528,11 @@ pub(crate) async fn rotate_desktop<R: Runtime>(
     selection: Option<Value>,
 ) -> Result<PrimarySessionChange, String> {
     let mutation = primary_mutation_lock(agent_id).lock_owned().await;
-    let agent = require_personal(agent_id)?;
+    let agent = require_primary(agent_id)?;
     if agent.primary_session_id.as_deref() != Some(source) {
         return Err("stale_primary".into());
     }
-    let refresh = selection.is_some();
+    let refresh = selection.is_some() && !agent.team_primary;
     let change = change_primary(app, agent, selection, false, refresh, None).await?;
     drop(mutation);
     sync_current_live_bindings(app, agent_id, &change.session_id).await;
@@ -984,10 +1012,26 @@ pub(crate) async fn reconcile_agent_mode<R: Runtime>(
     let agents = app.state::<ManagedAgents>();
     let archived = super::config_store::is_agent_workspace_archived(&agent);
     let mode = effective_mode(agent_id, agent.enabled);
-    if archived || mode != AgentWorkspaceMode::PersonalProactive {
-        if let Some(store) = crate::task::get_task_store() {
-            store.retire_primary_notifications(agent_id).await?;
-        }
+    let team = mode == AgentWorkspaceMode::TeamAi;
+    if team && !agent.team_heartbeat_independent {
+        // Legacy Team AI used the combination of master and child gates.
+        update_agent(agent_id, |row| {
+            let fresh: AgentConfigRust = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
+            if !fresh.team_heartbeat_independent && effective_mode(agent_id, fresh.enabled) == mode {
+                if !row["heartbeat"].is_object() {
+                    row["heartbeat"] = json!(fresh.effective_heartbeat());
+                }
+                row["heartbeat"]["enabled"] = json!(fresh.effective_heartbeat().enabled);
+                row["teamHeartbeatIndependent"] = json!(true);
+            }
+            Ok(())
+        })?;
+        change_event(app, agent_id);
+    }
+    if let Some(store) = crate::task::get_task_store() {
+        let project = project_id_for_agent(agent_id);
+        store.retire_primary_notifications(agent_id, project.as_deref(), team,
+            archived || mode == AgentWorkspaceMode::Standard).await?;
     }
     if archived {
         return Ok(());
@@ -997,7 +1041,10 @@ pub(crate) async fn reconcile_agent_mode<R: Runtime>(
         .primary_session_im_bindings
         .as_deref()
         .unwrap_or_default();
-    if mode != AgentWorkspaceMode::PersonalProactive {
+    if team && agent.primary_matches(mode) {
+        return Ok(());
+    }
+    if !agent.primary_matches(mode) {
         let Some(session_id) = previous else {
             return Ok(());
         };
@@ -1011,7 +1058,7 @@ pub(crate) async fn reconcile_agent_mode<R: Runtime>(
             );
         }
         let mut ranked = Vec::new();
-        for binding in stored {
+        for binding in stored.iter().filter(|_| !agent.team_primary) {
             let health =
                 HealthManager::new(agent_channel_health_path(agent_id, &binding.channel_id));
             let state = health.get_state().await;
@@ -1026,15 +1073,15 @@ pub(crate) async fn reconcile_agent_mode<R: Runtime>(
         }
         ranked.sort_by_key(|(_, time)| std::cmp::Reverse(*time));
         for (index, (binding, _)) in ranked.into_iter().enumerate() {
-            project_demoted_peer(app, agent_id, binding, session_id, index == 0, || Ok(())).await?;
+            project_demoted_peer(app, agent_id, binding, session_id, !team && index == 0, || Ok(())).await?;
         }
         let mut changed = false;
         update_agent(agent_id, |row| {
             if row["primarySessionId"].as_str() == previous
-                && effective_mode(agent_id, row["enabled"] == true)
-                    != AgentWorkspaceMode::PersonalProactive
+                && effective_mode(agent_id, row["enabled"] == true) == mode
             {
                 row["primarySessionId"] = Value::Null;
+                row["teamPrimary"] = json!(false);
                 changed = true;
             }
             Ok(())
@@ -1109,14 +1156,13 @@ fn personal_peer_admission(agent: &AgentConfigRust, bound: bool) -> Result<bool,
     let personal = effective_mode(&agent.id, agent.enabled)
         == AgentWorkspaceMode::PersonalProactive
         && project_id_for_agent(&agent.id).is_some();
-    if !personal
-        && bound
+    if ((personal && agent.team_primary) || (!personal && !agent.team_primary && bound))
         && agent.primary_session_id.is_some()
         && !super::config_store::is_agent_workspace_archived(agent)
     {
         return Err("工作区正在切换模式，请稍后重试。".into());
     }
-    Ok(personal)
+    Ok(personal && !agent.team_primary)
 }
 
 /// The inbound caller holds the primary mutation fence until it acquires
@@ -1295,6 +1341,7 @@ mod tests {
         );
         let row = json!({
             "id": id, "agentDir": payload["agentDir"], "projectId": payload["projectId"],
+            "historyScope": payload["historyScope"],
             "runtime": "builtin", "configSnapshotAt": "2026-12-05T00:00:00Z",
             "runtimeBinding": { "family": "integrated", "id": "claude-agent-sdk" },
         });
@@ -1774,6 +1821,36 @@ mod tests {
         assert_eq!(selected.len(), 3);
         assert_eq!(selected[1].session_key, fresh);
         assert_eq!(selected[2].session_key, key);
+
+        // Cross-role change, including a process observing the new Project
+        // before reconciliation, must not reuse the other role's pointer.
+        let projects_path = data.join("projects.json");
+        let mut projects: Value = serde_json::from_slice(&fs::read(&projects_path).unwrap()).unwrap();
+        projects[0]["purpose"] = json!("team-ai");
+        fs::write(&projects_path, projects.to_string()).unwrap();
+        assert!(primary_config(&created).is_none());
+        assert!(ensure_primary_session(handle, "agent").await.is_err());
+        reconcile_agent_mode(handle, "agent").await.unwrap();
+        let (desktop, heartbeat) = tokio::join!(ensure_primary_session(handle, "agent"), ensure_primary_session(handle, "agent"));
+        let team = desktop.unwrap();
+        assert_eq!(heartbeat.unwrap(), team);
+        assert_ne!(team, created);
+        assert!(primary_config(&team).unwrap().team_primary);
+        assert_eq!(primary_im_bindings_for_session(&team), Some(vec![]));
+        assert!(require_personal("agent").is_err());
+        assert!(personal_peer_admission(&read_agent("agent").unwrap(), true).is_ok_and(|p| !p));
+        assert!(current_routes().accepts("one", &selected[0].session_key, "independent"));
+        assert!(!current_routes().accepts("one", &selected[0].session_key, &team));
+        reconcile_agent_mode(handle, "agent").await.unwrap();
+        assert_eq!(ensure_primary_session(handle, "agent").await.unwrap(), team);
+        let next = rotate_desktop(handle, "agent", &team, None).await.unwrap().session_id;
+        assert_ne!(next, team);
+        projects[0]["purpose"] = Value::Null;
+        fs::write(&projects_path, projects.to_string()).unwrap();
+        assert!(require_personal("agent").is_err());
+        reconcile_agent_mode(handle, "agent").await.unwrap();
+        assert!(read_agent("agent").unwrap().primary_session_id.is_none());
+        assert_ne!(ensure_primary_session(handle, "agent").await.unwrap(), next);
         server.abort();
     }
 

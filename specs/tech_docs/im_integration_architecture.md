@@ -34,7 +34,8 @@ channel.enabled
 - 工作区归档在持久化归档意图后显式停止全部 Channel 与托管任务；取消归档不修改 `channel.enabled`，由标准自动启动与监控循环恢复符合条件的渠道。
 - 启动、停止、热配置、监控重启、代理重建与删除共用按 `{ agentId, channelId }` 定位的生命周期锁；取锁后必须重读磁盘最新配置，防止凭过期快照并发拉起重复实例。
 - 历史数据兼容迁移在配置锁内幂等执行，迁移标记只记录已提交状态，不得在后续读取时覆盖用户对主动能力或渠道开关的修改。
-- **Agent 模式与主对话绑定**：`Project.purpose === 'team-ai'` 优先进入 Team AI 模式，其余工作区按 `AgentConfig.enabled` 区分 Agent 助理（个人主动）与普通项目工作区模式。Agent 助理模式的 `primarySessionId`、`primarySessionImBindings`、`primaryImAutoBindState` 持久化于 `config.json`，由 Rust 同步至在线 Router 与离线状态。旧主动 Agent 迁移有效的 `lastActivePrivateTarget`；新开启且待首次绑定的 Agent 只自动绑定首个全新私聊，其余由用户手动调整。退出 Agent 助理模式会清空主对话指针并保留绑定配置，原会话仅保留最近活跃的一路普通私聊关联（在线与离线规则一致）。
+- **Agent 模式与主对话绑定**：`Project.purpose === 'team-ai'` 优先进入 Team AI 模式，其余工作区按 `AgentConfig.enabled` 区分 Agent 助理（个人主动）与普通项目工作区模式。Agent 助理模式的 `primarySessionId`、`primarySessionImBindings`、`primaryImAutoBindState` 持久化于 `config.json`，由 Rust 同步至在线 Router 与离线状态。旧主动 Agent 迁移有效的 `lastActivePrivateTarget`；新开启且待首次绑定的 Agent 只自动绑定首个全新私聊，其余由用户手动调整。切到项目工作区时清空指针，保留绑定配置和最近活跃的一路普通私聊关联。进入 Team AI 时停用所有旧绑定，不把原主对话投影到任何私聊。
+- **团队主对话**与个人共用主指针和创建锁。Rust 在发布时把 `teamPrimary` 与 `primarySessionId` 一起提交，旧指针按个人处理。先核对当前用途，跨角色时先清旧指针。团队会话创建时持久化 `team:` 范围，换新后仍与个人历史分开。Team AI 主对话没有渠道绑定、镜像和兄弟会话背景板。联系成员复用指定目标与背景的渠道交接，咨询沿用 `session send`。
 
 ### 2.1 Project 归属冲突与旧 Bot 迁移
 
@@ -220,8 +221,8 @@ OpenClaw 第三方渠道运行在独立 Node 进程中，绝不加载进 Rust �
 
 ### 9.1 Heartbeat 路由与执行
 
-- **Agent 助理模式**由 `AgentInstance` 持有单一 Heartbeat 运行器。定时 tick 与 `/api/im/wake` 取得已发布的主对话，经 `SessionEngine` 唤醒，携带预期 Session、Sidecar 代次与手动文本。就绪后由 Rust 复核工作区可见性、角色、开关与代次。无在线 IM 绑定时仍可执行。非静默成功回复按各在线绑定渠道的发送设置分发。主对话换新后已入队轮次继续归属原 Session。隐藏、归档或退出助理模式时停止个人运行器。隐藏的 Project 保留身份占用，恢复可见后按原配置重新协调。单纯的可见性变化在写锁释放后调用 `cmd_reconcile_agent_heartbeat`，只协调心跳运行器，保留已有 IM 绑定。
-- **按私聊选址模式（如 Team AI）**：复用 `lastActivePrivateTarget { channelId, sessionKey }`（仅由真实私聊消息或交接更新，群聊不覆盖）。解析顺序：① 已有精确目标时只校验该目标，失效即跳过不回退；② 缺失时可从在线且明确的旧私聊记录一次性初始化；③ 完全无历史时在在线渠道中选最近活跃私聊；④ `/wake` 须带精确目标，渠道运行器不得再次猜测。
+- **Agent 助理与 Team AI** 均由 `AgentInstance` 持有单一 Heartbeat 运行器。定时 tick 与 `/api/im/wake` 取得已发布的主对话，经 `SessionEngine` 唤醒，携带预期 Session、Sidecar 代次与手动文本。就绪后由 Rust 复核工作区可见性、角色、开关与代次。无在线 IM 绑定时仍可执行。非静默成功回复按各在线绑定渠道的发送设置分发。接纳前重新核对工作区和指针，已接纳轮次继续归属原 Session。隐藏、归档或切到项目工作区时停止运行器。隐藏的 Project 保留身份占用，恢复可见后按原配置重新协调。单纯的可见性变化在写锁释放后调用 `cmd_reconcile_agent_heartbeat`，只协调心跳运行器，保留已有 IM 绑定。
+- **团队心跳**由 `heartbeat.enabled` 独立控制。新建默认开启，首次升级按旧总开关与子开关的交集写入，`teamHeartbeatIndependent` 标记已迁移。进入团队时重新计算切换前的有效值。只允许当前团队主对话的直接轮次手动唤醒。无回退私聊。显式选择最近私聊的 Task 继续使用 `lastActivePrivateTarget`。
 
 ### 9.2 Task 通知
 

@@ -122,6 +122,8 @@ export function taskNotificationContext(
     queueId: queueId ?? '',
     conversation: engine.getNotificationConversation(),
     ...(historyScope ? { historyScope } : {}),
+    ...(historyScope?.startsWith('team:') && !turn && !engine.getHistoryRestrictions().length
+      ? { directPrimary: true } : {}),
     ...(turn?.owner.kind === "task" ? { taskId: turn.owner.id } : {}),
   };
   return result;

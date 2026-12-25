@@ -30,6 +30,8 @@ vi.mock('./utils/management-api-client', () => ({ managementApi: mocks.manage })
 vi.mock('./admin-api', () => ({ handleSessionGet: mocks.get, projectSessionList: mocks.list }));
 import {
   canBindTaskSession,
+  canObserveSession,
+  taskTargetStillVisible,
   guardHistoryMix,
   historyAuthority,
   historyDispatchGuard,
@@ -270,6 +272,54 @@ describe('history callers, workspace and snapshot routing', () => {
     expect(mocks.manage).toHaveBeenCalledWith('/api/session/search','POST',
       expect.objectContaining({allowed:['past']}),expect.anything());
     expect((await handleHistoryRoute('session/get',{sessionId:'a'},local)).success).toBe(false);
+  });
+  it.each([{ workerOrigin: {} }, { origin: { kind:'automation' } }])('revokes mixed team work history %j', async origin => {
+    const team = 'team:' + 'e'.repeat(64);
+    mocks.store.mockReturnValue([row('work', { historyScope: team, ...origin })]);
+    mocks.update.mockResolvedValue(true);
+    await guardHistoryMix('work', team);
+    expect(mocks.update).not.toHaveBeenCalled();
+    await guardHistoryMix('work', peer);
+    expect(mocks.update).toHaveBeenCalledWith('work', {historyScope:'deny'}, expect.any(Function));
+  });
+  it('does not lend a desktop Task the private history of members', async () => {
+    mocks.store.mockReturnValue([row('a',{origin:{kind:'automation'}, historyScope:'personal'}),row('member',{historyScope:peer})]);
+    mocks.manage.mockResolvedValue({...host,binding:null,taskScope:'personal',targetScope:peer});
+    expect(canObserveSession('member', await historyAuthority(local))).toBe(false);
+    expect((await historyAuthority(local,undefined,'member-task')).taskScope).toBe('deny');
+  });
+  it('can execute an existing fixed Task on its own mixed peer without recovering read access', async () => {
+    mocks.store.mockReturnValue([row('a', { historyScope: 'deny' })]);
+    mocks.manage.mockResolvedValue({ ...host, taskScope: peer });
+    expect(await taskTargetStillVisible('a', 'task', 'queue', peer)).toBe(true);
+    for (const change of [{ binding: null }, { binding: other }, { taskScope: other }, { ok: false }]) {
+      mocks.manage.mockResolvedValueOnce({ ...host, taskScope: peer, ...change });
+      expect(await taskTargetStillVisible('a', 'task', 'queue', peer)).toBe(false);
+    }
+    expect(canObserveSession('a', await historyAuthority(local))).toBe(false);
+  });
+  it('keeps team primary, member, worker and personal contexts distinct', async () => {
+    const team = 'team:' + 'c'.repeat(64);
+    mocks.store.mockReturnValue([row('a', { historyScope: team }), ...rows.slice(1),
+      row('worker', { historyScope: team, workerOrigin: {} }), row('old', { historyScope: team })]);
+    mocks.manage.mockResolvedValue({ ...host, binding: team });
+    const auth = await historyAuthority(local);
+    expect(auth).toMatchObject({scope:team, delegation:team, taskScope:team});
+    expect(canBindTaskSession('a', auth)).toBe(true);
+    expect(canObserveSession('worker', auth)).toBe(true);
+    for (const id of ['personal','past','other','mixed','old']) {
+      expect(canObserveSession(id, auth)).toBe(false);
+      expect(canBindTaskSession(id, auth)).toBe(false);
+      expect((await handleHistoryRoute('session/get', { sessionId:id }, local)).success).toBe(false);
+    }
+    expect(mocks.get).not.toHaveBeenCalled();
+    expect(canObserveSession('a', {...auth, current:'personal', scope:'personal'})).toBe(false);
+    expect(canObserveSession('a', {...auth, current:'worker'})).toBe(false);
+    mocks.engine.mockReturnValue({...engine,getHistoryRestrictions:()=>[peer]});
+    expect((await historyAuthority(local)).taskScope).toBe('deny');
+    mocks.engine.mockReturnValue(engine);
+    mocks.manage.mockResolvedValue({...host,binding:'primary'});
+    expect((await historyAuthority(local)).scope).toBe('deny');
   });
   it('claims only verified empty V2 chat births, including /new after metadata publication', async () => {
     const metadata = row('a', { origin: {kind:'agent-channel'}, transcriptFormat:2, configSnapshotAt:'ready' });

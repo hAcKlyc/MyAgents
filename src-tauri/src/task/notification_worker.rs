@@ -298,7 +298,7 @@ async fn settle_admission(store: &TaskStore, task: &Task, d: &NotificationDelive
 }
 
 async fn deliver_primary(app: &tauri::AppHandle, store: &TaskStore, task_id: &str, d: &NotificationDelivery, project_id: &str) -> Result<Option<DeliverOutcome>, String> {
-    let Some(agent) = primary_session::personal_agent_for_project(project_id).filter(|agent| Some(&agent.id) == d.agent_id.as_ref()) else {
+    let Some(agent) = primary_session::primary_agent_for_project(project_id).filter(|agent| Some(&agent.id) == d.agent_id.as_ref() && d.policy.matches_primary(agent)) else {
         return Ok(Some(DeliverOutcome::Rejected { reason: PRIMARY_UNAVAILABLE.into() }));
     };
     if paired_delivery(store, task_id, d).await.is_some_and(|peer| {
@@ -480,8 +480,9 @@ pub(crate) async fn deliver_result_to_session(
     Ok(Some(match prepare_existing_delivery(app, manager, message, workspace_path).await {
         Ok(prepared) => prepared.admit(app, None, || {
             if let Some(project_id) = delivery.primary_workspace_id.as_deref() {
-                let agent = primary_session::personal_agent_for_project(project_id);
+                let agent = primary_session::primary_agent_for_project(project_id);
                 if !agent.is_some_and(|agent| Some(&agent.id) == delivery.agent_id.as_ref()
+                    && delivery.policy.matches_primary(&agent)
                     && agent.primary_session_id.as_deref() == Some(session_id)) {
                     return Err("PRIMARY_CHANGED".into());
                 }

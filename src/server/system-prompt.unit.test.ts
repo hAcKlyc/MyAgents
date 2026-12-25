@@ -118,10 +118,13 @@ describe('Session environment and desktop presentation', () => {
 describe('primary Session system guidance', () => {
   it.each(['builtin','dsh','codex','claude-code','antigravity'] as const)('projects the same role and heartbeat protocol in %s', runtime => {
     for (const channelBound of [true,false]) {
-      const text = (isPrimarySession: boolean) => {
-        const options = { runtime, isPrimarySession, channelBound };
+      const text = (isPrimarySession: boolean, isTeamPrimary = false) => {
+        const options = { runtime, isPrimarySession, channelBound, isTeamPrimary };
         return runtime === 'dsh' ? buildDshSystemContext({type:'desktop'},options).sections[2].text : buildSystemPromptAppend({type:'desktop'},options);
       };
+      expect(text(true, true)).toContain('Team AI');
+      expect(text(true, true)).toContain('HEARTBEAT_OK');
+      expect(text(true, true)).not.toContain('用 state / get 核实进展');
       expect(text(true)).toContain('<myagents-primary-session>');
       expect(text(true)).toContain('<myagents-heartbeat-instructions>');
       expect(text(true)).toContain('HEARTBEAT_OK');

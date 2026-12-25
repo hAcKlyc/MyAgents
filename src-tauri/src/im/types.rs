@@ -1444,6 +1444,11 @@ pub struct AgentConfigRust {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_session_id: Option<String>,
+    /// Provenance of the existing pointer. Legacy pointers are always personal.
+    #[serde(default)]
+    pub team_primary: bool,
+    #[serde(default)]
+    pub team_heartbeat_independent: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_session_im_bindings: Option<Vec<PrimaryImBinding>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1468,6 +1473,19 @@ pub struct AgentConfigRust {
 }
 
 impl AgentConfigRust {
+    pub fn primary_matches(&self, mode: AgentWorkspaceMode) -> bool {
+        mode != AgentWorkspaceMode::Standard && (self.primary_session_id.is_none()
+            || self.team_primary == (mode == AgentWorkspaceMode::TeamAi))
+    }
+
+    pub fn heartbeat_for(&self, mode: AgentWorkspaceMode) -> HeartbeatConfig {
+        if mode == AgentWorkspaceMode::TeamAi && self.team_heartbeat_independent {
+            self.heartbeat.clone().unwrap_or_default()
+        } else {
+            self.effective_heartbeat()
+        }
+    }
+
     /// Effective heartbeat gate. The persisted child config keeps the user's
     /// independent choice; execution additionally requires Proactive Agent.
     pub fn effective_heartbeat(&self) -> HeartbeatConfig {
@@ -1965,6 +1983,8 @@ mod tests {
             last_active_channel: None,
             last_active_private_target: None,
             primary_session_id: None,
+            team_primary: false,
+            team_heartbeat_independent: false,
             primary_session_im_bindings: None,
             primary_im_auto_bind_state: None,
             runtime: Some("builtin".to_string()),

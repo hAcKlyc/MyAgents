@@ -64,7 +64,7 @@ pub(crate) struct PrimaryPeerSessions {
     by_channel: HashMap<String, (String, HashMap<String, Option<String>>)>,
     primary_ids: HashSet<String>,
 }
-pub(super) type PrimaryRole = (String, Vec<PrimaryImBinding>);
+pub(super) type PrimaryRole = (String, Vec<PrimaryImBinding>, bool);
 
 impl PrimaryPeerSessions {
     pub(super) fn read() -> Self {
@@ -109,6 +109,13 @@ impl PrimaryPeerSessions {
             } else if !personal {
                 continue;
             }
+            if agent.team_primary {
+                if session_id.is_some_and(|id| Some(id.as_str()) == session)
+                    && super::primary_session::effective_mode_in(projects, agent) == AgentWorkspaceMode::TeamAi {
+                    role = Some((agent.id.clone(), Vec::new(), true));
+                }
+                continue;
+            }
             let current = session_id.filter(|_| personal);
             let selected = session.is_some_and(|id| current.is_some_and(|current| current == id));
             let bindings = agent.primary_session_im_bindings.as_deref().unwrap_or_default();
@@ -125,7 +132,7 @@ impl PrimaryPeerSessions {
                 peers.insert(key, current.cloned());
             }
             if selected {
-                role = Some((agent.id.clone(), role_bindings));
+                role = Some((agent.id.clone(), role_bindings, false));
             }
         }
         (snapshot, role)
@@ -677,7 +684,7 @@ mod tests {
         };
         assert!(role("main", "team-ai").is_none());
         assert!(role("independent", "general").is_none());
-        let (_, bindings) = role("main", "general").unwrap();
+        let (_, bindings, _) = role("main", "general").unwrap();
         let bound = SessionChannelTarget {
             adapter: Arc::new(AnyAdapter::Bridge(Arc::new(super::super::bridge::BridgeAdapter::new(
                 "test".into(), 0,

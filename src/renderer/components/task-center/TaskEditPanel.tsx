@@ -643,6 +643,8 @@ export function TaskEditPanel({
                         ...current,
                         workspaceId: selected.id,
                         workspacePath: selected.path,
+                        notification: current.workspaceId === selected.id ? current.notification
+                          : { ...current.notification, primarySession: false, primaryTeamAgentId: undefined },
                         ...(current.executionMode === 'once' ? { runMode: 'new-session' as const } : {}),
                         preselectedSessionId: '',
                       }));

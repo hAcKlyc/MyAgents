@@ -8,6 +8,12 @@ import type { AgentConfig } from '../../shared/types/agent';
 // FREEZE reasoningEffort at creation, with the same runtime-aware dispatch as
 // model (issue #224) — otherwise later agent-level effort changes silently
 // change old sessions, violating the D1 ownership contract.
+it('keeps private history ownership across forks and runtime changes', () => {
+  for (const historyScope of ['team:' + 'a'.repeat(64), 'peer:' + 'b'.repeat(64), 'deny']) {
+    expect(snapshotForForkedSession(createSessionMetadata('/fixture', { historyScope })).historyScope).toBe(historyScope);
+  }
+});
+
 function makeAgent(overrides: Partial<AgentConfig>): AgentConfig {
   return {
     id: 'a1',

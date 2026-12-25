@@ -7,7 +7,7 @@ import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
 import { apiGetJson } from '@/api/apiFetch';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
-import { resolveAgentWorkspaceMode } from '../../shared/proactiveAgentPolicy';
+import { currentPrimaryId } from '../../shared/proactiveAgentPolicy';
 import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { perfMark } from '@/utils/perfMark';
 import { useChatWorkspaceLayout } from '@/hooks/useChatWorkspaceLayout';
@@ -829,8 +829,7 @@ export default function Chat({
   const currentAgent = currentProject?.agentId
     ? getAgentById(config, currentProject.agentId)
     : undefined;
-  const isPrimarySession = !!sessionId && sessionId === currentAgent?.primarySessionId &&
-    resolveAgentWorkspaceMode({ purpose: currentProject?.purpose, enabled: currentAgent?.enabled }) === 'personal-proactive';
+  const isPrimarySession = !!sessionId && !!currentAgent && sessionId === currentPrimaryId(currentAgent, currentProject?.purpose);
   const projectDefaults = ordinaryProviderDefaults(currentProject);
   const agentRuntime = resolveEffectiveRuntime(
     currentAgent?.runtime, currentAgent?.runtimePreference, currentAgent?.runtimeConfig?.source,

@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useDeliveryChannels } from "@/hooks/useDeliveryChannels";
 import { useConfig } from "@/hooks/useConfig";
-import { supportsPrimarySession } from "@/config/services/agentConfigService";
+import { primaryNotificationChecked, supportsPrimarySession } from "@/config/services/agentConfigService";
 import { workspacePathsEqual } from "@/../shared/workspacePath";
 import { teamChannels } from "@/features/team-ai/client";
 import CustomSelect from "@/components/CustomSelect";
@@ -38,6 +38,7 @@ export function NotificationConfigEditor({
     ? project.id === workspaceId
     : workspacePath && workspacePathsEqual(project.path, workspacePath));
   const showPrimary = matchingProjects.length === 1 && supportsPrimarySession(config, matchingProjects[0]);
+  const teamRecipient = matchingProjects[0]?.purpose === 'team-ai' ? matchingProjects[0].agentId : undefined;
   const im = value?.im ?? { type: "off" as const };
   const channelId = "channelId" in im ? im.channelId : "";
   const channel = channels.find((ch) => ch.botId === channelId);
@@ -160,8 +161,8 @@ export function NotificationConfigEditor({
             <div className="mt-0.5 text-xs text-[var(--ink-muted)]">{t("notifications.primaryDescription")}</div>
           </div>
           <Toggle
-            checked={value?.primarySession ?? defaultPrimarySession}
-            onChange={(primarySession) => patch({ primarySession })}
+            checked={primaryNotificationChecked(config, matchingProjects[0], value, defaultPrimarySession)}
+            onChange={(primarySession) => patch({ primarySession, primaryTeamAgentId: primarySession ? teamRecipient : undefined })}
             ariaLabel={t("notifications.primaryTitle")}
           />
         </div>

@@ -8,7 +8,7 @@ import type { Project } from '../types';
 import { atomicModifyConfig } from './appConfigService';
 import { notifyConfigChanged, type ConfigChangeNotification } from './configEvents';
 import { DEFAULT_SYSTEM_PRESET_WORKSPACE_ID, getSystemPresetProjectMetadataPatch, isProjectArchived, isSystemPresetProject } from '../types';
-import { freshPrimaryImAutoBindPatch } from '../../../shared/proactiveAgentPolicy';
+import { freshPrimaryImAutoBindPatch, heartbeatOnTeamEntry } from '../../../shared/proactiveAgentPolicy';
 import { workspacePathsEqual } from '../../../shared/workspacePath';
 import {
     isBrowserDevMode,
@@ -289,6 +289,14 @@ async function writeProjectChange(
         const previous = projects[index];
         const project = modify(previous);
         const modeChanged = previous.purpose !== project.purpose;
+        if (modeChanged && project.purpose === 'team-ai' && project.agentId) {
+            await atomicModifyConfig(config => ({
+                ...config,
+                agents: config.agents?.map(agent => agent.id === project.agentId
+                    ? { ...agent, heartbeat: heartbeatOnTeamEntry(agent), teamHeartbeatIndependent: true }
+                    : agent),
+            }), { notification: 'deferred' });
+        }
         if (modeChanged && previous.purpose === 'team-ai' && project.agentId) {
             // Commit the dormant entry state while Team AI still owns routing. A crash
             // between files then cannot make a newly personal Agent look like an upgrade.

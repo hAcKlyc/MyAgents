@@ -16,6 +16,19 @@ export function resolveAgentWorkspaceMode(input: { purpose?: 'team-ai'; enabled?
   return input.enabled === true ? 'personal-proactive' : 'standard';
 }
 
+export function currentPrimaryId(agent: AgentConfig, purpose?: 'team-ai'): string | undefined {
+  const mode = resolveAgentWorkspaceMode({ purpose, enabled: agent.enabled });
+  return mode !== 'standard' && !!agent.teamPrimary === (mode === 'team-ai')
+    ? agent.primarySessionId ?? undefined : undefined;
+}
+
+export function heartbeatOnTeamEntry(agent: Pick<AgentConfig, 'enabled' | 'heartbeat'>): HeartbeatConfig {
+  return {
+    ...(agent.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
+    enabled: agent.enabled && (agent.heartbeat?.enabled ?? true),
+  };
+}
+
 export interface ProactiveAgentConfigSource {
   enabled: boolean;
   primaryImAutoBindState?: AgentConfig['primaryImAutoBindState'];

@@ -1052,7 +1052,7 @@
         "team-ai": "Manage team chats in Team AI."
       },
       "leaveTeamTitle": "Remove from Team AI",
-      "leaveTeamMessage": "Changing the mode removes this workspace from Team AI.",
+      "leaveTeamMessage": "The team main chat stays in history, separate from private chats. Review the shared HEARTBEAT.md and reconfigure task reports for the new mode.",
       "proactiveTitle": "Proactive Agent Mode",
       "proactiveDescription": "Enable heartbeat, nightly memory updates, and long-term memory evolution together so AI can continuously maintain this workspace.",
       "enabled": "Proactive Agent Mode enabled",
@@ -1219,6 +1219,7 @@
       "lastRunFailure": "Last run failed · {{time}}"
     },
     "heartbeat": {
+      "teamDescription": "Heartbeats run in the team main chat. Members receive no automatic copies.",
       "title": "Heartbeat",
       "descriptionPrefix": "Periodically check",
       "descriptionSuffix": "for tasks. Skip empty checklists.",

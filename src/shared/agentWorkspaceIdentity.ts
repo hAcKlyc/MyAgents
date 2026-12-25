@@ -4,6 +4,7 @@ import {
   type WorkspaceTemplate,
   type WorkspaceTemplateAgentDefaults,
 } from './config-types';
+import { DEFAULT_HEARTBEAT_CONFIG } from './types/im';
 import type { AgentConfig } from './types/agent';
 import { readLegacyAgentWorkspacePath } from './legacyAgentWorkspace';
 import { normalizeWorkspacePathIdentity } from './workspacePath';
@@ -536,7 +537,9 @@ export function buildAgentForProject(
     mcpEnabledServers: project.mcpEnabledServers,
     enabledPluginIds: project.enabledPluginIds,
     enabledOfficialToolIds: project.enabledOfficialToolIds,
-    heartbeat: cloneHeartbeatConfig(agentDefaults?.heartbeat),
+    ...(project.purpose === 'team-ai'
+      ? { teamHeartbeatIndependent: true, heartbeat: cloneHeartbeatConfig(DEFAULT_HEARTBEAT_CONFIG) }
+      : { heartbeat: cloneHeartbeatConfig(agentDefaults?.heartbeat) }),
     memoryAutoUpdate: agentDefaults?.memoryAutoUpdate
       ? { ...agentDefaults.memoryAutoUpdate }
       : undefined,

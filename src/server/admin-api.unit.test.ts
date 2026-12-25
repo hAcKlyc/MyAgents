@@ -1882,6 +1882,26 @@ describe('admin-api Task Agent experience', () => {
     ]);
   });
 
+  it.each([
+    [undefined, ['desktop', 'member', 'team']],
+    ['personal', ['desktop']],
+    ['peer:' + 'a'.repeat(64), ['member']],
+    ['team:' + 'b'.repeat(64), ['team']],
+  ] as const)('limits model task lists while retaining app administration (%s)', async (visibilityScope, expected) => {
+    configureCurrentWorkspace();
+    managementApiMocks.managementApi.mockResolvedValueOnce({
+      ok: true,
+      tasks: [
+        { id: 'desktop', historyScope: 'personal' },
+        { id: 'member', historyScope: 'peer:' + 'a'.repeat(64) },
+        { id: 'team', historyScope: 'team:' + 'b'.repeat(64) },
+      ],
+    });
+    const { handleTaskList } = await import('./admin-api');
+    const result = await handleTaskList({ visibilityScope });
+    expect((result.data as { id: string }[]).map(task => task.id)).toEqual(expected);
+  });
+
   it('returns a compact filtered current-workspace list without expanded session identities', async () => {
     const workspacePath = configureCurrentWorkspace();
     managementApiMocks.managementApi.mockResolvedValueOnce({

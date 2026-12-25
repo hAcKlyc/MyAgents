@@ -199,6 +199,9 @@ export interface AgentConfig {
   lastActiveChannel?: LastActiveChannel;
   lastActivePrivateTarget?: LastActivePrivateTarget;
   primarySessionId?: string | null;
+  /** Rust stamps this together with the pointer. Missing means legacy personal. */
+  teamPrimary?: boolean;
+  teamHeartbeatIndependent?: boolean;
   primarySessionImBindings?: PrimaryImBinding[];
   primaryImAutoBindState?: PrimaryImAutoBindState;
 

@@ -314,6 +314,10 @@ pub struct NotificationConfig {
     pub desktop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_session: Option<bool>,
+    /// Frozen with the policy, including in-flight executions and resend records.
+    /// Before Team AI supported primary notifications every recipient was personal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_team_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -335,6 +339,7 @@ impl Default for NotificationConfig {
             desktop_explicit: true,
             desktop: true,
             primary_session: None,
+            primary_team_agent_id: None,
             bot_channel_id: None,
             bot_thread: None,
             events: None,
@@ -358,6 +363,7 @@ impl TryFrom<serde_json::Value> for NotificationConfig {
             source: field(&value, "source")?, error: field(&value, "error")?,
             desktop: field(&value, "desktop")?.unwrap_or(true), desktop_explicit: object.contains_key("desktop"),
             primary_session: field(&value, "primarySession")?,
+            primary_team_agent_id: field(&value, "primaryTeamAgentId")?,
             bot_channel_id: field(&value, "botChannelId")?, bot_thread: field(&value, "botThread")?, events: field(&value, "events")?,
         };
         if config.version.is_some_and(|v| v != notification::VERSION) { return Err("Unsupported notification version; refusing a lossy rewrite".into()); }
@@ -714,7 +720,7 @@ impl Task {
     /// key. The stored task's scope still governs access to the result.
     pub(crate) fn visible_in_scope(&self, scope: Option<&str>) -> bool {
         match scope {
-            Some("personal") => true,
+            Some("personal") => !self.history_scope.as_deref().is_some_and(|s| s.starts_with("team:") || s.starts_with("peer:")),
             None | Some("" | "deny") => false,
             Some(scope) => self.history_scope.as_deref() == Some(scope),
         }
@@ -3688,6 +3694,9 @@ impl TaskStore {
             .ok_or_else(|| String::from(TaskOpError::not_found(&input.id)))?
             .clone();
         input.validate_primary_session_update(&existing)?;
+        let replace_primary = input.notification.as_ref().is_some_and(|n| n.primary_session.is_some());
+        let set_primary = replace_primary
+            || input.notification_patch.as_ref().is_some_and(|p| !matches!(p.primary_session, NotificationFieldPatch::Unchanged));
         input.validate_timing_patch(&existing)?;
         if input.fixed_session.unwrap_or_else(|| {
             existing
@@ -3894,6 +3903,23 @@ impl TaskStore {
         if let Some(patch) = input.notification_patch {
             if !patch.is_empty() {
                 updated.notification = Some(patch.apply(updated.notification)?);
+            }
+        }
+        if let Some(policy) = updated.notification.as_mut() {
+            if set_primary {
+                policy.primary_team_agent_id = if policy.primary_session == Some(true) {
+                    let (_, owner) = crate::im::primary_session::primary_task_project(&updated.workspace_id, &updated.workspace_path)
+                        .ok_or(notification::PRIMARY_UNAVAILABLE)?;
+                    // A whole form can be stale after a mode switch. CLI patches
+                    // only contain the fields explicitly requested for this edit.
+                    if replace_primary && !policy.matches_primary(&owner) {
+                        return Err("Primary chat changed. Select the current recipient again.".into());
+                    }
+                    owner.team_primary.then_some(owner.id)
+                } else { None };
+            } else if existing.workspace_id != updated.workspace_id && policy.primary_session == Some(true) {
+                policy.primary_session = Some(false);
+                policy.primary_team_agent_id = None;
             }
         }
         // PRD 0.2.9 — Pin runtime='builtin' on the merged state when the
@@ -8188,10 +8214,14 @@ mod tests {
         std::fs::create_dir_all(&next_ws).unwrap();
         let data_dir = dir.path().join("data");
         let store = TaskStore::new(data_dir.clone());
-        let created = store
-            .create_direct(sample_direct_input(&original_ws))
-            .await
-            .unwrap();
+        let mut input = sample_direct_input(&original_ws);
+        input.notification = Some(NotificationConfig {
+            primary_session: Some(true),
+            primary_team_agent_id: Some("old-team".into()),
+            ..Default::default()
+        });
+        let created = store.create_direct(input).await.unwrap();
+        assert_eq!(created.notification.as_ref().unwrap().primary_session, Some(true));
 
         let mut id_only = empty_update_input(&created.id);
         id_only.workspace_id = Some("ws-next".to_string());
@@ -8222,6 +8252,8 @@ mod tests {
         assert_eq!(updated.workspace_path, next_ws.to_string_lossy());
 
         let reloaded = TaskStore::new(data_dir).get(&created.id).await.unwrap();
+        assert_eq!(reloaded.notification.as_ref().unwrap().primary_session, Some(false));
+        assert!(reloaded.notification.as_ref().unwrap().primary_team_agent_id.is_none());
         assert_eq!(reloaded.workspace_id, "ws-next");
         assert_eq!(reloaded.workspace_path, next_ws.to_string_lossy());
     }

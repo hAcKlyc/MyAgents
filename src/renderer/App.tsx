@@ -2806,7 +2806,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const handleOpenPrimarySession = useCallback(async (project: Project) => {
     if (!project.agentId) return;
     const agent = getAgentById(configRef.current, project.agentId);
-    if (!agent || resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) !== 'personal-proactive') return;
+    if (!agent || resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) === 'standard') return;
     const tabs = tabWorkspaceController.getSnapshot().tabs;
     if (tabs.length >= MAX_TABS && !tabs.some(tab => tab.view === 'chat' && tab.sessionId === agent.primarySessionId)) {
       toastRef.current.info(t('appChrome.maxTabsReached'));
@@ -5146,13 +5146,14 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       records: taskCenterBinding,
       space: spaceBinding,
       agentnetwork: null,
-      teamai: { onCreate: () => { setNewAgentPurpose('team-ai'); setNewAgentPanelOpen(true); }, onOpenSession: handleOpenSidebarSession,
+      teamai: { onOpenPrimarySession: handleOpenPrimarySession, onCreate: () => { setNewAgentPurpose('team-ai'); setNewAgentPanelOpen(true); }, onOpenSession: handleOpenSidebarSession,
         onSelectProject: (tabId, projectId) => tabWorkspaceController.update(tabId, 'teamai', tab => ({ ...tab, projectId })) },
       record: recordBinding,
     }),
     [
       capabilitiesBinding,
       chatBinding,
+      handleOpenPrimarySession,
       handleOpenSidebarSession,
       launcherBinding,
       recordBinding,

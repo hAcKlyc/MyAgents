@@ -123,14 +123,26 @@ fn heartbeat_prompt() -> String {
     )
 }
 
-/// The runner owns interval and manual wakes for both Agent modes. Per-channel
-/// runners still carry Team AI's explicit private-peer wake to its Sidecar.
+/// Personal wakes follow their main chat. A Team wake carries the exact
+/// desktop Session whose direct turn was authorized by the host.
+pub(crate) struct ManualPrimaryWake {
+    pub team_session: Option<String>,
+    pub text: Option<String>,
+}
+
+fn manual_texts_for(wakes: Vec<ManualPrimaryWake>, session: &str, team: bool) -> Option<Vec<String>> {
+    let mut matching = wakes.into_iter().filter(|wake| wake.team_session.as_deref() == team.then_some(session)).peekable();
+    matching.peek()?;
+    Some(matching.filter_map(|wake| wake.text).collect())
+}
+
+/// The runner owns interval and manual wakes for both Agent modes.
 pub(super) async fn run_agent_heartbeat<R: Runtime>(
     app: AppHandle<R>,
     agent_id: String,
     mode: super::types::AgentWorkspaceMode,
     mut config_rx: watch::Receiver<HeartbeatConfig>,
-    mut wake_rx: mpsc::Receiver<Option<String>>,
+    mut wake_rx: mpsc::Receiver<ManualPrimaryWake>,
 ) {
     let period =
         |cfg: &HeartbeatConfig| Duration::from_secs(u64::from(cfg.interval_minutes.max(5)) * 60);
@@ -138,7 +150,7 @@ pub(super) async fn run_agent_heartbeat<R: Runtime>(
     interval.tick().await;
     let client = crate::local_http::json_client(Duration::from_secs(330));
     loop {
-        let mut manual_texts = Vec::new();
+        let mut wakes = Vec::new();
         let manual = tokio::select! {
             _ = interval.tick() => false,
             changed = config_rx.changed() => {
@@ -153,10 +165,10 @@ pub(super) async fn run_agent_heartbeat<R: Runtime>(
                 false
             }
             wake = wake_rx.recv() => {
-                let Some(text) = wake else { break };
-                manual_texts.extend(text);
+                let Some(wake) = wake else { break };
+                wakes.push(wake);
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                while let Ok(text) = wake_rx.try_recv() { manual_texts.extend(text); }
+                while let Ok(wake) = wake_rx.try_recv() { wakes.push(wake); }
                 true
             }
         };
@@ -171,9 +183,9 @@ pub(super) async fn run_agent_heartbeat<R: Runtime>(
             continue;
         }
         match mode {
-            super::types::AgentWorkspaceMode::PersonalProactive => {
+            super::types::AgentWorkspaceMode::PersonalProactive | super::types::AgentWorkspaceMode::TeamAi => {
                 if let Err(error) =
-                    run_primary_heartbeat(&app, &agent_id, &client, &config, manual, manual_texts)
+                    run_primary_heartbeat(&app, &agent_id, &client, &config, mode, wakes)
                         .await
                 {
                     ulog_warn!(
@@ -181,22 +193,6 @@ pub(super) async fn run_agent_heartbeat<R: Runtime>(
                         agent_id,
                         error
                     );
-                }
-            }
-            super::types::AgentWorkspaceMode::TeamAi => {
-                let reason = if manual {
-                    WakeReason::Manual
-                } else {
-                    WakeReason::Interval
-                };
-                if !super::route_agent_heartbeat_once(
-                    &app.state::<super::ManagedAgents>(),
-                    &agent_id,
-                    reason,
-                )
-                .await
-                {
-                    break;
                 }
             }
             super::types::AgentWorkspaceMode::Standard => break,
@@ -217,18 +213,28 @@ async fn run_primary_heartbeat<R: Runtime>(
     agent_id: &str,
     client: &reqwest::Client,
     config: &HeartbeatConfig,
-    manual: bool,
-    manual_texts: Vec<String>,
+    mode: super::types::AgentWorkspaceMode,
+    wakes: Vec<ManualPrimaryWake>,
 ) -> Result<(), String> {
     use crate::sidecar::{
         ensure_session_sidecar_with_lifecycle, release_session_sidecar, SidecarOwner,
     };
     // A tick or coalesced wake may already be queued when the Project is hidden.
     // Check before creating a primary, as well as at final Sidecar admission.
-    if super::primary_session::primary_heartbeat_agent(agent_id).is_none() {
+    let Some(agent) = super::primary_session::primary_heartbeat_agent(agent_id) else {
+        return Ok(());
+    };
+    let team = mode == super::types::AgentWorkspaceMode::TeamAi;
+    if agent.team_primary != team { return Ok(()); }
+    let session_id = super::primary_session::ensure_primary_session(app, agent_id).await?;
+    if super::primary_session::primary_config(&session_id).is_none_or(|current| current.team_primary != team) {
         return Ok(());
     }
-    let session_id = super::primary_session::ensure_primary_session(app, agent_id).await?;
+    let manual = !wakes.is_empty();
+    let manual_texts = if manual {
+        let Some(texts) = manual_texts_for(wakes, &session_id, team) else { return Ok(()) };
+        texts
+    } else { Vec::new() };
     let workspace = crate::session_metadata::persisted_session_workspace(&session_id)
         .ok_or_else(|| "Primary session workspace is unavailable".to_string())?;
     let app_for_lease = app.clone();
@@ -1187,6 +1193,7 @@ mod tests {
         let state = app.state::<ManagedAgents>();
         reconcile_agent_heartbeat_runner(app.handle(), "a").await;
         let first = state.lock().await["a"].heartbeat_wake_tx.clone().unwrap();
+        assert!(wake_primary_agent(&state, "a", Some("former-team"), Some("stale".into())).await.unwrap().is_err());
         reconcile_agent_heartbeat_runner(app.handle(), "a").await;
         assert!(first.same_channel(state.lock().await["a"].heartbeat_wake_tx.as_ref().unwrap()));
 
@@ -1202,7 +1209,7 @@ mod tests {
         projects[0]["hidden"] = json!(true);
         std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
         assert!(!super::super::primary_session::allows_primary_heartbeat("a", "s"));
-        assert!(wake_primary_agent(&state, "a", None).await.unwrap().is_err());
+        assert!(wake_primary_agent(&state, "a", None, None).await.unwrap().is_err());
         for _ in 0..2 {
             cmd_reconcile_agent_heartbeat(app.handle().clone(), "a".into()).await;
             assert!(!state.lock().await.contains_key("a"));
@@ -1255,7 +1262,7 @@ mod tests {
         let serving = tauri::async_runtime::spawn(async move {
             axum::serve(listener, server).await.unwrap();
         });
-        assert!(wake_primary_agent(&state, "a", Some("manual".into()))
+        assert!(wake_primary_agent(&state, "a", None, Some("manual".into()))
             .await
             .unwrap()
             .is_ok());
@@ -1284,7 +1291,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), restored.closed())
             .await
             .unwrap();
-        assert!(wake_primary_agent(&state, "a", None)
+        assert!(wake_primary_agent(&state, "a", None, None)
             .await
             .unwrap()
             .is_err());
@@ -1299,6 +1306,45 @@ mod tests {
         assert!(sidecars.lock().unwrap().session_has_exact_owner("s", &tab));
         finish.notify_one();
         serving.abort();
+
+        // No bot, Agent master off. Team AI uses the child gate after migration.
+        projects[0]["archivedAt"] = Value::Null;
+        projects[0]["purpose"] = json!("team-ai");
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        let mut team = config.clone();
+        team["agents"][0]["enabled"] = json!(false);
+        team["agents"][0]["teamPrimary"] = json!(true);
+        team["agents"][0]["heartbeat"] = json!({"enabled":true,"intervalMinutes":47});
+        std::fs::write(data.join("config.json"), team.to_string()).unwrap();
+        super::super::primary_session::reconcile_agent_mode(app.handle(), "a").await.unwrap();
+        let migrated = super::super::primary_session::read_agent("a").unwrap();
+        assert!(migrated.team_heartbeat_independent);
+        assert!(!migrated.heartbeat.unwrap().enabled);
+        team["agents"][0]["teamHeartbeatIndependent"] = json!(true);
+        std::fs::write(data.join("config.json"), team.to_string()).unwrap();
+        super::super::primary_session::reconcile_agent_mode(app.handle(), "a").await.unwrap();
+        reconcile_agent_heartbeat_runner(app.handle(), "a").await;
+        assert!(super::super::primary_session::allows_primary_heartbeat("a", "s"));
+        assert!(wake_primary_agent(&state, "a", None, Some("member".into())).await.unwrap().is_err());
+        assert!(wake_primary_agent(&state, "a", Some("previous"), None).await.unwrap().is_err());
+        assert!(wake_primary_agent(&state, "a", Some("s"), None).await.unwrap().is_ok());
+        projects[0]["hidden"] = json!(true);
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        reconcile_agent_heartbeat_runner(app.handle(), "a").await;
+        assert!(!state.lock().await.contains_key("a"));
+    }
+
+    #[test]
+    fn coalesced_team_wakes_do_not_follow_a_rotation() {
+        let old = || ManualPrimaryWake {team_session:Some("old".into()), text:Some("private".into())};
+        assert!(manual_texts_for(vec![old()], "new", true).is_none());
+        assert!(manual_texts_for(vec![old()], "personal", false).is_none());
+        let personal = ManualPrimaryWake {team_session:None, text:Some("personal".into())};
+        assert!(manual_texts_for(vec![personal], "new", true).is_none());
+        let new = ManualPrimaryWake {team_session:Some("new".into()), text:Some("current".into())};
+        assert_eq!(manual_texts_for(vec![old(), new], "new", true).unwrap(), ["current"]);
+        let blank = ManualPrimaryWake {team_session:Some("new".into()), text:None};
+        assert_eq!(manual_texts_for(vec![blank], "new", true), Some(vec![]));
     }
 
     #[test]

@@ -43,6 +43,13 @@ export async function deliverSessionWatchEvents(
       return;
     }
 
+    if (!watch.networkReturn && watch.historyScope) {
+      const { canDeliverObservation } = await import('../session-history-visibility');
+      if (!await canDeliverObservation(currentSessionId, watch.watcherSessionId, watch.historyScope)) {
+        ackPendingSessionWatch(watch.watchId);
+        return;
+      }
+    }
     const matchingReplies = replies.filter(item => !item.meta.networkReturn && !watch.networkReturn
       && item.meta.historyScope === watch.historyScope && payload.turnId && watch.turnId === payload.turnId && watch.watcherSessionId === item.meta.fromSessionId);
     if (matchingReplies.length > 0) {

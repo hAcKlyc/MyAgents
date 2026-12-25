@@ -575,6 +575,7 @@ vi.mock('@/config/services/agentConfigService', () => ({
   getProjectAgent: vi.fn(() => mocks.agent),
   getAgentById: vi.fn(() => mocks.agent),
   supportsPrimarySession: vi.fn(() => false),
+  primaryNotificationChecked: vi.fn(() => false),
 }));
 
 vi.mock('@/api/sessionHandoverClient', () => ({

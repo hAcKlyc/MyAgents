@@ -950,14 +950,14 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.getAllByRole('img', { name: String(i18n.t('launcher:rightRail.pinned')) })).toHaveLength(2);
   });
 
-  it('demands collapsed personal workspaces and sorts their cards using unfiltered primary metadata', () => {
+  it('demands collapsed workspaces with a main chat and sorts their cards using unfiltered primary metadata', () => {
     mocks.forcedRail = false;
     const names = ['Team', 'Standard', 'Latest', 'Earlier', 'Empty'];
     mocks.projects = names.map(name => ({
       id: name, agentId: name, name, path: '/work/' + name, purpose: name === 'Team' ? 'team-ai' : undefined,
     }));
     mocks.config.agents = names.map(id => ({
-      id, enabled: id !== 'Standard', primarySessionId: id === 'Empty' ? undefined : id + '-session',
+      id, enabled: id !== 'Standard' && id !== 'Team', teamPrimary: id === 'Team', primarySessionId: id === 'Empty' ? undefined : id + '-session',
     }));
     mocks.taskData.sessions = [
       { id: 'Earlier-session', projectId: 'Earlier', title: 'Older conversation', createdAt: '2026-12-01', lastActiveAt: '2026-12-02' },
@@ -971,12 +971,12 @@ describe('GlobalSidebar rail flyout', () => {
     const onOpenWorkspace = vi.fn(async () => true);
     const { rerender } = renderSidebar({ onOpenPrimarySession, onOpenWorkspace });
     const titles = () => [...document.querySelectorAll('[data-global-sidebar-workspace-title]')].map(node => node.textContent);
-    expect(titles().slice(0, 3)).toEqual(['Latest', 'Earlier', 'Empty']);
+    expect(titles().slice(0, 4)).toEqual(['Latest', 'Earlier', 'Team', 'Empty']);
     const groupOrder = [...screen.getByRole('tree').querySelectorAll('h3, [data-global-sidebar-workspace-title]')]
       .map(node => node.textContent);
-    expect(groupOrder).toEqual(['Latest', 'Earlier', 'Empty', '项目工作区', ...titles().slice(3)]);
+    expect(groupOrder).toEqual(['Latest', 'Earlier', 'Team', 'Empty', '项目工作区', 'Standard']);
     const demand = vi.mocked(useGlobalSidebarTaskCenterData).mock.lastCall![0];
-    expect([...demand].sort()).toEqual(['/work/Earlier', '/work/Empty', '/work/Latest']);
+    expect([...demand].sort()).toEqual(['/work/Earlier', '/work/Empty', '/work/Latest', '/work/Team']);
     expect(screen.getByText('Older conversation')).toBeInTheDocument();
     const card = screen.getByText('Newest reply').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
     fireEvent.click(screen.getByText('Newest reply'));
@@ -1005,7 +1005,7 @@ describe('GlobalSidebar rail flyout', () => {
       id: 'rotated', projectId: 'Latest', title: 'New Chat', createdAt: '2026-12-01', lastActiveAt: '2026-12-05',
     }];
     rerender(sidebar({ onOpenPrimarySession, onOpenWorkspace }));
-    expect(titles().slice(0, 3)).toEqual(['Earlier', 'Latest', 'Empty']);
+    expect(titles().slice(0, 4)).toEqual(['Earlier', 'Latest', 'Team', 'Empty']);
     expect(screen.queryByText('Newest reply')).toBeNull();
     expect(within(card).getByText('开始主对话')).toBeInTheDocument();
 

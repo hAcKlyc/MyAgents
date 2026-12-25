@@ -16,6 +16,7 @@ import {
   managedCodexAgentModel,
   managedCodexAgentPermission,
 } from '../../../shared/providerExecution';
+import type { NotificationConfig } from '../../../shared/types/task';
 import { type RuntimeConfig, type RuntimeType } from '../../../shared/types/runtime';
 import {
   atomicModifyConfig,
@@ -108,7 +109,19 @@ export function getProjectAgent(
 
 export function supportsPrimarySession(config: AppConfig, project: Project | undefined | null): boolean {
   const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
-  return !!project && !project.archivedAt && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent?.enabled }) === 'personal-proactive';
+  return !!agent && !!project && !project.archivedAt && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) !== 'standard';
+}
+
+/** Resolve the switch both for display and at form confirmation. A staged
+ * schedule may be sent after the workspace has changed roles. */
+export function primaryNotificationChecked(
+  config: AppConfig, project: Project | undefined | null, value?: NotificationConfig, defaultOnPersonal = true,
+): boolean {
+  if (!project || !supportsPrimarySession(config, project)) return false;
+  const recipient = project.purpose === 'team-ai' ? project.agentId : undefined;
+  return value?.primarySession === undefined
+    ? defaultOnPersonal && !recipient
+    : value.primarySession && value.primaryTeamAgentId === recipient;
 }
 
 async function resolvePersistedAgentWorkspace(

@@ -3,9 +3,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 const fetchMock = vi.hoisted(() => ({
   cancellableFetch: vi.fn(),
   networkReturn: vi.fn(),
+  management: vi.fn(),
+  metadata: vi.fn(),
 }));
 
-vi.mock('../SessionStore', () => ({ getSessionMetadata: () => null, getSessionData: async () => null }));
+vi.mock('../utils/management-api-client', () => ({ managementApi: fetchMock.management, managementRequestHeaders: () => ({}) }));
+vi.mock('../SessionStore', () => ({ getSessionMetadata: fetchMock.metadata,
+  isHistoryVisibleSession: () => true, getSessionData: async () => null }));
 
 vi.mock('../utils/cancellation', () => ({
   cancellableFetch: fetchMock.cancellableFetch,
@@ -35,12 +39,19 @@ describe('deliverSessionWatchEvents', () => {
     clearPendingSessionWatchesForTest();
     fetchMock.cancellableFetch.mockReset();
     fetchMock.networkReturn.mockReset();
+    fetchMock.management.mockReset();
+    fetchMock.metadata.mockReset();
+    vi.unstubAllEnvs();
     delete process.env.MYAGENTS_MANAGEMENT_PORT;
   });
 
   it('separates and carries the original history scope on delayed returns', async () => {
     process.env.MYAGENTS_MANAGEMENT_PORT = '8123';
-    for (const historyScope of ['peer:' + 'a'.repeat(64), 'personal']) {
+    vi.stubEnv('MYAGENTS_SIDECAR_ID', 'observed');
+    const peer = 'peer:' + 'a'.repeat(64);
+    fetchMock.metadata.mockImplementation((id: string) => ({ id, historyScope: peer }));
+    fetchMock.management.mockResolvedValue({ ok:true, sessionId:'target-session', observerBinding:peer });
+    for (const historyScope of [peer, 'peer:' + 'b'.repeat(64)]) {
       registerPendingSessionWatch({ watchId: historyScope, watcherSessionId: 'caller', targetSessionId: 'target-session',
         targetLabel: 'Target', targetStateAtRegistration: 'running', registeredAt: 'now', turnId: 'turn', historyScope });
     }
@@ -49,7 +60,40 @@ describe('deliverSessionWatchEvents', () => {
       JSON.stringify({ok: true, outcome: {status: 'delivered', message_id: 'ok'}})));
     await deliverSessionWatchEvents('target-session', {text:'done',turnId:'turn'});
     expect(fetchMock.cancellableFetch.mock.calls.map(([, init]) => JSON.parse(init.body).message.historyScope))
-      .toEqual(['peer:' + 'a'.repeat(64), 'personal']);
+      .toEqual([peer]);
+  });
+
+  it.each([
+    ['personal', 'peer:' + 'c'.repeat(64), false],
+    ['personal', null, true],
+    ['bound:caller:' + 'b'.repeat(64), 'primary', true],
+    ['bound:caller:' + 'b'.repeat(64), null, false],
+    ['peer:' + 'c'.repeat(64), null, false],
+    ['team:' + 'd'.repeat(64), null, false],
+  ] as const)('rechecks the observer relationship %s against %s', async (scope, binding, allowed) => {
+    vi.stubEnv('MYAGENTS_SIDECAR_ID', 'observed');
+    process.env.MYAGENTS_MANAGEMENT_PORT = '8123';
+    fetchMock.metadata.mockImplementation((id: string) => ({
+      id, historyScope: scope.startsWith('bound:') ? undefined : scope,
+      workerOrigin: id === 'target-session' ? {} : undefined,
+    }));
+    fetchMock.management.mockResolvedValue({ ok:true, sessionId:'target-session', observerBinding:binding });
+    fetchMock.cancellableFetch.mockResolvedValue(new Response(JSON.stringify({ok:true,outcome:{status:'delivered'}})));
+    registerPendingSessionWatch({ watchId:'follow', watcherSessionId:'caller', targetSessionId:'target-session',
+      targetLabel:'Session', targetStateAtRegistration:'running', registeredAt:'now', historyScope:scope });
+    await deliverSessionWatchEvents('target-session', { text:'work' });
+    expect(fetchMock.management).toHaveBeenCalledWith('/api/session/history-context','POST',
+      {sidecarId:'observed', observerSessionId:'caller', grants:scope.startsWith('bound:') ? [scope] : []});
+    expect(fetchMock.cancellableFetch).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  });
+
+  it('drops a delayed observation after a change of scope without returning its result', async () => {
+    process.env.MYAGENTS_MANAGEMENT_PORT = '8123';
+    registerPendingSessionWatch({ watchId: 'stale', watcherSessionId: 'caller', targetSessionId: 'target-session',
+      targetLabel: 'Target', targetStateAtRegistration: 'running', registeredAt: 'now', historyScope: 'team:' + 'a'.repeat(64) });
+    await deliverSessionWatchEvents('target-session', {text:'private'});
+    expect(fetchMock.cancellableFetch).not.toHaveBeenCalled();
+    expect(pendingSessionWatchCount()).toBe(0);
   });
 
   it('acks a watch only after confirmed delivery', async () => {
