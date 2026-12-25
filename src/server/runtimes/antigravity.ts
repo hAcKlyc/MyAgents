@@ -71,7 +71,7 @@ import { maybeSpill, releaseLargeValueRef } from "../utils/large-value-store";
 import { spawn, type SubprocessHandle } from "../utils/subprocess";
 import { NATIVE_CUSTOMIZATION_DIRS, resolveNativeDiscoveryScope } from "./antigravity-skills";
 import { antigravityForm } from "./antigravity-form";
-import { readAntigravityFileResult } from "./antigravity-native-result";
+import { hasAntigravityCompaction, readAntigravityFileResult } from "./antigravity-native-result";
 import { readAntigravityParentAcknowledgements, readAntigravityParentTailStep } from "./antigravity-parent-ack";
 import { antigravityToolResult, presentAntigravityTool } from "./antigravity-tool";
 import { augmentedProcessEnv, resolveCommand } from "./env-utils";
@@ -462,6 +462,8 @@ interface PromptRun {
   readonly settle: (outcome: PromptSettlement) => void;
   readonly clientUserMessageId?: string;
   readonly steered: boolean;
+  /** Native tail before a standalone /compact. -1 means no reliable baseline. */
+  compactAfterStep?: number;
   userMessageResolved: boolean;
   outcome?: PromptSettlement;
   supersededBy?: PromptRun;
@@ -1135,6 +1137,7 @@ class AntigravitySession implements RuntimeProcess {
     } else {
       this.clearBackgroundTasks();
     }
+    const compactAfterStep = this.activePrompt?.compactAfterStep;
     this.activePrompt = null;
     this.canContinue = status === "completed";
     if (!this.canContinue) {
@@ -1142,7 +1145,14 @@ class AntigravitySession implements RuntimeProcess {
     } else if (this.childLaunches.size && this.lastReplyText.trim()) {
       this.settledParentReplies.push(this.lastReplyText);
     }
-    this.emit({ kind: "turn_complete", status, error });
+    // ACP end_turn also completes ordinary prompts and no-ops. Only a new
+    // native checkpoint can confirm this command, even with no text deltas.
+    if (status === "completed" && compactAfterStep !== undefined) {
+      const confirmed = hasAntigravityCompaction(this.brainDirectory, this.sessionId, compactAfterStep);
+      this.emit({ kind: "turn_complete", status, compactResult: confirmed ? "success" : "unconfirmed" });
+    } else {
+      this.emit({ kind: "turn_complete", status, error });
+    }
   }
   async cancelTurn() {
     if (!this.turnKind) return;
@@ -1164,6 +1174,7 @@ class AntigravitySession implements RuntimeProcess {
       !this.connection.signal.aborted &&
       this.turnKind === "prompt" &&
       this.activePrompt !== null &&
+      this.activePrompt.compactAfterStep === undefined &&
       !this.steering &&
       !this.promptCancellationRequested &&
       this.pending.size === 0 &&
@@ -1436,6 +1447,11 @@ class AntigravitySession implements RuntimeProcess {
   }
   private retryAfterAuthWarning() {
     this.heldTransientAuthWarning = null;
+    // A conversational "continue" would start unrelated work after a command.
+    if (this.activePrompt?.compactAfterStep !== undefined) {
+      this.finishTurn("failed", "Antigravity 压缩时登录失效（HTTP 401），请检查 agy 登录状态后重试");
+      return;
+    }
     if (
       this.consecutiveAuthRetries >= this.authRetryDelaysMs.length ||
       this.totalAuthRetries >= ANTIGRAVITY_MAX_TOTAL_AUTH_RETRIES_PER_TURN
@@ -1559,6 +1575,11 @@ class AntigravitySession implements RuntimeProcess {
       throw new Error("当前 Antigravity CLI 不支持图片输入");
     this.beginTurn('prompt');
     const run = this.createPromptRun();
+    if (!images.length && message.trimEnd() === "/compact") {
+      run.compactAfterStep = this.hasPendingBackgroundWork()
+        ? readAntigravityParentTailStep(this.brainDirectory, this.sessionId)
+        : this.parentPlannerStep;
+    }
     this.activePrompt = run;
     let dispatched!: { resolve(): void; reject(reason: unknown): void };
     const written = new Promise<void>((resolve, reject) => {
@@ -1568,6 +1589,9 @@ class AntigravitySession implements RuntimeProcess {
     this.sendPromptRpc(run, message, images, { dispatched });
     try {
       await written;
+      if (run.compactAfterStep !== undefined && this.activePrompt === run && !this.promptCancellationRequested) {
+        this.emit({ kind: "status_change", state: "compacting" });
+      }
     } finally {
       if (this.dispatched === dispatched) this.dispatched = undefined;
     }

@@ -231,6 +231,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   historyQuoteMode,
 }, ref) {
   const { t } = useTranslation('chat');
+  const interruptibleStatus = systemStatus === 'compacting:interruptible' || systemStatus?.startsWith('api_retry:');
   const isLauncherMode = mode === 'launcher';
   // Launcher-vs-Chat minimum row count, referenced by both the auto-resize
   // effect and the textarea `rows` / min/max style props. Keep as a single
@@ -2481,18 +2482,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 )}
               </Popover>
 
-              {/* Button states:
-                  - genuinely-uninterruptible system task (compacting…) → disabled Send
-                  - stop in progress → disabled spinner
-                  - AI responding OR api_retry backoff → Stop (interruptible — abort
-                    wakes the SDK from its retry sleep cleanly; user shouldn't be
-                    forced to wait through up to 10 exponentially-spaced retries)
-                  - idle → Send
-                  api_retry is split out of the systemStatus branch deliberately:
-                  the original "any systemStatus → not interruptible" lumped retry
-                  in with compacting, but unlike compacting, retry has no in-flight
-                  SDK state to corrupt. */}
-              {systemStatus && !systemStatus.startsWith('api_retry:') ? (
+              {/* Native prompt compaction and retry backoff keep Stop available.
+                  Control-plane compaction still owns the input until it settles. */}
+              {systemStatus && !interruptibleStatus ? (
                 // System task running (e.g., compacting) - not interruptible
                 <button
                   type="button"
@@ -2512,13 +2504,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 >
                   <LoaderIcon className="h-4 w-4 animate-spin" />
                 </button>
-              ) : isLoading || systemStatus?.startsWith('api_retry:') ? (
-                // AI responding OR api_retry backoff - both can be stopped.
-                // The `||` is double-coverage: in normal flow isLoading stays
-                // true throughout the retry loop (no message-complete fires
-                // until the turn ends), but if some future state machine path
-                // flips isLoading false during retry, the systemStatus check
-                // still keeps the stop button reachable.
+              ) : isLoading || interruptibleStatus ? (
                 <button
                   type="button"
                   onClick={onStop}

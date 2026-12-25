@@ -206,6 +206,7 @@
     "reconnecting": "Conversation updates interrupted. Reconnecting automatically…",
     "sendUnconfirmed": "Send status is unconfirmed. Check history and the queue before retrying.",
     "compactSuccess": "Context compressed",
+    "compactUnconfirmed": "No new checkpoint detected. Context compression could not be confirmed.",
     "compactFailed": "Context compression failed",
     "hiddenSystemMessage": "System message",
     "sendFailed": "Send failed",

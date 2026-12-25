@@ -472,9 +472,11 @@ export type UnifiedEvent = (
 
   // === Session lifecycle ===
   | { kind: 'session_init'; sessionId: string; model: string; tools: string[]; supportsImageInput?: boolean }
-  | { kind: 'status_change'; state: 'idle' | 'running' | 'waiting_permission' | 'error' }
+  | { kind: 'status_change'; state: 'idle' | 'running' | 'waiting_permission' | 'compacting' | 'error' }
   | {
     kind: 'turn_complete';
+    /** Outcome of a standalone native command, separate from prompt completion. */
+    compactResult?: 'success' | 'unconfirmed';
     result?: string;
     status?: string;
     error?: string;

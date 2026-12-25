@@ -3219,15 +3219,25 @@ export default function TabProvider({
           // System status from SDK (e.g., 'compacting' for context compression)
           const payload = data as {
             status: string | null;
-            compactResult?: 'success' | 'failed';
+            compactResult?: 'success' | 'failed' | 'unconfirmed';
             compactError?: string;
           } | null;
           setSystemStatus(payload?.status ?? null);
+          if (payload?.status === 'compacting:interruptible') {
+            // A queued command can start after the previous result was posted.
+            setSystemNotice(previous => previous?.kind === 'compact' ? null : previous);
+          }
           if (payload?.compactResult === 'success') {
             setSystemNotice({
               kind: 'compact',
               level: 'success',
               message: appText('tabProvider.compactSuccess'),
+            });
+          } else if (payload?.compactResult === 'unconfirmed') {
+            setSystemNotice({
+              kind: 'compact',
+              level: 'warning',
+              message: appText('tabProvider.compactUnconfirmed'),
             });
           } else if (payload?.compactResult === 'failed') {
             const message =

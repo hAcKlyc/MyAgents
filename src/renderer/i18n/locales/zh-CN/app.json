@@ -206,6 +206,7 @@
     "reconnecting": "会话更新暂时中断，正在自动重连…",
     "sendUnconfirmed": "发送状态未确认，请先检查历史和队列再重试。",
     "compactSuccess": "上下文已压缩",
+    "compactUnconfirmed": "未检测到新的压缩检查点，无法确认上下文是否已压缩。",
     "compactFailed": "上下文压缩失败",
     "hiddenSystemMessage": "系统消息",
     "sendFailed": "发送失败",

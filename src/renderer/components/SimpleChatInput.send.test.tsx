@@ -646,6 +646,18 @@ describe('SimpleChatInput send paths', () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
+  it('allows stopping prompt compaction', () => {
+    const onStop = vi.fn();
+    renderInput({ runtime: 'antigravity', isLoading: true, onStop, systemStatus: 'compacting:interruptible' });
+    fireEvent.click(screen.getByTitle(i18n.t('chat:input.stop')));
+    expect(onStop).toHaveBeenCalledOnce();
+  });
+
+  it('keeps control-plane compaction locked', () => {
+    renderInput({ isLoading: true, systemStatus: 'compacting' });
+    expect(screen.getByTitle(i18n.t('chat:input.systemBusy'))).toBeDisabled();
+  });
+
   it('disables Stop while Session restore owns admission', () => {
     const onStop = vi.fn();
     renderInput({ isLoading: true, sendBlocked: true, onStop });

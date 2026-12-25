@@ -12614,6 +12614,11 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
     }
 
     case 'status_change': {
+      if (event.state === 'compacting') {
+        // Prompt-driven compaction remains a running, cancellable turn.
+        if (!isExternalStopping()) broadcast('chat:system-status', { status: 'compacting:interruptible' });
+        break;
+      }
       // Map runtime states to frontend session states (match builtin runtime behavior)
       const stateMap: Record<string, string> = {
         running: 'running',
@@ -12805,6 +12810,11 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
             clearExternalQueueWithCancellation('failed', failure);
           });
         break;
+      }
+
+      if (event.compactResult && !isExternalStopping()) {
+        console.log(`[external-session] native compact_result=${event.compactResult}`);
+        broadcast('chat:system-status', { status: null, compactResult: event.compactResult });
       }
 
       // Fire-and-forget: handleUnifiedEvent is a sync stream callback; persistTurnResult is async.

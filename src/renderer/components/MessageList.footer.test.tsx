@@ -243,6 +243,11 @@ describe('MessageList footer status positioning', () => {
     ).toBeTruthy();
   });
 
+  it('shows the cancellation consequence while native prompt compaction is in progress', () => {
+    renderList({ isLoading: true, systemStatus: 'compacting:interruptible' });
+    expect(document.querySelector('[data-chat-status-row]')).toHaveTextContent('正在压缩上下文，点击停止将取消压缩');
+  });
+
   it('uses the same footer slot for idle system notices', () => {
     renderList({
       systemNotice: { kind: 'compact', level: 'success', message: 'Saved' },

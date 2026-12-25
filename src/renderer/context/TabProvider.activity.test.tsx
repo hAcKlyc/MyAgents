@@ -159,6 +159,8 @@ function Probe({ onSubmitted, migrationTarget = 'session-migrated-b' }: { onSubm
     historyMessages,
     streamingMessage,
     systemInitInfo,
+    systemStatus,
+    systemNotice,
     sessionMeta,
     sessionRuntimeSessionId,
     mcpEffectiveSnapshot,
@@ -191,6 +193,8 @@ function Probe({ onSubmitted, migrationTarget = 'session-migrated-b' }: { onSubm
         })}
       </output>
       <output data-testid="connected">{String(isConnected)}</output>
+      <output data-testid="system-status">{systemStatus}</output>
+      <output data-testid="notice-level">{systemNotice?.level}</output>
       <output data-testid="init-tools">{JSON.stringify(systemInitInfo?.tools ?? [])}</output>
       <output data-testid="session-meta">{JSON.stringify(sessionMeta ? {
         id: sessionMeta.id,
@@ -740,6 +744,29 @@ describe('TabProvider session activity ownership', () => {
     emit('chat:message-stopped', {});
     expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
   });
+
+  it.each([['success', 'success'], ['unconfirmed', 'warning']] as const)(
+    'surfaces a silent compact result (%s) without adding a message or agent error', async (compactResult, level) => {
+      render(<TabProvider tabId="compact" agentDir="/tmp/workspace" sessionId="pending-compact" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+      await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+      emit('chat:status', { sessionState: 'running' });
+      emit('chat:system-status', { status: 'compacting:interruptible' });
+      expect(screen.getByTestId('system-status')).toHaveTextContent('compacting:interruptible');
+      emit('chat:system-status', { status: null, compactResult });
+      emit('chat:message-complete', {});
+      emit('chat:status', { sessionState: 'idle' });
+      expect(readActivity()).toMatchObject({ isLoading: false, historyCount: 0 });
+      expect(screen.getByTestId('system-status')).toBeEmptyDOMElement();
+      expect(screen.getByTestId('notice-level')).toHaveTextContent(level);
+      expect(screen.getByTestId('agent-error')).toBeEmptyDOMElement();
+      emit('chat:status', { sessionState: 'running' });
+      emit('chat:system-status', { status: 'compacting:interruptible' });
+      emit('chat:message-stopped', {});
+      emit('chat:status', { sessionState: 'idle' });
+      expect(screen.getByTestId('system-status')).toBeEmptyDOMElement();
+      expect(screen.getByTestId('notice-level')).toBeEmptyDOMElement();
+    },
+  );
 
   it('follows external runtime idle then running transitions before a queued user appears', async () => {
     const sessionId = 'pending-external-queued-activity';

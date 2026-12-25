@@ -8062,11 +8062,13 @@ describe('external SessionEngine with fake runtime', () => {
       expect(await stopped).toMatchObject({ success: true });
       expect(await second.dispatchAcceptance).toMatchObject({ accepted: false });
       expect(h.runtime.sentMessages).toEqual(['/compact']);
+      expect(broadcastEvents.some(item => item.event === 'chat:system-status')).toBe(false);
       expect(broadcastEvents.filter(item => item.event === 'queue:cancelled').map(item => item.data))
         .toEqual([expect.objectContaining({ sessionId, clientRequestId: 'cancel-me' })]);
       expect(broadcastEvents.find(item => item.event === 'queue:cancelled')?.data).not.toHaveProperty('failedUserMessage');
       expect(await (await send('next')).dispatchAcceptance).toMatchObject({ accepted: true });
       expect(await h.engine.waitIdle(2000, 10)).toBe(true);
+      expect(h.runtime.sentMessages).toEqual(['/compact', '/compact']);
     });
 
     it('cancels a desktop send waiting on an independent Antigravity prewarm before it can dispatch', async () => {
@@ -8129,11 +8131,17 @@ describe('external SessionEngine with fake runtime', () => {
       });
       await (await send()).dispatchAcceptance;
       expect(harness.runtime.sentMessages).toEqual(['/compact']);
+      harness.runtime.emitForTest({kind: 'status_change', state: 'compacting'});
+      expect(harness.engine.getLiveSessionState().sessionState).toBe('running');
       const queued = await send();
       expect(queued.deliveryMode).toBe('turn');
-      harness.runtime.emitForTest({kind: 'turn_complete', status: 'completed'});
+      harness.runtime.emitForTest({kind: 'turn_complete', status: 'completed', compactResult: 'success'});
       await queued.dispatchAcceptance;
       expect(await harness.engine.waitIdle(2000, 10)).toBe(true);
+      expect(broadcastEvents.filter(({event}) => event === 'chat:system-status')).toEqual([
+        { event: 'chat:system-status', data: { status: 'compacting:interruptible' } },
+        { event: 'chat:system-status', data: { status: null, compactResult: 'success' } },
+      ]);
       expect(harness.runtime.steeredMessages).toEqual([]);
       expect(harness.runtime.sentMessages).toEqual(['/compact', '/compact']);
       await waitFor(() => harness.mirrorCalls.filter(m => m.role === 'user').length === 2, 'two desktop mirrors');

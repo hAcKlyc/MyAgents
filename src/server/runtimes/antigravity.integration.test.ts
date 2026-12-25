@@ -1,6 +1,7 @@
 import { access, appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { setSidecarPort } from "../utils/sidecar-port";
 import * as envUtils from "./env-utils";
@@ -84,10 +85,6 @@ lines.on('line', line => {
     const promptText = f.params.prompt[0]?.text ?? '';
     const update = (data, sessionId = 'native') => send({method:'session/update',params:{sessionId,update:data}});
     const content = text => ({type:'content',content:{type:'text',text}});
-    if (promptText.includes('/compact')) {
-      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(f.params.prompt)}});
-      return reply({stopReason:'end_turn'});
-    }
     if (turn !== undefined && ['steer-permission-race', 'steer-stop-race', 'steer-near-permission'].includes(promptText)) {
       const reject = () => send({
         id:f.id,
@@ -104,6 +101,10 @@ lines.on('line', line => {
     }
     const textChunk = text => ({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
     const auth401Text = '\\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\\n';
+    if (promptText.includes('/compact')) {
+      update(textChunk(JSON.stringify(f.params.prompt)));
+      return reply({stopReason:'end_turn'});
+    }
     if (turn !== undefined && ['steer-auth-predecessor', 'steer-auth-successor', 'steer-auth-late-predecessor', 'steer-auth-rejected'].includes(promptText)) {
       const predecessor = turn;
       turn = f.id;
@@ -585,6 +586,73 @@ it("writes one ACP block and adds channel facts only to an explicit /compact fol
     [{ type: "text", text: "/compact" }],
     [{ type: "text", text: "/compact " + commandReminder + "\nkeep $1\nnext" }],
   ]);
+  expect(events.filter(e => e.kind === "turn_complete").map(e => e.compactResult)).toEqual(["unconfirmed", undefined]);
+  expect(events.filter(e => e.kind === "status_change")).toEqual([{ kind: "status_change", state: "compacting" }]);
+});
+
+it("confirms only a fresh native checkpoint on a resumed silent ACP turn", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const nativeId = "a439e68d-ad79-4c24-b603-0ec808a9cb1a";
+  const conversations = join(directory, ".gemini", "antigravity-cli", "conversations");
+  await mkdir(conversations, { recursive: true });
+  const file = join(conversations, nativeId + ".db");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER); INSERT INTO steps VALUES (0,14,3),(1,23,3)");
+    const script = fixture
+      .replace("if (f.method === 'session/new')", `if (f.method === 'session/resume') return reply({sessionId:f.params.sessionId,configOptions:configOptions()});
+      if (f.method === 'session/new')`)
+      .replace("if (promptText.includes('/compact')) {", `if (promptText === '/compact') {
+        const db = new (require('node:sqlite').DatabaseSync)(${JSON.stringify(file)});
+        db.exec("INSERT OR IGNORE INTO steps VALUES (2,14,3),(3,101,3),(4,23,3)");
+        db.close();
+        return reply({stopReason:'end_turn'});
+      }
+      if (promptText.includes('/compact')) {`);
+    spawn.mockImplementationOnce((_argv, config) => originalSpawn([process.execPath, "-e", script], config));
+    processHandle = await runtime.startSession({ ...options, resumeSessionId: nativeId }, receive);
+    for (const count of [1, 2]) {
+      await runtime.sendMessage(processHandle, "/compact", [], { commandReminder: "<system-reminder>channel</system-reminder>" });
+      await expect.poll(() => events.filter(e => e.kind === "turn_complete").length).toBe(count);
+    }
+    expect(events.filter(e => e.kind === "turn_complete")).toEqual([
+      { kind: "turn_complete", status: "completed", compactResult: "success" },
+      { kind: "turn_complete", status: "completed", compactResult: "unconfirmed" },
+    ]);
+    expect(events.some(e => e.kind === "text_delta")).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
+it("keeps a bare /compact interruptible but excludes realtime steering until it settles", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const script = fixture.replace("if (promptText.includes('/compact')) {", `if (promptText === '/compact') { turn = f.id; return; }
+    if (promptText.includes('/compact')) {`);
+  spawn.mockImplementationOnce((_argv, config) => originalSpawn([process.execPath, "-e", script], config));
+  processHandle = await runtime.startSession(options, receive);
+  await runtime.sendMessage(processHandle, "/compact");
+  expect(events).toContainEqual({ kind: "status_change", state: "compacting" });
+  expect(runtime.canSteerMessage(processHandle)).toBe(false);
+  await runtime.interruptTurn(processHandle);
+  await expect.poll(() => events.find(e => e.kind === "turn_complete")?.status).toBe("cancelled");
+  expect(events.find(e => e.kind === "turn_complete")?.compactResult).toBeUndefined();
+  await runtime.sendMessage(processHandle, "steer-root");
+  expect(runtime.canSteerMessage(processHandle)).toBe(true);
+});
+
+it("does not send a conversational continuation after a /compact authentication failure", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const script = fixture.replace("update(textChunk(JSON.stringify(f.params.prompt)))", "update(textChunk(auth401Text))");
+  spawn.mockImplementationOnce((_argv, config) => originalSpawn([process.execPath, "-e", script], config));
+  const adapter = new AntigravityRuntime({ authRetryDelaysMs: [1] });
+  processHandle = await adapter.startSession(options, receive);
+  await adapter.sendMessage(processHandle, "/compact");
+  await expect.poll(() => events.find(e => e.kind === "turn_complete")).toMatchObject({
+    status: "failed", error: expect.stringContaining("401"),
+  });
+  expect(events.some(e => e.kind === "text_delta")).toBe(false);
+  expect(events.find(e => e.kind === "turn_complete")?.compactResult).toBeUndefined();
 });
 
 it("projects real ACP command fields and replaces cumulative output without splitting root text", async () => {

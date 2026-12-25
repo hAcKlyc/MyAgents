@@ -1332,6 +1332,7 @@
       },
       "systemStatus": {
         "compacting": "会话内容过长，智能总结中…",
+        "manualCompact": "正在压缩上下文，点击停止将取消压缩…",
         "rewinding": "正在时间回溯中，请稍等…",
         "apiRetry": "API 请求重试中（第 {{attempt}}/{{max}} 次）…"
       },

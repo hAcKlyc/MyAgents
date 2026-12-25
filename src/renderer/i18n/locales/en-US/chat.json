@@ -1332,6 +1332,7 @@
       },
       "systemStatus": {
         "compacting": "Chat is long. Creating an intelligent summary...",
+        "manualCompact": "Compacting context. Select Stop to cancel…",
         "rewinding": "Rewinding time. Please wait...",
         "apiRetry": "Retrying API request ({{attempt}}/{{max}})..."
       },

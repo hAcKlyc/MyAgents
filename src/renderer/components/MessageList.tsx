@@ -192,6 +192,9 @@ function isRowExpansion(reason: RowLayoutChangeReason): boolean {
 
 /** Resolve dynamic system status keys (e.g., api_retry:2:5 → human-readable) */
 function resolveSystemStatus(status: string, t: TFunction<'chat'>): string {
+  if (status === 'compacting:interruptible') {
+    return t('shell.messageList.systemStatus.manualCompact');
+  }
   if (status === 'compacting' || status === 'rewinding') {
     return t(`shell.messageList.systemStatus.${status}`);
   }

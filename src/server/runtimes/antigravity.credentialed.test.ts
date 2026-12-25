@@ -7,6 +7,42 @@ import { AntigravityRuntime } from "./antigravity";
 import type { RuntimeProcess, UnifiedEvent } from "./types";
 
 it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
+  "confirms a native /compact checkpoint after resuming with channel context",
+  async () => {
+    const runtime = new AntigravityRuntime();
+    const workspacePath = await mkdtemp(join(tmpdir(), "myagents-agy-compact-"));
+    const options = {
+      workspacePath, sessionId: randomUUID(), scenario: { type: "desktop" as const },
+      permissionMode: "default", systemPromptAppend: "A chat channel is bound. Do not send any messages to it.",
+    };
+    const commandReminder = "<system-reminder>\n<CHANNEL_CONTEXT>source=desktop</CHANNEL_CONTEXT>\n</system-reminder>";
+    const events: UnifiedEvent[] = [];
+    const receive = (event: UnifiedEvent) => events.push(event);
+    const terminal = () => events.find(e => e.kind === "turn_complete");
+    let proc: RuntimeProcess | undefined;
+    try {
+      proc = await runtime.startSession(options, receive);
+      const init = events.find(e => e.kind === "session_init");
+      if (!init) throw new Error("Missing native session ID");
+      await runtime.sendMessage(proc, commandReminder + "\nRemember the word apple. Reply only OK. No tools.");
+      await expect.poll(terminal, { timeout: 90_000 }).toMatchObject({ status: "completed" });
+      await runtime.stopSession(proc);
+      proc = undefined;
+      events.length = 0;
+      proc = await runtime.startSession({ ...options, resumeSessionId: init.sessionId }, receive);
+      await runtime.sendMessage(proc, "/compact", [], { commandReminder });
+      await expect.poll(terminal, { timeout: 90_000 }).toMatchObject({ status: "completed", compactResult: "success" });
+      expect(events).toContainEqual({ kind: "status_change", state: "compacting" });
+      expect(events.some(e => e.kind === "text_delta")).toBe(false);
+    } finally {
+      if (proc) await runtime.stopSession(proc);
+      await rm(workspacePath, { recursive: true, force: true });
+    }
+  },
+  240_000,
+);
+
+it.skipIf(process.env.MYAGENTS_TEST_AGY !== "1")(
   "runs a workspace file edit with full access and resumes under ordinary approvals",
   async () => {
     const runtime = new AntigravityRuntime();

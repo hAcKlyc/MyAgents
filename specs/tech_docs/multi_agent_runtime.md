@@ -354,6 +354,8 @@ Context 指示器展示最近一次主模型 API 调用的输入侧占用，而�
 
 原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。Antigravity 的手输 `/compact` 经普通 ACP `session/prompt` 交给 CLI 解析，遵循[原生命令输入规则](system_reminder_protocol.md#捕获时机与原生命令)，不声明独立压缩 API 能力。
 
+Antigravity 单独执行 `/compact` 时，适配器在 ACP 写入后报告压缩中。用户仍可停止，后续输入等待轮次边界，鉴权失败时不发送普通对话续跑指令。agy 1.6.1 完成压缩时可只返回用量与 `end_turn`。适配器按原生会话和发送前的步骤序号，只读核对本轮新增的 `USER_INPUT` 与已完成的 `CHECKPOINT`，允许恢复时夹入 `SYSTEM_MESSAGE`。检查点可确认时显示压缩成功，记录缺失或归属不明时提示无法确认。取消或失败沿用原轮次终态。带后续指令的 `/compact <message>` 仍按对话轮次处理。
+
 ## 10. 安全与日志边界
 
 - 二进制、RPC schema 与 CLI 参数必须以当前安装版本的类型或生成物为准，不凭记忆维护；
