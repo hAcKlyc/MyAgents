@@ -53,7 +53,7 @@ import {
 import { pendingRemovals, readMetadata, writeMetadata, type RemovalScope, type MetadataTransaction } from './session-index';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import { ensureDirSync } from './utils/fs-utils';
-import { withFileLock } from './utils/file-lock';
+import { withTranscriptLock } from './session-transcript/lock';
 import { elapsedMs, emitPerfTrace, nowMs } from './utils/perf-trace';
 import { reconcileDshV2Assistant } from './session-engine/dsh-product-projection';
 import { assertDshProductInputMatches, fingerprintDshProductInput } from './session-engine/dsh-root-operation';
@@ -67,8 +67,6 @@ const SESSIONS_V2_DIR = join(MYAGENTS_DIR, 'sessions-v2');
 const ATTACHMENTS_DIR = join(MYAGENTS_DIR, 'attachments');
 
 const SESSIONS_LOCK_DIR = join(MYAGENTS_DIR, 'session-locks');
-const LOCK_TIMEOUT_MS = 5000;
-const LOCK_STALE_MS = 30000;
 
 // Active instances belong to this Session Sidecar, never to a mounted Tab.
 const activeTranscripts = new Map<string, SessionTranscript>();
@@ -358,13 +356,7 @@ class MalformedSessionTranscriptError extends Error {
  * completion, future multi-owner cases).
  */
 async function withSessionFileLock<T>(sessionId: string, fn: () => Promise<T>): Promise<T> {
-    const safeId = sessionId.replace(/[^a-zA-Z0-9-]/g, '_');
-    await asyncFs.mkdir(SESSIONS_LOCK_DIR, { recursive: true });
-    const lockPath = join(SESSIONS_LOCK_DIR, `${safeId}.jsonl.lock`);
-    return withFileLock(
-        { lockPath, timeoutMs: LOCK_TIMEOUT_MS, staleMs: LOCK_STALE_MS },
-        fn,
-    );
+    return withTranscriptLock(SESSIONS_LOCK_DIR, sessionId, fn);
 }
 
 async function withSessionFileLocks<T>(sessionIds: string[], fn: () => Promise<T>): Promise<T> {

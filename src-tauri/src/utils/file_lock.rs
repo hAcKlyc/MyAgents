@@ -378,6 +378,36 @@ fn has_confirmed_dead_pid_owner(liveness: Option<bool>) -> bool {
     liveness == Some(false)
 }
 
+/// Only for a storage transition which has already excluded concurrent writers.
+/// A live PID can be disqualified by the storage owner's process contract,
+/// never by comparing the v1 wall-clock timestamp or the age of the lock.
+pub(crate) fn retire_legacy_node_lock(path: &Path, unrelated: impl FnOnce(u32) -> bool) {
+    let owner = path.join("owner");
+    if !path.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !owner.symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return;
+    }
+    let Ok(token) = fs::read_to_string(&owner) else {
+        return;
+    };
+    let value = token.trim_ascii();
+    let Some((pid, _)) = parse_process_owner(value) else {
+        return;
+    };
+    if !value.starts_with("node:") {
+        return;
+    }
+    let retired = match is_pid_alive(pid) {
+        Some(false) => true,
+        Some(true) => unrelated(pid as u32),
+        None => false,
+    };
+    if retired && fs::read_to_string(owner).is_ok_and(|current| current == token) {
+        break_lock_safely(path);
+    }
+}
+
 /// Parse exactly the shared legacy/current process-owner protocol:
 /// `<runtime>:<pid>` or `<runtime>:<pid>:<startMs>`, where runtime is Node or
 /// Rust. Any missing, non-numeric, or extra field is an unknown owner and must
@@ -588,13 +618,35 @@ where
 mod tests {
     use super::{
         has_confirmed_dead_pid_owner, lock_age_from_modified, parse_process_owner,
-        try_break_stale_lock,
+        retire_legacy_node_lock, try_break_stale_lock,
     };
     use std::{
         fs,
         process::Stdio,
         time::{Duration, SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn legacy_recovery_preserves_unverified_owners_and_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("sessions.lock");
+        fs::create_dir(&lock).unwrap();
+        let owner = lock.join("owner");
+        for token in ["rust:23:5", "renderer:1", "node:99:bad", "node:0"] {
+            fs::write(&owner, token).unwrap();
+            retire_legacy_node_lock(&lock, |_| panic!("not a Node owner"));
+            assert_eq!(fs::read_to_string(&owner).unwrap(), token);
+        }
+        let token = format!("node:{}:1", std::process::id());
+        fs::write(&owner, &token).unwrap();
+        retire_legacy_node_lock(&lock, |_| false);
+        assert_eq!(fs::read_to_string(&owner).unwrap(), token);
+        retire_legacy_node_lock(&lock, |_| {
+            fs::write(&owner, "node:42:2").unwrap();
+            true
+        });
+        assert_eq!(fs::read_to_string(&owner).unwrap(), "node:42:2");
+    }
 
     #[test]
     fn live_or_unobservable_pid_owner_is_never_age_broken() {

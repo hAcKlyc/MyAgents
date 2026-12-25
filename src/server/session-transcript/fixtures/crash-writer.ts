@@ -5,7 +5,7 @@ import { createTranscriptProjection } from "../../../shared/sessionTranscript";
 import { ProductTranscriptContent } from "../content";
 import { TranscriptFile } from "../file";
 import { TranscriptWriter } from "../writer";
-import { withFileLock } from "../../utils/file-lock";
+import { withTranscriptLock } from "../lock";
 
 const [root, stage] = process.argv.slice(2);
 if (!root || !stage || !process.send)
@@ -22,8 +22,7 @@ const file = new TranscriptFile({
   filePath: path,
   generation: "g1",
   allowCreate: true,
-  withLock: (run) =>
-    withFileLock({ lockPath: join(root, "session.lock") }, run),
+  withLock: (run) => withTranscriptLock(root, "session", run),
   prepareReplacement: async () => {
     if (stage === "candidate") await stopAtBoundary();
   },

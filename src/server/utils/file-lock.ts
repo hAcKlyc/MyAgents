@@ -15,6 +15,7 @@
 
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -203,6 +204,25 @@ function tryBreakStaleLock(lockPath: string, staleMs: number): boolean {
     `[file-lock] Breaking stale lock ${lockPath} (age=${ageMs}ms owner=${owner || 'unknown'})`
   );
   return breakLockSafely(lockPath);
+}
+
+/**
+ * Compatibility fence for a resource whose current writers already hold its
+ * replacement lock. Wait for an old owner without publishing a fresh PID lock.
+ * This does not confer ownership and must never be used to enter a write alone.
+ */
+export async function waitForLegacyLockRelease(lockPath: string, deadline: number): Promise<void> {
+  for (;;) {
+    const entry = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (!entry) return;
+    if (!entry.isDirectory()) throw new Error(`Invalid legacy lock directory: ${lockPath}`);
+    // A successful reclaim is a hint to retry, not proof that no successor
+    // exists. Recheck the path, including when stat failed during recovery.
+    if (tryBreakStaleLock(lockPath, DEFAULT_STALE_MS) && !lstatSync(lockPath, { throwIfNoEntry: false })) return;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new FileBusyError(lockPath, DEFAULT_TIMEOUT_MS);
+    await delay(Math.min(DEFAULT_POLL_MS, remaining));
+  }
 }
 
 /**

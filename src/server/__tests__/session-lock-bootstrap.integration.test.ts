@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
+import { withTranscriptLock } from '../session-transcript/lock';
 import type { SessionMessage } from '../types/session';
 
 type SessionStoreModule = typeof import('../SessionStore');
@@ -76,6 +77,76 @@ afterAll(() => {
   if (originalUserProfile === undefined) delete process.env.USERPROFILE;
   else process.env.USERPROFILE = originalUserProfile;
   rmSync(testHome, { recursive: true, force: true });
+});
+
+describe('Space #37 — transcript lock lifetime', () => {
+  it('excludes a second writer until process death, then restores the original history without a PID probe', async () => {
+    const session = await createSeededSession();
+    const directory = join(testHome, '.myagents', 'session-locks');
+    const moduleUrl = new URL('../session-transcript/lock.ts', import.meta.url).href;
+    const child = spawn(process.execPath, ['--import', 'tsx/esm', '--input-type=module', '-e', `
+      import { withTranscriptLock } from ${JSON.stringify(moduleUrl)};
+      await withTranscriptLock(process.argv[1], process.argv[2], async () => {
+        process.send('held');
+        await new Promise(resolve => setTimeout(resolve, 15000));
+      });
+    `, directory, session.id], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] });
+    const exit = once(child, 'exit');
+    try {
+      const [ready] = await Promise.race([once(child, 'message'), exit]);
+      expect(ready).toBe('held');
+      expect(existsSync(transcriptLockPath(session.id))).toBe(false);
+      let restored = false;
+      const pending = store.loadSessionTranscript(session.id).then(result => {
+        restored = true;
+        return result;
+      });
+      // A contender for this transcript must yield the event loop without
+      // monopolizing the metadata index or blocking a different transcript.
+      await createSeededSession();
+      await new Promise(resolve => setTimeout(resolve, 100));
+      expect(restored).toBe(false);
+      child.kill('SIGKILL');
+      await exit;
+      expect((await pending).messages.map(m => m.id)).toEqual(['issue-522-user-message']);
+      expect(readFileSync(transcriptPath(session.id), 'utf8')).toBe(session.transcript);
+      expect(existsSync(transcriptLockPath(session.id))).toBe(false);
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      await exit;
+    }
+  }, 15_000);
+
+  it('times out behind a live reservation without substituting empty history or taking its lock', async () => {
+    const session = await createSeededSession();
+    const directory = join(testHome, '.myagents', 'session-locks');
+    await withTranscriptLock(directory, session.id, async () => {
+      await expect(store.loadSessionTranscript(session.id)).rejects.toMatchObject({ code: 'FILE_BUSY' });
+      expect(readFileSync(transcriptPath(session.id), 'utf8')).toBe(session.transcript);
+    });
+    expect((await store.loadSessionTranscript(session.id)).messages).toHaveLength(1);
+  }, 15_000);
+
+  it('serializes same-process contenders and releases on errors without replaying work', async () => {
+    const directory = join(testHome, '.myagents', 'session-locks');
+    const entered = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const events: string[] = [];
+    const first = withTranscriptLock(directory, 'shared', async () => {
+      events.push('enter');
+      entered.resolve();
+      await gate.promise;
+      events.push('throw');
+      throw Object.assign(new Error('failed operation'), { errcode: 5 });
+    });
+    await entered.promise;
+    const next = withTranscriptLock(directory, 'shared', async () => { events.push('next'); });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    gate.resolve();
+    await expect(first).rejects.toThrow('failed operation');
+    await next;
+    expect(events).toEqual(['enter', 'throw', 'next']);
+  });
 });
 
 describe('issue #522 — replacement bootstrap transcript lock', () => {

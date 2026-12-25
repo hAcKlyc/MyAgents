@@ -291,7 +291,9 @@
 <a id="withfilelock"></a>
 ## `withFileLock` / `with_file_lock`
 
-**问题。** 单写者文件（`tasks.jsonl`、`session_goals.json`、`sessions/*.jsonl`、MCP OAuth 状态、Provider JSON 等）裸追加或读-改-写会在多模块并发时损坏；使用 `Atomics.wait` 同步忙等则会阻塞事件循环。
+**问题。** 单写者文件（`tasks.jsonl`、`session_goals.json`、MCP OAuth 状态、Provider JSON 等）裸追加或读-改-写会在多模块并发时损坏；使用 `Atomics.wait` 同步忙等则会阻塞事件循环。
+
+会话正文由 `SessionStore` 统一使用[按会话独立的文件锁](session_architecture.md#session-index)。进程退出自动释放，禁止为正文重新创建 PID 目录锁。旧版会话锁的专用启动恢复规则不适用于其他文件。
 
 **接口。**
 - Node：`withFileLock({ lockPath, timeoutMs?, staleMs?, pollMs? }, op)`（`src/server/utils/file-lock.ts`，异步，超时抛 `FileBusyError`；**注意首参为配置对象，与 Renderer 版本参数顺序不同**）

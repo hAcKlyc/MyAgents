@@ -6,7 +6,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -365,32 +365,92 @@ fn quiet(root: &Path) -> Result<bool> {
         .any(|p| p.cmd.split_whitespace().any(|arg| arg == marker)))
 }
 
+// Every legacy Node writer of sessions.lock and *.jsonl.lock was started
+// with SIDECAR_MARKER (see append_sidecar_entrypoint_args). An inaccessible
+// command line is not evidence of PID reuse. Never log a peer's arguments.
+fn known_non_sidecar(executable: Option<&str>, cmd: &str) -> bool {
+    executable.is_some_and(|exe| !exe.is_empty())
+        && !cmd.trim().is_empty()
+        && !cmd.contains(crate::sidecar::SIDECAR_MARKER)
+}
+
+fn unrelated_to_sidecar(pid: u32) -> bool {
+    crate::process_cleanup::find_live_processes_by_pid(&[pid])
+        .iter()
+        .any(|process| known_non_sidecar(process.exe.as_deref(), &process.cmd))
+}
+
+// Recovery of an individual transcript is optional. If a directory cannot be
+// inspected, leave it to the per-session compatibility fence. Never turn a
+// single inaccessible transcript into an application-wide activation failure.
+fn legacy_transcript_locks(root: &Path) -> Vec<PathBuf> {
+    let directory = root.join("session-locks");
+    if !directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir())
+            && entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_suffix(".jsonl.lock"))
+                .is_some_and(crate::session_transcript::is_valid_session_id)
+        {
+            paths.push(entry.path());
+        }
+    }
+    paths
+}
+
 fn activate(
     root: &Path,
     quiet: impl Fn() -> Result<bool>,
     report: &mut dyn FnMut(u64),
 ) -> Result<()> {
     fs::create_dir_all(root)?;
-    if root.join(ARCHIVE).try_exists()? {
+    let activated = root.join(ARCHIVE).try_exists()?;
+    let locks = legacy_transcript_locks(root);
+    if activated {
         let db = open(root)?;
         if db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok" {
             return Err("session database damaged".into());
         }
+        if locks.is_empty() {
+            return Ok(());
+        }
+    }
+    // Serialize recovery *before* inspecting the old PID locks. Two upgrading
+    // hosts must not race a stale observation against the next lock owner.
+    // As with transcript guards, the OS releases this reservation on death.
+    let mut guard = Connection::open(root.join("sessions-upgrade.guard"))?;
+    guard.busy_timeout(Duration::from_secs(5))?;
+    let _reservation = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let start = Instant::now();
+    if activated && !matches!(quiet(), Ok(true)) {
         return Ok(());
     }
-    let start = Instant::now();
-    while !quiet()? {
+    while !activated && !quiet()? {
         report(0);
         if start.elapsed() >= Duration::from_secs(5) {
             return Err("session writer active".into());
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    crate::utils::file_lock::with_file_lock_blocking(
-        &root.join("sessions.lock"),
-        Default::default(),
-        || Ok(migrate(root, quiet, report)),
-    )?
+    for path in locks {
+        crate::utils::file_lock::retire_legacy_node_lock(&path, unrelated_to_sidecar);
+    }
+    if activated {
+        return Ok(());
+    }
+    let legacy = root.join("sessions.lock");
+    crate::utils::file_lock::retire_legacy_node_lock(&legacy, unrelated_to_sidecar);
+    crate::utils::file_lock::with_file_lock_blocking(&legacy, Default::default(), || {
+        Ok(migrate(root, quiet, report))
+    })?
 }
 
 #[cfg(test)]
@@ -802,6 +862,58 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join(LEGACY), ORIGINAL).unwrap();
         dir
+    }
+
+    #[test]
+    fn legacy_process_check_requires_positive_evidence() {
+        assert!(!known_non_sidecar(None, "some command"));
+        assert!(!known_non_sidecar(Some("node.exe"), ""));
+        assert!(!known_non_sidecar(
+            Some("node.exe"),
+            "node.exe server-dist.js --port 42000 --myagents-sidecar --role session"
+        ));
+        assert!(known_non_sidecar(Some("other.exe"), "other.exe --run"));
+    }
+
+    #[test]
+    fn upgrade_recovers_reused_node_pid_without_changing_session_data() {
+        let dir = legacy();
+        let root = dir.path();
+        // The live test host is demonstrably not the Node Sidecar that
+        // created these legacy locks. No clock or expiry assumption.
+        let owner = format!("node:{}:1\n", std::process::id());
+        let index = root.join("sessions.lock");
+        let transcript = root.join("session-locks/old.jsonl.lock");
+        let other = root.join("session-locks/unrelated.lock");
+        for lock in [&index, &transcript, &other] {
+            fs::create_dir_all(lock).unwrap();
+            fs::write(lock.join("owner"), &owner).unwrap();
+        }
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        let history = root.join("sessions/old.jsonl");
+        fs::write(&history, b"preserved").unwrap();
+        initialize(root, || Ok(true)).unwrap();
+        assert!(!index.exists());
+        assert!(!transcript.exists());
+        assert_eq!(fs::read_to_string(other.join("owner")).unwrap(), owner);
+        assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), ORIGINAL.as_bytes());
+        assert_eq!(fs::read(history).unwrap(), b"preserved");
+        assert_eq!(list(root, None, None).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn already_activated_profile_respects_old_writers_and_recovers_once_quiet() {
+        let dir = legacy();
+        let root = dir.path();
+        initialize(root, || Ok(true)).unwrap();
+        let lock = root.join("session-locks/old.jsonl.lock");
+        fs::create_dir_all(&lock).unwrap();
+        fs::write(lock.join("owner"), format!("node:{}", std::process::id())).unwrap();
+        initialize(root, || Ok(false)).unwrap();
+        assert!(lock.exists());
+        initialize(root, || Ok(true)).unwrap();
+        assert!(!lock.exists());
+        assert_eq!(list(root, None, None).unwrap().len(), 2);
     }
 
     #[test]
