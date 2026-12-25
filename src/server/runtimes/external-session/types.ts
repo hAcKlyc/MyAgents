@@ -131,6 +131,7 @@ export interface ExternalConfigApplyResult {
 }
 
 export type ExternalSendResult = {
+  startupFailure?: import('../types').RuntimeStartupFailure;
   queued: boolean;
   error?: string;
   admissionUnconfirmed?: boolean;

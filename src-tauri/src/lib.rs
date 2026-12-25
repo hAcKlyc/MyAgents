@@ -84,6 +84,7 @@ mod speech_model_pack_manager;
 pub mod speech_recognition;
 mod sse_proxy;
 pub mod system_binary;
+mod system_power;
 pub mod task;
 pub mod task_application;
 pub mod task_execution;

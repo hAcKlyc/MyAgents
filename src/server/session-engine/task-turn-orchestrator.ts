@@ -32,6 +32,7 @@ import {
   beginTaskSessionBirth,
   runTaskSessionBirthAdmission,
 } from './task-session-birth';
+import { runtimeConfigModel } from './scheduled-turn-preparation';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
 import type { SessionEngine } from './types';
 
@@ -62,6 +63,7 @@ export type TaskExecutePayload = {
 };
 
 export type TaskScheduledTurnResult = {
+  startupFailure?: import('../runtimes/types').RuntimeStartupFailure;
   success: boolean;
   /** True only after the Runtime adapter accepted this exact queue id. */
   turnDispatched?: boolean;
@@ -147,6 +149,10 @@ async function initializeTaskSession(
     const selection = resolveDshTaskModel(taskModel, payload.runtimeConfig?.model);
     if (selection.error) return { accepted: false, code: 'configuration_failed', error: selection.error };
     taskModel = selection.model;
+  } else if (runtimeSource === 'system-cli') {
+    // The task override must survive a failed startup before admission has
+    // persisted any native config. Continuations read the owned snapshot.
+    taskModel = runtimeConfigModel(payload.runtimeConfig, runtime) ?? taskModel;
   }
   const agentSnapshot: Partial<SessionMetadata> = agent
     ? snapshotForOwnedSession(agent, {
@@ -379,6 +385,8 @@ export function createTaskTurnOrchestrator() {
                 turnDispatched: admitted || (!turnResult.terminationUnconfirmed && turnResult.enqueued === true),
                 error: turnResult.error ?? 'Execution failed',
                 ...(turnResult.code ? { code: turnResult.code } : {}),
+                ...(!admitted && turnResult.enqueued === false && !turnResult.terminationUnconfirmed && turnResult.startupFailure
+                  ? { startupFailure: turnResult.startupFailure } : {}),
                 ...(turnResult.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
                 status: turnResult.status ?? 503,
               };

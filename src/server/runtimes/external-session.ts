@@ -94,6 +94,7 @@ import {
   RuntimeConversationBranchError,
   RuntimeSteerUnavailableError,
   StaleRuntimeSessionError,
+  RuntimeStartupError,
 } from './types';
 import {
   awaitInFlightSaves,
@@ -6776,7 +6777,11 @@ async function dispatchExternalMessageOperation(
         errorCode: 'start_failed',
         errorMessage: msg,
       });
-      return { queued: false, error: msg, admissionUnconfirmed: operation.nativeAdmissionPending };
+      return {
+        queued: false, error: msg, admissionUnconfirmed: operation.nativeAdmissionPending,
+        ...(err instanceof RuntimeStartupError && !operation.nativeAdmissionPending
+          ? { startupFailure: err.startupFailure } : {}),
+      };
     }
   }
 
@@ -6861,7 +6866,11 @@ async function dispatchExternalMessageOperation(
         errorCode: 'resume_failed',
         errorMessage: msg,
       });
-      return { queued: false, error: msg, admissionUnconfirmed: operation.nativeAdmissionPending };
+      return {
+        queued: false, error: msg, admissionUnconfirmed: operation.nativeAdmissionPending,
+        ...(err instanceof RuntimeStartupError && !operation.nativeAdmissionPending
+          ? { startupFailure: err.startupFailure } : {}),
+      };
     }
   }
 

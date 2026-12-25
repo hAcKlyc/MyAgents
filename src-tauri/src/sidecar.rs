@@ -58,7 +58,7 @@ pub use commands::cmd_reconcile_session_tab_activation;
 #[allow(unused_imports)]
 pub use cron_execute::{
     ensure_goal_sidecar_owner, execute_cron_task, execute_goal_turn, CronExecutePayload,
-    CronExecuteResponse, GoalExecutePayload, GoalExecuteResponse,
+    CronExecuteResponse, GoalExecutePayload, GoalExecuteResponse, RuntimeStartupFailure, TaskSidecarAccess,
 };
 use health::{check_sidecar_http_health, wait_for_health, wait_for_readiness};
 pub use instances::{

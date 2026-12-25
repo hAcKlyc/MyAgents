@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use tauri::{AppHandle, Manager};
@@ -6,7 +5,7 @@ use uuid::Uuid;
 
 use crate::sidecar::{
     execute_cron_task, release_session_sidecar, CronExecutePayload, ManagedSidecarManager,
-    SessionLifecycleGuard, SidecarOwner,
+    SidecarOwner, TaskSidecarAccess,
 };
 use crate::task::{Task, TaskExecutionMode, TaskRunMode, TaskStatus};
 use crate::session_metadata::{current_project_workspace, persisted_session_workspace, SessionWorkspace};
@@ -16,6 +15,7 @@ use crate::{ulog_error, ulog_warn};
 pub struct TaskExecutionOutcome {
     pub success: bool,
     pub turn_dispatched: bool,
+    pub interrupted_startup: Option<crate::sidecar::RuntimeStartupFailure>,
     pub termination_unconfirmed: bool,
     pub error: Option<String>,
     pub failure_retryable: bool,
@@ -100,6 +100,36 @@ fn schedule_kind(task: &Task) -> Option<String> {
     }
 }
 
+fn interrupted_startup(
+    response: &crate::sidecar::CronExecuteResponse,
+    before: &crate::system_power::PowerSnapshot,
+    after: &crate::system_power::PowerSnapshot,
+) -> Option<crate::sidecar::RuntimeStartupFailure> {
+    let failure = response.startup_failure.as_ref()?;
+    let slept = after.interrupted(
+        before,
+        failure.started_at_ms,
+        failure.elapsed_ms,
+        failure.timeout_ms,
+    );
+    crate::ulog_info!(
+        "[task] startup phase={} reason={} elapsedMs={} timeoutMs={} interruptedBySleep={}",
+        failure.phase,
+        failure.reason,
+        failure.elapsed_ms,
+        failure.timeout_ms,
+        slept
+    );
+    // In particular a legacy/missing dispatch receipt cannot authorize a replay.
+    (slept
+        && failure.reason == "timeout"
+        && !response.success
+        && response.status == Some(503)
+        && response.turn_dispatched == Some(false)
+        && !response.termination_unconfirmed)
+        .then(|| failure.clone())
+}
+
 fn response_failure_retryable(success: bool, code: Option<&str>, status: Option<u16>) -> bool {
     success
         || (!matches!(
@@ -165,6 +195,7 @@ pub(crate) async fn execute_managed_task(
     Ok(TaskExecutionOutcome {
         success: batch.success,
         turn_dispatched: true,
+        interrupted_startup: None,
         termination_unconfirmed: batch.termination_unconfirmed,
         error: batch.scan_error.map(str::to_owned).or_else(|| {
             batch.termination_unconfirmed
@@ -184,7 +215,7 @@ pub(crate) async fn execute_task(
     queue_id: &str,
     session_id: String,
     initialize_session: bool,
-    session_lifecycle: Arc<SessionLifecycleGuard>,
+    access: TaskSidecarAccess,
     activation: Option<crate::task_trigger::TaskActivationPayload>,
     activation_workspace: Option<SessionWorkspace>,
     scheduled: bool,
@@ -229,6 +260,7 @@ pub(crate) async fn execute_task(
             return Ok(TaskExecutionOutcome {
                 success: true,
                 turn_dispatched: false,
+                interrupted_startup: None,
                 termination_unconfirmed: false,
                 error: None,
                 failure_retryable: false,
@@ -303,12 +335,13 @@ pub(crate) async fn execute_task(
         activation_event: activation,
     };
 
+    let before = crate::system_power::PowerSnapshot::capture();
     let result = execute_cron_task(
         handle,
         &sidecar,
         &workspace.agent_dir,
         payload,
-        session_lifecycle,
+        access,
     )
     .await;
     let response = result.map_err(|error| {
@@ -323,7 +356,8 @@ pub(crate) async fn execute_task(
         response_failure_retryable(response.success, response.code.as_deref(), response.status);
     Ok(TaskExecutionOutcome {
         success: response.success,
-        turn_dispatched: response.turn_dispatched,
+        turn_dispatched: response.turn_dispatched.unwrap_or(false),
+        interrupted_startup: interrupted_startup(&response, &before, &crate::system_power::PowerSnapshot::capture()),
         termination_unconfirmed: response.termination_unconfirmed,
         error: response.error,
         failure_retryable,
@@ -512,6 +546,36 @@ mod tests {
 
         task.managed_kind = None;
         assert!(uses_session_engine(&task));
+    }
+
+    #[test]
+    fn startup_timeout_requires_explicit_undispatched_receipt_and_confirmed_termination() {
+        let (before, after, start) = crate::system_power::PowerSnapshot::simulated_sleep();
+        let mut response: crate::sidecar::CronExecuteResponse =
+            serde_json::from_value(serde_json::json!({
+                "success": false, "turnDispatched": false, "status": 503,
+                "startupFailure": { "phase": "session/new", "reason": "timeout", "startedAtMs": start,
+                    "elapsedMs": 95_370, "timeoutMs": 60_000 }
+            }))
+            .unwrap();
+        let eligible = |result: &crate::sidecar::CronExecuteResponse| {
+            interrupted_startup(result, &before, &after).is_some()
+        };
+        assert!(eligible(&response));
+        for receipt in [Some(true), None] {
+            response.turn_dispatched = receipt;
+            assert!(!eligible(&response));
+        }
+        response.turn_dispatched = Some(false);
+        response.termination_unconfirmed = true;
+        assert!(!eligible(&response));
+        response.termination_unconfirmed = false;
+        for reason in ["cancelled", "exited", "unknown"] {
+            response.startup_failure.as_mut().unwrap().reason = reason.into();
+            assert!(!eligible(&response));
+        }
+        response.startup_failure = None;
+        assert!(!eligible(&response));
     }
 
     #[test]

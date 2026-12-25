@@ -1,3 +1,4 @@
+export type { RuntimeStartupFailure } from '../../shared/types/runtime';
 import type { TurnProviderAnalytics } from '../session-core/turn-analytics';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import type { RuntimeAgentWorkControl, RuntimeAgentWorkTree } from '../../shared/types/subagent-lifecycle';
@@ -9,6 +10,7 @@ import type { ProviderRoute } from '../../shared/providerRoute';
 import {
   isRuntimeModelCatalogErrorCode,
   type RuntimeType,
+  type RuntimeStartupFailure,
   type RuntimeModelCatalogErrorCode,
   type RuntimeModelInfo,
   type RuntimePermissionMode,
@@ -815,6 +817,13 @@ export interface AgentRuntime {
    * rereads SessionStartOptions.reasoningEffort on the next per-turn spawn.
    */
   setReasoningEffort?(process: RuntimeProcess, effort: string | undefined): Promise<void>;
+}
+
+export class RuntimeStartupError extends Error {
+  constructor(message: string, readonly startupFailure: RuntimeStartupFailure) {
+    super(message);
+    this.name = 'RuntimeStartupError';
+  }
 }
 
 /**

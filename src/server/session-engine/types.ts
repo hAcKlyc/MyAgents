@@ -191,6 +191,7 @@ export type InjectedTurnRequest = {
 };
 
 export type InjectedTurnResult = {
+  startupFailure?: import('../runtimes/types').RuntimeStartupFailure;
   channelDeliveryMode?: import('../../shared/channelContext').ChannelDeliveryMode;
   success: boolean;
   enqueued?: boolean;

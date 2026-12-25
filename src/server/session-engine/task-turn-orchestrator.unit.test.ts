@@ -68,7 +68,7 @@ vi.mock('../tools/cron-tools', async (importOriginal) => {
 });
 
 function fakeEngine(options: {
-  runtime?: 'builtin' | 'codex' | 'dsh';
+  runtime?: 'builtin' | 'codex' | 'dsh' | 'antigravity';
   runtimeSource?: 'system-cli' | 'managed-provider';
   prepareResult?: Record<string, unknown>;
   turnResult?: Record<string, unknown>;
@@ -270,6 +270,24 @@ describe('Task turn orchestrator', () => {
     expect(prompt).not.toContain('myagents task comment');
   });
 
+  it('freezes the external task model before a startup timeout and retains it on wake (#741)', async () => {
+    const { snapshotForOwnedSession } = await import('../utils/session-snapshot');
+    vi.mocked(snapshotForOwnedSession).mockReturnValueOnce({
+      runtime: 'antigravity', model: 'gemini-flash', configSnapshotAt: '2026-08-02T00:00:00.000Z',
+    });
+    const orchestrator = createTaskTurnOrchestrator();
+    const initial = fakeEngine({ runtime: 'antigravity', turnResult: { success: false, enqueued: false } });
+    await orchestrator.runScheduledTurn(initial.engine,
+      payload({ initializeSession: true, runtimeConfig: { model: 'gemini-pro' } }), '/workspace');
+    const created = mocks.createSession.mock.calls[0][1];
+    expect(created).toMatchObject({ id: 'session-1', runtime: 'antigravity', model: 'gemini-pro' });
+    mocks.metadata.set('session-1', created);
+    const recovery = fakeEngine({ runtime: 'antigravity' });
+    await orchestrator.runScheduledTurn(recovery.engine, payload({ initializeSession: false }), '/workspace');
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(mocks.metadata.get('session-1')?.model).toBe('gemini-pro');
+  });
+
   it('normalizes a historical DSH model when creating the frozen Session route', async () => {
     const { engine } = fakeEngine({ runtime: 'dsh' });
     const result = await createTaskTurnOrchestrator().runScheduledTurn(engine,
@@ -377,6 +395,16 @@ describe('Task turn orchestrator', () => {
       status: 500,
     });
     expect(runInjectedTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [false, false, true], [false, true, false], [true, false, false], [undefined, false, false],
+  ] as const)('forwards startup evidence only for confirmed non-dispatch (queued %s, uncertain %s)', async (enqueued, terminationUnconfirmed, expected) => {
+    mocks.metadata.set('session-1', { id: 'session-1' });
+    const startupFailure = { phase: 'session/new', reason: 'timeout', startedAtMs: 1, elapsedMs: 95_370, timeoutMs: 60_000 };
+    const { engine } = fakeEngine({ turnResult: { success: false, enqueued, terminationUnconfirmed, startupFailure } });
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine, payload(), '/workspace');
+    expect(result.startupFailure).toEqual(expected ? startupFailure : undefined);
   });
 
   it('preserves structured permanent failure codes for Rust Task policy', async () => {

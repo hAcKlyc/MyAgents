@@ -785,6 +785,8 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         return {
           success: false,
           enqueued: false,
+          ...(result.startupFailure && !result.admissionUnconfirmed
+            ? { startupFailure: result.startupFailure } : {}),
           error: result.error ?? 'Failed to start external runtime turn',
           status: 503,
         };

@@ -188,6 +188,8 @@ export interface CronTaskConfig {
  * A single execution record for a cron task (from JSONL)
  */
 export interface CronRunRecord {
+  /** Startup that was retried after sleep, before this record's final outcome. */
+  sleepRecovery?: import('../../shared/types/runtime').RuntimeStartupFailure;
   /** Unix timestamp (ms) */
   ts: number;
   /** Whether execution succeeded */

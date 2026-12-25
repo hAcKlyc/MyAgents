@@ -3965,6 +3965,42 @@ describe('external SessionEngine with fake runtime', () => {
     });
   });
 
+  it('keeps the exact Task queue reusable after a confirmed pre-prompt timeout (#741)', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'done' }], { runtimeType: 'antigravity' });
+    const { RuntimeStartupError } = await import('./types');
+    const sessionId = 'session-task-wake';
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, { recursive: true });
+    await insertLegacyRow({
+      id: sessionId, agentDir: workspacePath, title: 'Task', createdAt: 't', lastActiveAt: 't',
+      runtime: 'antigravity', runtimeSource: 'system-cli',
+    });
+    const scenario = { type: 'cron', taskId: 'task-wake', intervalMinutes: 15, aiCanExit: false } as const;
+    await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+    const startupFailure = { phase: 'session/new', reason: 'timeout', startedAtMs: 1, elapsedMs: 95_370, timeoutMs: 60_000 } as const;
+    const start = vi.spyOn(harness.runtime, 'startSession')
+      .mockRejectedValueOnce(new RuntimeStartupError('opening failed', startupFailure));
+    const send = vi.spyOn(harness.runtime, 'sendMessage');
+    const recheck = vi.fn(async () => ({ accepted: true }));
+    const onDispatched = vi.fn();
+    const request = {
+      sessionId, workspacePath, scenario, queueId: 'task-wake-queue', prompt: 'run once',
+      turnOwner: { kind: 'task', id: scenario.taskId } as const,
+      timeoutMs: 2500, pollMs: 10, onDispatched,
+      beforeDispatch: Object.assign(async () => ({ accepted: true }), { recheckBeforeAdmission: recheck }),
+    };
+    expect(await runInjectedTurn(harness, request)).toMatchObject({
+      success: false, enqueued: false, startupFailure, status: 503,
+    });
+    expect(send).not.toHaveBeenCalled();
+    expect(recheck).not.toHaveBeenCalled();
+    expect(onDispatched).not.toHaveBeenCalled();
+    expect(await runInjectedTurn(harness, request)).toMatchObject({ success: true });
+    expect(start).toHaveBeenCalledTimes(2);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onDispatched).toHaveBeenCalledExactlyOnceWith(request.queueId, sessionId);
+  });
+
   it.each([false, true])('passes failure cleanup intent from a rejected guarded Codex send (prewarmed: %s)', async prewarmed => {
     const harness = await createHarness([], { runtimeSource: 'managed-provider' });
     const sessionId = 'session-codex-send-failure';

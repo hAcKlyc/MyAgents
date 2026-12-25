@@ -80,6 +80,7 @@ import {
   isRuntimeModelQueryError,
   RuntimeModelQueryError,
   RuntimeSteerUnavailableError,
+  RuntimeStartupError,
   type AgentRuntime,
   type ResolvedImagePayload,
   type RuntimeDetectionOptions,
@@ -106,6 +107,31 @@ const rpcDeadline = (ms = 30_000, startup?: AbortSignal) => ({
     : AbortSignal.timeout(ms),
   stopWaitingOnCancel: true,
 });
+
+// ACP uses -32800 for both peer cancellation and local deadlines. Only
+// the SDK's local rejection carries the exact AbortSignal reason object.
+function startupDeadline(phase: string, timeoutMs: number, startup?: AbortSignal) {
+  const startedAtMs = Date.now();
+  const started = performance.now();
+  const options = rpcDeadline(timeoutMs, startup);
+  return {
+    options,
+    failure(error: unknown, session: AntigravitySession) {
+      const signal = options.cancellationSignal;
+      const local = error instanceof RequestError && error.code === -32800
+        && signal.aborted && error.data === signal.reason;
+      const reason = startup?.aborted ? 'cancelled'
+        : local && signal.reason?.name === 'TimeoutError' ? 'timeout'
+        : session.exited || session.connection.signal.aborted ? 'exited' : undefined;
+      if (!reason) return error;
+      const elapsedMs = Math.round(performance.now() - started);
+      console.warn(`[antigravity] startup phase=${phase} reason=${reason} elapsedMs=${elapsedMs} timeoutMs=${timeoutMs}`);
+      return new RuntimeStartupError(nativeError(error, phase).message, {
+        phase, reason, startedAtMs, elapsedMs, timeoutMs,
+      });
+    },
+  };
+}
 
 async function executable(policy?: RuntimeEnvPolicy, catalogTarget?: SystemCliCatalogTarget) {
   await ensureShellPath();
@@ -1669,11 +1695,12 @@ class AntigravitySession implements RuntimeProcess {
     };
   }
   async setOption(configId: string, value: string) {
+    const deadline = this.initialized ? undefined : startupDeadline("session/set_config_option", 30_000);
     const result = await this.connection.agent
       .request(
         "session/set_config_option",
         { sessionId: this.sessionId, configId, value },
-        rpcDeadline(),
+        deadline?.options ?? rpcDeadline(),
       )
       .catch((error) => {
         const offered =
@@ -1691,6 +1718,8 @@ class AntigravitySession implements RuntimeProcess {
         if (error instanceof RequestError && error.code === -32602) {
           throw unsupportedConfigOptionError(configId, value, offered, detail);
         }
+        const failure = deadline?.failure(error, this);
+        if (failure instanceof RuntimeStartupError) throw failure;
         throw nativeError(error, `session/set_config_option(${configId})`);
       });
     this.config = result.configOptions;
@@ -1865,6 +1894,7 @@ export class AntigravityRuntime implements AgentRuntime {
       this.authRetryDelaysMs,
     );
     const agent = s.connection.agent;
+    const deadline = startupDeadline("initialize", 30_000, options.startupSignal);
     try {
       const hello = await agent.request(
         "initialize",
@@ -1877,8 +1907,8 @@ export class AntigravityRuntime implements AgentRuntime {
               ? { elicitation: { form: {} } }
               : {},
         },
-        rpcDeadline(30_000, options.startupSignal),
-      );
+        deadline.options,
+      ).catch(error => { throw deadline.failure(error, s); });
       if (hello.protocolVersion !== 1)
         throw new Error("Antigravity 需要 ACP v1");
       const caps = hello.agentCapabilities ?? {};
@@ -1995,17 +2025,18 @@ export class AntigravityRuntime implements AgentRuntime {
       // promotion owns the opening RPC, and the catch below retires its child.
       options.startupSignal?.throwIfAborted();
       phase = options.resumeSessionId ? "session/resume" : "session/new";
-      const opened = options.resumeSessionId
-        ? await agent.request<ResumeSessionResponse>(
+      const deadline = startupDeadline(phase, 60_000, options.startupSignal);
+      const opened = await (options.resumeSessionId
+        ? agent.request<ResumeSessionResponse>(
             "session/resume",
             { ...params, sessionId: options.resumeSessionId },
-            rpcDeadline(60_000, options.startupSignal),
+            deadline.options,
           )
-        : await agent.request<NewSessionResponse>(
+        : agent.request<NewSessionResponse>(
             "session/new",
             params,
-            rpcDeadline(60_000, options.startupSignal),
-          );
+            deadline.options,
+          )).catch(error => { throw deadline.failure(error, s); });
       s.sessionId =
         options.resumeSessionId ||
         ("sessionId" in opened && typeof opened.sessionId === "string"
@@ -2150,13 +2181,16 @@ export class AntigravityRuntime implements AgentRuntime {
     if (legacyFamilyModel && splitAntigravityFlatModelId(currentModel)?.familyId === id) return;
     const nativeModel = legacyFamilyModel ?? id;
     if (nativeModel === currentModel) return;
+    const deadline = s.initialized ? undefined : startupDeadline("session/set_model", 30_000);
     await s.connection.agent
       .request(
         "session/set_model",
         { sessionId: s.sessionId, modelId: nativeModel },
-        rpcDeadline(),
+        deadline?.options ?? rpcDeadline(),
       )
       .catch((error) => {
+        const failure = deadline?.failure(error, s);
+        if (failure instanceof RuntimeStartupError) throw failure;
         throw nativeError(error, "session/set_model");
       });
     s.selectedModel = nativeModel;

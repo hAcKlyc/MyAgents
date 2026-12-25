@@ -60,6 +60,7 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 
 两者共用 `task_execution::execute_task()`，但生命周期不同：
 
+- **跨休眠恢复**。定时派发收到 SessionEngine 的 `startupFailure` 时，只有本地启动期限超时、原进程已退出、明确未派发且宿主确认休眠跨过启动请求，才在原 `queueId` 和产品 Session 内恢复一次。宿主复用系统休眠与唤醒通知，macOS 还对比连续时间与系统清醒时间来识别 DarkWake。等待电源状态稳定时释放控制锁，恢复前重新检查任务、截止时间、额度与接纳状态。手动执行、已接纳、接纳不明、停止和旧回执均不触发恢复。两次尝试共用一次结算，运行记录的可选 `sleepRecovery` 保存首次超时信息，常规结果字段记录最终结果。
 - **Scheduled tick** 推进一次性终态、连续失败计数与结束条件，更新 `lastScheduledAt`（recurring 下次触发锚点）与 `lastExecutedAt`。
 - **`task run-now` / `cron run-now`** 对 `Running / Stopped` 跳过检测，手动触发一次 AI。它不启用计划或移动 `lastScheduledAt`，仍受执行预算约束。手动执行耗尽次数时，启用中的任务可结束，已停止的计划保持停止。
 - 普通 Task 单轮不设固定墙钟超时（依赖 Runtime 无响应检测、用户 Stop 与队列取消）；隐藏维护任务与 Goal 保留各自预算。

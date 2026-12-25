@@ -197,7 +197,7 @@ struct ReservedExecutionSession {
     initialize_session: bool,
     // Hold birth authority until exact Runtime admission or metadata publication
     // lets another owner adopt this identity; never wait for a healthy disk.
-    birth_lifecycle: Arc<crate::sidecar::SessionLifecycleGuard>,
+    access: crate::sidecar::TaskSidecarAccess,
 }
 
 struct PendingSessionBirth {
@@ -1746,7 +1746,7 @@ async fn reserve_claimed_execution_session(
     Ok(Some(ReservedExecutionSession {
         session_id,
         initialize_session,
-        birth_lifecycle,
+        access: crate::sidecar::TaskSidecarAccess::Reserved(birth_lifecycle),
     }))
 }
 
@@ -1828,7 +1828,7 @@ async fn execute_task_with_reservation(
     let ReservedExecutionSession {
         session_id,
         initialize_session,
-        birth_lifecycle,
+        access,
     } = reservation;
     let scheduled = executions
         .read()
@@ -1841,7 +1841,7 @@ async fn execute_task_with_reservation(
         queue_id,
         session_id.clone(),
         initialize_session,
-        birth_lifecycle,
+        access,
         activation,
         activation_workspace,
         scheduled,
@@ -2985,6 +2985,98 @@ async fn dispatch_pending_activation(
         .map_err(|error| format!("pending Activation Event worker failed: {error}"))?
 }
 
+async fn reserve_after_wake(
+    store: &crate::task::TaskStore,
+    executions: &ActiveExecutions,
+    task_id: &str,
+    queue_id: &str,
+    session_id: &str,
+) -> Option<ReservedExecutionSession> {
+    let _control = acquire_task_control(task_id).await;
+    if get_task_scheduler().shutting_down.load(Ordering::SeqCst) {
+        return None;
+    }
+    let task = store.get(task_id).await?;
+    if task.deleted
+        || task.status != TaskStatus::Running
+        || task.limit_reason(Utc::now().timestamp_millis()).is_some()
+    {
+        return None;
+    }
+    let eligible = executions.read().await.get(task_id).is_some_and(|turn| {
+        turn.queue_id == queue_id
+            && turn.session_id.as_deref() == Some(session_id)
+            && turn.scheduled
+            && !turn.canceled
+            && turn.state == TaskExecutionState::Running
+            && !turn.admitted
+            && turn.usage_at_admission.is_none()
+            && turn.pending_session_birth.is_none()
+    });
+    if !eligible {
+        return None;
+    }
+    // Task Session birth precedes runtime startup. Keep the same product Session
+    // and queue, but the next injected turn must open a fresh runtime worker.
+    Some(ReservedExecutionSession {
+        session_id: session_id.to_owned(),
+        initialize_session: false,
+        access: crate::sidecar::TaskSidecarAccess::Retained,
+    })
+}
+
+type TaskAttempt = Result<
+    crate::task_execution::TaskExecutionOutcome,
+    crate::task_execution::TaskExecutionFailure,
+>;
+
+/// Keep the original claim, expiry and settlement. The single-use callback
+/// cannot recursively replay a second interrupted startup.
+async fn recover_startup_once(
+    store: &crate::task::TaskStore,
+    executions: &ActiveExecutions,
+    task_id: &str,
+    queue_id: &str,
+    first: TaskAttempt,
+    retry: impl AsyncFnOnce(ReservedExecutionSession) -> TaskAttempt,
+) -> (TaskAttempt, Option<crate::sidecar::RuntimeStartupFailure>) {
+    let Some((failure, session_id)) = first.as_ref().ok().and_then(|outcome| {
+        outcome
+            .interrupted_startup
+            .as_ref()
+            .zip(outcome.session_id.as_deref())
+            .filter(|_| {
+                outcome.failure_retryable
+                    && !outcome.turn_dispatched
+                    && !outcome.termination_unconfirmed
+            })
+    }) else {
+        return (first, None);
+    };
+    // No control or Session lock is held while waiting for delayed power notifications.
+    if !crate::system_power::wait_for_stable_wake().await {
+        return (first, None);
+    }
+    let Some(reservation) =
+        reserve_after_wake(store, executions, task_id, queue_id, session_id).await
+    else {
+        return (first, None);
+    };
+    ulog_info!(
+        "[task] recovering startup after sleep task={} queue={}",
+        task_id,
+        queue_id
+    );
+    let result = retry(reservation).await;
+    ulog_info!(
+        "[task] sleep recovery finished task={} queue={} success={}",
+        task_id,
+        queue_id,
+        result.as_ref().is_ok_and(|outcome| outcome.success)
+    );
+    (result, Some(failure.clone()))
+}
+
 async fn run_one_claimed(
     task_id: &str,
     queue_id: &str,
@@ -3049,17 +3141,27 @@ async fn run_one_claimed(
     let session_was_continuation = reserved_session
         .as_ref()
         .is_some_and(|reservation| !reservation.initialize_session);
-    let execution = match handle.as_ref() {
+    let (execution, sleep_recovery) = match handle.as_ref() {
         Ok(handle) => {
-            let dispatch = execute_task_with_reservation(
+            let attempt = |reservation| execute_task_with_reservation(
                 handle,
                 &task,
                 queue_id,
                 executions,
-                reserved_session,
+                reservation,
                 activation.as_ref().map(TaskActivationPayload::from),
                 activation.as_ref().and_then(|pending| pending.workspace_snapshot.clone()),
             );
+            let dispatch = async {
+                let first = attempt(reserved_session).await;
+                if trigger != TaskExecutionTrigger::Scheduled {
+                    return (first, None);
+                }
+                recover_startup_once(
+                    store, executions, task_id, queue_id, first,
+                    async |reservation| attempt(Some(reservation)).await,
+                ).await
+            };
             tokio::pin!(dispatch);
             if let Some(deadline) = task
                 .end_conditions
@@ -3070,8 +3172,12 @@ async fn run_one_claimed(
                 let wake = tokio::sync::Notify::new();
                 tokio::select! {
                     result = &mut dispatch => result,
-                    _ = sleep_until_wallclock_or_wakeup(deadline, &wake) => {
-                        let control = acquire_task_control(task_id).await;
+                    // Recovery re-reads the Task while holding control. Keep
+                    // polling it until expiry owns control.
+                    control = async {
+                        sleep_until_wallclock_or_wakeup(deadline, &wake).await;
+                        acquire_task_control(task_id).await
+                    } => {
                         // Admission and expiry compete for the same control epoch.
                         // An admitted turn is allowed to finish.
                         let waiting = executions.read().await.get(task_id).is_some_and(|turn|
@@ -3091,10 +3197,10 @@ async fn run_one_claimed(
                 dispatch.await
             }
         }
-        Err(error) => Err(crate::task_execution::TaskExecutionFailure {
+        Err(error) => (Err(crate::task_execution::TaskExecutionFailure {
             message: error.clone(),
             retryable: false,
-        }),
+        }), None),
     };
 
     let (mut record, outcome, preflight_failure_retryable) = match execution {
@@ -3104,7 +3210,12 @@ async fn run_one_claimed(
                 decision: None,
                 ts: Utc::now().timestamp_millis(),
                 ok: outcome.success,
-                duration_ms: outcome.duration_ms,
+                duration_ms: if sleep_recovery.is_some() {
+                    started.elapsed().as_millis() as u64
+                } else {
+                    outcome.duration_ms
+                },
+                sleep_recovery,
                 content: outcome.output_text.clone(),
                 error: outcome.error.clone(),
             },
@@ -3113,6 +3224,7 @@ async fn run_one_claimed(
         ),
         Err(failure) => (
             CronRunRecord {
+                sleep_recovery,
                 admitted: None,
                 decision: None,
                 ts: Utc::now().timestamp_millis(),
@@ -3489,6 +3601,7 @@ async fn settle_interrupted_turn(
         .await?;
     if updated.is_some() {
         let record = CronRunRecord {
+            sleep_recovery: None,
             ts: Utc::now().timestamp_millis(),
             ok: false,
             duration_ms: 0,
@@ -4596,7 +4709,10 @@ mod tests {
         );
 
         let reservation_session_id = reservation.session_id.clone();
-        let dispatch_lifecycle = Arc::clone(&reservation.birth_lifecycle);
+        let crate::sidecar::TaskSidecarAccess::Reserved(lifecycle) = &reservation.access else {
+            panic!("initial dispatch requires a birth reservation");
+        };
+        let dispatch_lifecycle = Arc::clone(lifecycle);
         drop(reservation);
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), acquired_rx.recv())
@@ -5339,6 +5455,7 @@ mod tests {
         crate::task_execution::TaskExecutionOutcome {
             success,
             turn_dispatched: true,
+            interrupted_startup: None,
             termination_unconfirmed: false,
             failure_retryable: true,
             error: (!success).then(|| "AI execution failed".to_string()),
@@ -5349,11 +5466,176 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_second_interrupted_startup_settles_exactly_one_scheduled_failure() {
+        check_wake_settlement(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_successful_wake_consumes_one_admission_and_one_slot() {
+        check_wake_settlement(true).await;
+    }
+
+    async fn check_wake_settlement(recovered: bool) {
+        let mut task = matrix_task(TaskExecutionMode::Recurring);
+        task.id = uuid::Uuid::new_v4().to_string();
+        let (_dir, store) = store_with_task(&task);
+        let executions = ActiveExecutions::default();
+        let queue = claim_execution(&executions, &task.id).await.unwrap();
+        let mut first = matrix_outcome(false);
+        first.turn_dispatched = false;
+        first.interrupted_startup = Some(crate::sidecar::RuntimeStartupFailure {
+            phase: "session/new".into(),
+            reason: "timeout".into(),
+            started_at_ms: 1,
+            elapsed_ms: 95_370,
+            timeout_ms: 60_000,
+        });
+        {
+            let mut active = executions.write().await;
+            let turn = active.get_mut(&task.id).unwrap();
+            turn.scheduled = true;
+            turn.session_id = first.session_id.clone();
+        }
+        let (result, recovery) = recover_startup_once(
+            &store,
+            &executions,
+            &task.id,
+            &queue,
+            Ok(first),
+            async |reservation| {
+                let pending = store.get(&task.id).await.unwrap();
+                assert_eq!(pending.last_scheduled_at, None);
+                assert_eq!(pending.consecutive_execution_failures, 0);
+                assert!(execution_is_authorized(&executions, &task.id, &queue).await);
+                assert!(!reservation.initialize_session);
+                if recovered {
+                    return Ok(matrix_outcome(true));
+                }
+                let mut second = matrix_outcome(false);
+                second.turn_dispatched = false;
+                second.error = Some("second timeout".into());
+                second.interrupted_startup = Some(crate::sidecar::RuntimeStartupFailure {
+                    phase: "session/new".into(),
+                    reason: "timeout".into(),
+                    started_at_ms: 101_000,
+                    elapsed_ms: 235_980,
+                    timeout_ms: 60_000,
+                });
+                Ok(second)
+            },
+        )
+        .await;
+        let outcome = result.unwrap();
+        assert_eq!(recovery.unwrap().elapsed_ms, 95_370);
+        assert_eq!(outcome.success, recovered);
+        assert_eq!(outcome.error.as_deref(), (!recovered).then_some("second timeout"));
+        let updated = store
+            .settle_execution_if_status(
+                &task.id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                TaskExecutionSettlement {
+                    explicit_sends: Vec::new(),
+                    admitted: outcome.turn_dispatched,
+                    success: outcome.success,
+                    duration_ms: outcome.duration_ms,
+                    session_id: outcome.session_id,
+                    result: None,
+                    error: outcome.error,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(updated.last_scheduled_at.is_some());
+        assert_eq!(updated.consecutive_execution_failures, u32::from(!recovered));
+        assert_eq!(updated.execution_count, u32::from(recovered));
+    }
+
+    #[tokio::test]
+    async fn wake_rechecks_the_exact_pending_execution_and_preserves_the_original_schedule() {
+        let mut task = matrix_task(TaskExecutionMode::Recurring);
+        task.id = uuid::Uuid::new_v4().to_string();
+        task.last_scheduled_at = Some(1234);
+        let (_dir, store) = store_with_task(&task);
+        let executions = ActiveExecutions::default();
+        let queue = claim_execution(&executions, &task.id).await.unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let reserve = || reserve_after_wake(&store, &executions, &task.id, &queue, &session);
+        {
+            let mut active = executions.write().await;
+            let turn = active.get_mut(&task.id).unwrap();
+            turn.session_id = Some(session.clone());
+        }
+        assert!(reserve().await.is_none()); // run-now
+        executions
+            .write()
+            .await
+            .get_mut(&task.id)
+            .unwrap()
+            .scheduled = true;
+        let resumed = reserve().await.unwrap();
+        assert_eq!(resumed.session_id, session);
+        assert!(!resumed.initialize_session);
+        assert!(matches!(resumed.access, crate::sidecar::TaskSidecarAccess::Retained));
+        drop(resumed);
+        let latest = store.get(&task.id).await.unwrap();
+        assert_eq!(latest.last_scheduled_at, Some(1234));
+        assert_eq!(latest.execution_count, 0);
+        assert_eq!(latest.consecutive_execution_failures, 0);
+        assert!(
+            reserve_after_wake(&store, &executions, &task.id, "stale", &session)
+                .await
+                .is_none()
+        );
+        assert!(
+            reserve_after_wake(&store, &executions, &task.id, &queue, "other")
+                .await
+                .is_none()
+        );
+        for (canceled, admitted, usage) in [
+            (true, false, None),
+            (false, true, None),
+            (false, false, Some(0)),
+        ] {
+            {
+                let mut active = executions.write().await;
+                let turn = active.get_mut(&task.id).unwrap();
+                turn.canceled = canceled;
+                turn.admitted = admitted;
+                turn.usage_at_admission = usage;
+            }
+            assert!(reserve().await.is_none());
+        }
+        executions
+            .write()
+            .await
+            .get_mut(&task.id)
+            .unwrap()
+            .usage_at_admission = None;
+        task.end_conditions = Some(crate::task::TaskEndConditions {
+            deadline: Some(1),
+            ..Default::default()
+        });
+        let (_expired, expired) = store_with_task(&task);
+        assert!(
+            reserve_after_wake(&expired, &executions, &task.id, &queue, &session)
+                .await
+                .is_none()
+        );
+        release_execution(&executions, &task.id, &queue).await;
+        assert!(reserve().await.is_none());
+    }
+
     #[test]
     fn scheduled_detector_and_activation_matrix_preserves_binary_semantics() {
         use crate::cron_task::CronRunRecord;
 
         let success_record = CronRunRecord {
+            sleep_recovery: None,
             admitted: None,
             decision: None,
             ts: 1,
@@ -5435,6 +5717,7 @@ mod tests {
     #[test]
     fn recurring_ai_failures_block_only_on_fifth_retryable_or_first_permanent_failure() {
         let record = crate::cron_task::CronRunRecord {
+            sleep_recovery: None,
             admitted: None,
             decision: None,
             ts: 1,
@@ -5539,6 +5822,7 @@ mod tests {
         rejected.turn_dispatched = false;
         rejected.error = Some("Runtime admission transport failed".to_string());
         let record = crate::cron_task::CronRunRecord {
+            sleep_recovery: None,
             admitted: None,
             decision: None,
             ts: 1,
@@ -5605,6 +5889,7 @@ mod tests {
             "a quiet check must not consume maxExecutions"
         );
         let record = crate::cron_task::CronRunRecord {
+            sleep_recovery: None,
             admitted: None,
             decision: None,
             ts: 1,
@@ -5649,7 +5934,16 @@ mod tests {
     fn manual_run_exhausts_running_budget_but_leaves_paused_plan_stopped() {
         let mut task = matrix_task(TaskExecutionMode::Scheduled);
         task.end_conditions = Some(crate::task::TaskEndConditions{max_executions:Some(1),..Default::default()});
-        let record = CronRunRecord {admitted:Some(true),decision:None,ts:1,ok:true,duration_ms:1,content:None,error:None};
+        let record = CronRunRecord {
+            sleep_recovery: None,
+            admitted: Some(true),
+            decision: None,
+            ts: 1,
+            ok: true,
+            duration_ms: 1,
+            content: None,
+            error: None,
+        };
         let transition = |task:&Task| execution_terminal_transition(task,TaskExecutionTrigger::Manual,None,&record,None,None);
         assert_eq!(transition(&task).unwrap().status,TaskStatus::Done);
         task.status = TaskStatus::Stopped;
@@ -5668,6 +5962,7 @@ mod tests {
             ai_can_exit: true,
         });
         let record = crate::cron_task::CronRunRecord {
+            sleep_recovery: None,
             admitted: None,
             decision: None,
             ts: 1,

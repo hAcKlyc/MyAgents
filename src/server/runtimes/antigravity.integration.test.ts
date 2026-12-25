@@ -465,6 +465,56 @@ it.each([['session/new', true], ['session/resume', true], ['session/new', false]
   },
 );
 
+it('accepts a slow session/new response within the normal startup deadline (#741)', async () => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new')
+    return setTimeout(() => reply({sessionId:'native',configOptions:configOptions()}), 250);
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  processHandle = await runtime.startSession(options, receive);
+  expect(timeout).toHaveBeenCalledWith(60_000);
+  expect(spawn.mock.calls.filter(([argv]) => argv[1] === 'acp')).toHaveLength(1);
+});
+
+it('does not treat a peer -32800 as a local startup timeout (#741)', async () => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new')
+    return send({id:f.id, error:{code:-32800, message:'cancelled', data:{name:'TimeoutError'}}});
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const result = runtime.startSession(options, receive);
+  await expect(result).rejects.toThrow('ACP -32800');
+  await expect(result).rejects.not.toHaveProperty('startupFailure');
+});
+
+it('distinguishes worker exit while opening from local cancellation (#741)', async () => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new') process.exit(7);
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  await expect(runtime.startSession(options, receive)).rejects.toMatchObject({
+    startupFailure: { phase: 'session/new', reason: 'exited' },
+  });
+});
+
+it.each(['initialize', 'session/new', 'session/resume'])('classifies a local %s deadline only after the worker exits (#741)', async method => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'initialize')", `  if (f.method === '${method}') return;
+  if (f.method === 'initialize')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadline = method === 'initialize' ? 30_000 : 60_000;
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === deadline ? 350 : ms));
+  await expect(runtime.startSession({
+    ...options, startupSignal: new AbortController().signal,
+    ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+  }, receive)).rejects.toMatchObject({
+    startupFailure: { phase: method, reason: 'timeout', timeoutMs: deadline, elapsedMs: expect.any(Number) },
+  });
+  await expect(spawn.mock.results[0].value.exited).resolves.toEqual(expect.any(Number));
+});
+
 it.each(['initialize', 'session/new', 'session/resume'])('cancels a stalled %s before a prompt or native admission', async method => {
   const { options, receive, spawn } = await setup();
   const marker = join(directory, 'opening');
@@ -483,7 +533,7 @@ it.each(['initialize', 'session/new', 'session/resume'])('cancels a stalled %s b
   }, receive).then(handle => { processHandle = handle; return handle; });
   await vi.waitFor(() => access(marker), { timeout: 5000 });
   cancel.abort();
-  await expect(start).rejects.toBeDefined();
+  await expect(start).rejects.toMatchObject({ startupFailure: { phase: method, reason: 'cancelled' } });
   await expect(spawn.mock.results[0].value.exited).resolves.toEqual(expect.any(Number));
 });
 

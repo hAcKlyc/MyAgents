@@ -26,6 +26,15 @@ import {
  */
 export type RuntimeType = 'builtin' | 'dsh' | 'claude-code' | 'codex' | 'antigravity';
 
+/** Only a failed start before any prompt, after the worker has been retired. */
+export interface RuntimeStartupFailure {
+  phase: string;
+  reason: 'timeout' | 'cancelled' | 'exited';
+  startedAtMs: number;
+  elapsedMs: number;
+  timeoutMs: number;
+}
+
 /**
  * Distinguishes user-managed CLI runtimes from product-managed runtime-backed
  * providers. Missing source is treated as `system-cli` for existing sessions.
