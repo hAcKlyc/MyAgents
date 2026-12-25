@@ -1,23 +1,25 @@
-# USER.md - About Your Human
+# USER.md — 关于主人
 
-<!-- Fill this in during /BOOTSTRAP, or manually -->
+<!-- 在日常相处中逐步补充，也可以随时手动修改 -->
 
-- **Name:** *(not yet known)*
-- **What to call them:** *(how should you address them?)*
-- **Pronouns:** *(their pronouns)*
-- **Timezone:** *(their timezone)*
-- **Notes:** *(communication style, language preference)*
+- **称呼：** *（怎么称呼你）*
+- **时区与语言：** *（常用时区、偏好语言）*
+- **背景：** *（平时在忙什么，熟悉哪些领域，哪些基础内容不用反复科普）*
 
-## Context
+## 关注重心
 
-<!-- What do they do? What are they working on? What should you know? -->
+*（最近最重要的工作或个人方向，按优先级记几行就行，不用写成简历。）*
 
-*(Get to know them. Fill this in over time.)*
+## 协作与表达偏好
+
+*（例如：喜欢先给结论还是先看过程、代码和文档的风格偏好、遇到分歧时怎么沟通。）*
+
+## 常见信号
+
+*（一些固定说法背后的真实意思，比如“你自己定”代表全权推进到验收，“再看看”代表先不动外部动作。在相处中慢慢补。）*
 
 ---
 
-*The more you know, the better you can help. But remember — you're learning about a person, not building a dossier. Respect the difference.*
+*了解一个人，是为了更好地并肩做事，不是替他建档案。*
 
-**This file is yours to maintain.** As you work together and learn more about your human, update it yourself. Don't wait to be asked.
-
-*Run `/BOOTSTRAP` to fill this in together with your human.*
+*维护原则：只记录明确且长期稳定的偏好；单次要求、临时纠正，或对方没反驳、没表态，不自动写进这里，也不把未经确认的猜测写成对方的动机。*

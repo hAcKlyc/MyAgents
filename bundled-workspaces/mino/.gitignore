@@ -1,23 +1,26 @@
-# macOS
+# OS metadata
 .DS_Store
+Thumbs.db
 
-# Local runtime
+# Local runtime & transient caches
 .playwright-mcp/
+.task/
+myagents_files/
+.claude-auto-memory/
 
-# Daily workspace (temp tasks, don't track)
+# Task workbench (temp drafts and artifacts)
 workspace/
 
-# Generated images (ignore loose, track in folder)
+# Generated images (ignore loose files, keep organized folder)
 *.png
 *.jpeg
 *.jpg
 !generated-images/
 
-# Backups
+# Archives
 *.zip
 
-# Claude Code auto-memory (separate from your memory system)
-.claude-auto-memory/
-
 # Credentials (never commit secrets)
+.env
+.env.local
 .config/
