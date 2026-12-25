@@ -225,6 +225,7 @@ interface GlobalSidebarProps {
   onOpenCapabilities: (section?: CapabilitySection) => void;
   onOpenSettings: (section?: 'agent') => void;
   onOpenBugReport: () => void;
+  onReplayGuide?: () => void;
   onOpenPrimarySession?: (project: Project) => void | Promise<void>;
   onOpenWorkspace: (
     project: Project,
@@ -523,6 +524,7 @@ export default memo(function GlobalSidebar({
   onOpenCapabilities,
   onOpenSettings,
   onOpenBugReport,
+  onReplayGuide,
   onOpenPrimarySession,
   onOpenWorkspace,
   onOpenSession,
@@ -1624,6 +1626,7 @@ export default memo(function GlobalSidebar({
               open={showFeedback}
               onClose={() => setShowFeedback(false)}
               onOpenBugReport={() => { setShowFeedback(false); onOpenBugReport(); }}
+              onReplayGuide={onReplayGuide}
               triggerRef={feedbackTriggerRef}
             />
           </div>

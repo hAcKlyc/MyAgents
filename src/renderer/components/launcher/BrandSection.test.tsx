@@ -363,6 +363,22 @@ describe('BrandSection', () => {
     expect(onGoToSettings).toHaveBeenCalledTimes(1);
   });
 
+  it('offers the runtime picker for an unconfigured default workspace only in chat mode', () => {
+    taskCenterMock.available = true;
+    const onChooseRuntime = vi.fn();
+    const { onGoToSettings } = renderBrandSection({ onChooseRuntime });
+    fireEvent.click(screen.getByRole('button', { name: '选择运行环境' }));
+    expect(onChooseRuntime).toHaveBeenCalledOnce();
+    expect(onGoToSettings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'record mode' }));
+    expect(screen.queryByText('选择运行环境')).toBeNull();
+  });
+
+  it('does not ask CLI users for provider credentials', () => {
+    renderBrandSection({ usesExternalRuntimeControls: true, activeRuntime: 'codex' });
+    expect(screen.queryByText(/配置模型供应商/)).toBeNull();
+  });
+
   it('opens the Goal preset from the launcher slash action', () => {
     renderBrandSection();
 

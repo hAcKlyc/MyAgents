@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 export interface RendererAttachment {
   rendererId: string | null;
   replacement: boolean;
+  freshProfile?: boolean;
   previousTabOwners: { sessionId: string; tabId: string }[];
 }
 

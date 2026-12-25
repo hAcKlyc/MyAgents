@@ -1143,6 +1143,8 @@ export interface AppConfig {
   // Path to the default workspace shown on Launcher
   defaultWorkspacePath?: string;
   defaultWorkspaceProjectId?: string;
+  /** Set only for a positively identified new desktop profile. Missing on upgrades. */
+  firstRunGuidePending?: boolean;
 
   // ===== Launcher Last-Used Settings =====
   // Persisted on send from Launcher, restored on next app launch

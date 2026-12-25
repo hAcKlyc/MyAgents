@@ -35,7 +35,11 @@ function sameBindingForVisibleProjection(previous: BuiltinTabSlotProps, next: Bu
     return previous.bindings.chat.sessionNotificationBadgeCounts === next.bindings.chat.sessionNotificationBadgeCounts;
   }
   if (next.tab.view === 'launcher') {
+    const before = previous.bindings.launcher.guideRequest;
+    const after = next.bindings.launcher.guideRequest;
     return (
+      (before?.tabId === next.tab.id ? before : undefined) ===
+        (after?.tabId === next.tab.id ? after : undefined) &&
       previous.bindings.launcher.isStarting(next.tab.id) === next.bindings.launcher.isStarting(next.tab.id) &&
       previous.bindings.launcher.startError(next.tab.id) === next.bindings.launcher.startError(next.tab.id)
     );

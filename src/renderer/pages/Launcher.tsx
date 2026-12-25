@@ -12,7 +12,7 @@ import { resolveAntigravityModelSelection } from '../../shared/antigravityModelC
  * live in the App Shell sidebar; this page owns only launch composition.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { perfMark } from '@/utils/perfMark';
@@ -94,8 +94,13 @@ import {
 import type { InitialMessage, LaunchSessionBirthHint } from '@/types/tab';
 import { speechModelPackStatus } from '@/api/recording';
 import type { RecordingSourceSelection } from '../../shared/types/record';
+import { supportsGuide, type GuideRequest } from '@/features/launcher/onboarding/useStartupGuide';
+
+const OnboardingDialog = lazy(() => import('@/features/launcher/onboarding/OnboardingDialog'));
 
 interface LauncherProps {
+  guideRequest?: GuideRequest;
+  openGuideSettings?: (section: 'providers' | 'general') => Promise<boolean>;
   onLaunchProject: (
     project: Project,
     initialMessage?: InitialMessage,
@@ -117,6 +122,8 @@ interface LauncherProps {
 }
 
 export default function Launcher({
+  guideRequest,
+  openGuideSettings,
   onLaunchProject,
   isStarting,
   startError: _startError,
@@ -250,6 +257,11 @@ export default function Launcher({
   const runtimeSelectorAvailable = isAgentRuntimeSelectorAvailable();
 
   const runtimeDetection = useRuntimeDetections();
+  const [choosingRuntime, setChoosingRuntime] = useState(false);
+  const guideOpen = isActive && (!!guideRequest || choosingRuntime);
+  useEffect(() => {
+    if (!isActive) setChoosingRuntime(false);
+  }, [isActive]);
   const runtimeDetections = runtimeDetection.detections;
   const systemCliUpdates = useSystemCliUpdates(runtimeDetections, runtimeDetection.detecting, runtimeDetection.retry);
 
@@ -286,6 +298,10 @@ export default function Launcher({
   runtimeConfigRef.current = selectedAgent?.runtimeConfig;
 
   const selectedRuntime = resolveAgentRuntimeSelection(selectedAgent, config.defaultIntegratedRuntime);
+  const defaultProjectId = config.defaultWorkspaceProjectId ??
+    resolveDefaultWorkspaceProject(visibleProjects, config.defaultWorkspacePath)?.id;
+  const canChooseRuntime = supportsGuide && openGuideSettings && selectedWorkspace?.id === defaultProjectId &&
+    !!selectedWorkspace?.agentId && selectedWorkspace.purpose !== 'team-ai' && selectedRuntime === 'builtin';
   const isExternalRuntime = selectedRuntime !== 'builtin' && selectedRuntime !== 'dsh';
   const projectDefaults = ordinaryProviderDefaults(selectedWorkspace);
   const workspaceProviderId = selectedAgent?.providerId ?? projectDefaults?.providerId ?? (isRuntimeBackedProviderId(config.defaultProviderId) ? undefined : config.defaultProviderId);
@@ -1089,6 +1105,18 @@ export default function Launcher({
       onCompositionStartCapture={onInteraction}
       onPasteCapture={onInteraction}
     >
+      {guideOpen && openGuideSettings && (
+        <Suspense fallback={null}>
+          <OnboardingDialog
+            welcome={!!guideRequest}
+            detection={runtimeDetection}
+            selectedProjectId={selectedWorkspace?.id}
+            onVisible={guideRequest?.onVisible}
+            onClose={() => { setChoosingRuntime(false); guideRequest?.close(); }}
+            openSettings={openGuideSettings}
+          />
+        </Suspense>
+      )}
       {recordingSourceDialog && (
         <RecordingSourceDialog
           mode={recordingSourceDialog.mode}
@@ -1157,6 +1185,8 @@ export default function Launcher({
           workspaceEnabledPlugins={launcherEnabledPlugins}
           onWorkspacePluginToggle={handleLauncherPluginToggle}
           onGoToSettings={handleGoToSettings}
+          onChooseRuntime={canChooseRuntime ? () => setChoosingRuntime(true) : undefined}
+          guideOpen={guideOpen}
           runtime={
             launcherRuntime !== 'builtin' ? launcherRuntime : undefined
           }

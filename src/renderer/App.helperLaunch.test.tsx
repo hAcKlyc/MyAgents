@@ -725,6 +725,7 @@ describe('App helper launch', () => {
       onNewTab: () => void;
       onOpenCapabilities: () => void;
       onOpenSettings: () => void;
+      onReplayGuide: () => void;
       onOpenRecords: () => void;
       onOpenTaskCenter: () => void;
       onOpenSpace: () => void;
@@ -739,6 +740,37 @@ describe('App helper launch', () => {
       onRenameSession: (sessionId: string, newTitle: string) => Promise<SessionMetadata | null>;
     };
   }
+
+  it('offers onboarding only to the untouched boot launcher and does not replay on new tabs', async () => {
+    mocks.tauriEnvironment = true;
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    try {
+      render(<App rendererAttachment={{ rendererId: 'first', replacement: false, freshProfile: true, previousTabOwners: [] }} />);
+      await waitFor(() => expect(mocks.launcherProps.at(-1)?.guideRequest).toBeDefined());
+      const request = mocks.launcherProps.at(-1)?.guideRequest as { onVisible(): void; close(): void };
+      act(() => { request.onVisible(); request.close(); });
+      expect(mocks.launcherProps.at(-1)?.guideRequest).toBeUndefined();
+      act(() => latestTabbarProps().onNewTab());
+      await waitFor(() => expect(latestTabbarProps().tabs).toHaveLength(2));
+      expect(mocks.launcherProps.at(-1)?.guideRequest).toBeUndefined();
+    } finally {
+      focus.mockRestore();
+    }
+  });
+
+  it('replays from help and targets providers on the existing settings tab', async () => {
+    render(<App />);
+    await act(async () => latestSidebarProps().onOpenSettings());
+    const [launcher, settings] = latestTabbarProps().tabs;
+    act(() => latestSidebarProps().onReplayGuide());
+    await waitFor(() => expect(mocks.launcherProps.at(-1)?.guideRequest).toBeDefined());
+    expect(latestTabbarProps().activeTabId).toBe(launcher.id);
+    const open = mocks.launcherProps.at(-1)?.openGuideSettings as (section: string) => Promise<boolean>;
+    await act(async () => { expect(await open('providers')).toBe(true); });
+    expect(latestTabbarProps().tabs).toHaveLength(2);
+    expect(latestTabbarProps().activeTabId).toBe(settings.id);
+    await waitFor(() => expect(mocks.settingsProps.at(-1)?.initialSection).toBe('providers'));
+  });
 
   it('keeps restart consent separate from a simultaneous tray exit and unlocks after cancel', async () => {
     mocks.readyVersion = '0.6.2';

@@ -142,6 +142,8 @@ interface BrandSectionProps {
   onWorkspacePluginToggle?: (pluginId: string, enabled: boolean) => void;
   // Navigation
   onGoToSettings?: () => void;
+  onChooseRuntime?: () => void;
+  guideOpen?: boolean;
   // Runtime (external runtimes adapt model/permission selectors)
   runtime?: RuntimeType;
   usesExternalRuntimeControls?: boolean;
@@ -213,6 +215,8 @@ export default memo(function BrandSection({
   workspaceEnabledPlugins,
   onWorkspacePluginToggle,
   onGoToSettings,
+  onChooseRuntime,
+  guideOpen,
   runtime,
   usesExternalRuntimeControls,
   runtimeModels,
@@ -351,7 +355,7 @@ export default memo(function BrandSection({
   const inputRef = useRef<SimpleChatInputHandle>(null);
   const thoughtInputRef = useRef<ThoughtInputHandle>(null);
   const inputDropZoneRef = useRef<HTMLDivElement>(null);
-  const chatInputActive = isActive && mode === 'chat';
+  const chatInputActive = isActive && !guideOpen && mode === 'chat';
 
   const handleDroppedFiles = useCallback((files: File[]) => {
     onFilesDropped?.();
@@ -429,12 +433,13 @@ export default memo(function BrandSection({
   // Running in an effect keeps it out of the click-handler frame — no
   // touchpad-tap race.
   useEffect(() => {
+    if (!isActive || guideOpen) return;
     if (mode === 'record') {
       thoughtInputRef.current?.focus();
     } else {
       inputRef.current?.focus();
     }
-  }, [mode]);
+  }, [mode, guideOpen, isActive]);
 
   // Keep free text, but never transfer quotes, uploads or their schedule
   // to another destination. Two workspaces can share a directory.
@@ -646,15 +651,15 @@ export default memo(function BrandSection({
     );
   }, [providers, apiKeys, providerVerifyStatus]);
 
-  const providerSettingsPrompt = !hasAnyProvider ? (
+  const providerSettingsPrompt = !hasAnyProvider && !usesExternalRuntimeControls && activeRuntime !== 'managed-codex' ? (
     <p className="text-center text-sm text-[var(--ink-muted)]">
-      {t('brand.providerPrompt.prefix')}
+      {!onChooseRuntime && t('brand.providerPrompt.prefix')}
       <button
         type="button"
-        onClick={() => onGoToSettings?.()}
+        onClick={onChooseRuntime ?? onGoToSettings}
         className="ml-1 rounded-md px-1 py-0.5 text-[var(--accent-warm)] transition-colors hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent-warm-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-warm-muted)]"
       >
-        {t('brand.providerPrompt.configure')}
+        {onChooseRuntime ? t('guide.title') : t('brand.providerPrompt.configure')}
       </button>
     </p>
   ) : null;
@@ -807,7 +812,6 @@ export default memo(function BrandSection({
                 onOpenRecords={openRecords}
                 onOpenRecord={onOpenRecord}
               />
-              {providerSettingsPrompt}
             </div>
           )}
           {/* PRD 0.2.7 Phase F: launcher-only chip row that surfaces

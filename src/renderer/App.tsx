@@ -69,6 +69,7 @@ import { useUpdater } from '@/hooks/useUpdater';
 import { useTrayEvents } from '@/hooks/useTrayEvents';
 import { useHelperAgentModelDefaults } from '@/hooks/useHelperAgentModelDefaults';
 import { useConfig } from '@/hooks/useConfig';
+import { supportsGuide, useStartupGuide } from '@/features/launcher/onboarding/useStartupGuide';
 import { useSpaceBuildCapability } from '@/hooks/useSpaceBuildCapability';
 import { useTabSwipeGesture } from '@/hooks/useTabSwipeGesture';
 import { actions as taskCenterActions, getSnapshot as getTaskCenterSnapshot, isSessionDeleted } from '@/hooks/taskCenterStore';
@@ -3421,7 +3422,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     async (initialSection?: string, providerId?: string) => {
       // Track settings_open event (default landing section is 'providers')
       track('settings_open', { section: initialSection ?? 'providers' });
-      tabWorkspaceController.open('settings', {
+      const result = tabWorkspaceController.open('settings', {
         title: t('tabs.settings'),
         navigationIntent: {
           generation: tabWorkspaceController.nextIntentGeneration(),
@@ -3429,6 +3430,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           providerId,
         },
       });
+      return result.kind !== 'rejected';
     },
     [t, tabWorkspaceController],
   );
@@ -4054,6 +4056,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     [tabWorkspaceController],
   );
 
+  const [startupRoute, setStartupRoute] = useState<'waiting' | 'clear' | 'routed'>('waiting');
   useEffect(() => {
     if (!isTauriEnvironment()) return;
     const ac = new AbortController();
@@ -4063,9 +4066,13 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           'cmd_take_pending_app_route',
         );
         if (pending && !ac.signal.aborted) {
+          setStartupRoute('routed');
           handleOpenAppRoute(pending.route, pending.generation);
+        } else if (!ac.signal.aborted) {
+          setStartupRoute(current => current === 'waiting' ? 'clear' : current);
         }
       } catch (error) {
+        if (!ac.signal.aborted) setStartupRoute('routed');
         console.warn('[AppRoute] Failed to consume native route:', error);
       }
     };
@@ -4926,8 +4933,28 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   ]);
 
   useEffect(() => startAgentNetworkStore(), []);
+  const { request: guideRequest, replay: replayGuide } = useStartupGuide({
+    attachment: rendererAttachment,
+    activeTabId,
+    eligible: !tabPersistenceReady || startupRoute === 'waiting' ? null :
+      startupRoute === 'clear' && !restorePillCount && tabs.length === 1 &&
+      activeTab?.view === 'launcher' && !!activeTab.replaceOnRestore &&
+      activeTab.id === initialWorkspace.activeTabId,
+    blocked: !!(pendingUpdateOnStartup || updatePreparing || releaseTrigger || showBugReport || newAgentPanelOpen),
+    visible: windowPresentation.surfaceAvailable,
+  });
+  const handleReplayGuide = useCallback(() => {
+    if (activeTab?.view === 'launcher') {
+      replayGuide(activeTab.id);
+      return;
+    }
+    const result = tabWorkspaceController.open('launcher', { reuseExisting: true });
+    if (result.kind !== 'rejected') replayGuide(result.tab.id);
+  }, [activeTab, replayGuide, tabWorkspaceController]);
   const launcherBinding = useMemo<BuiltinTabBindings['launcher']>(
     () => ({
+      guideRequest,
+      openGuideSettings: handleOpenSettings,
       isStarting: (tabId) => loadingTabs[tabId] ?? false,
       startError: (tabId) => tabErrors[tabId] ?? null,
       onInteraction: (tabId) => {
@@ -4943,6 +4970,8 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       onOpenNewAgentPanel: () => setNewAgentPanelOpen(true),
     }),
     [
+      guideRequest,
+      handleOpenSettings,
       handleLaunchProject,
       handleLauncherWorkspaceSelectionChange,
       tabWorkspaceController,
@@ -5159,6 +5188,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             onOpenCapabilities={handleOpenCapabilities}
             onOpenSettings={handleOpenSettings}
             onOpenBugReport={handleOpenBugReport}
+            onReplayGuide={supportsGuide ? handleReplayGuide : undefined}
             onOpenPrimarySession={handleOpenPrimarySession}
             onOpenWorkspace={handleOpenWorkspaceFromSidebar}
             onOpenSession={handleOpenSidebarSession}

@@ -1,4 +1,50 @@
 {
+  "guide": {
+    "welcome": "Welcome to MyAgents",
+    "intro": "I’m Mino, your AI assistant on this computer.",
+    "files": {
+      "title": "Turn files into reports",
+      "body": "Bring interviews and spreadsheets together in a research report."
+    },
+    "reports": {
+      "title": "Keep track of progress",
+      "body": "Get a Friday summary of what changed and what needs your decision."
+    },
+    "mobile": {
+      "title": "Pick up on your phone",
+      "body": "Connect WeChat or Feishu to continue working away from your desk."
+    },
+    "next": "Next",
+    "skip": "Skip",
+    "close": "Close",
+    "back": "Back",
+    "cancel": "Cancel",
+    "replay": "Replay welcome tour",
+    "title": "Choose a runtime",
+    "targetTitle": "Choose a runtime for your default workspace “{{name}}”",
+    "builtin": "Built in",
+    "configure": "Add an API key or sign in with an existing subscription",
+    "local": "On this computer",
+    "scanning": "Checking",
+    "detecting": "Checking…",
+    "found": "Detected",
+    "missing": "Not detected",
+    "incompatible": "Incompatible version",
+    "rescan": "Check again",
+    "timeout": "Check timed out",
+    "failed": "Check failed",
+    "retry": "Retry",
+    "choose": "Choose a runtime",
+    "settings": "Open model providers",
+    "start": "Start with {{name}}",
+    "saving": "Saving…",
+    "preparing": "Preparing workspace…",
+    "workspaceSettings": "Set default workspace",
+    "changed": "The default workspace or its settings changed. Please confirm again.",
+    "lost": "Your previous choice is unavailable. Choose another runtime.",
+    "saveFailed": "Couldn’t save the runtime. Try again.",
+    "openFailed": "Couldn’t open settings. Close a tab and try again."
+  },
   "brand": {
     "providerPrompt": {
       "prefix": "✨ One step to start your AI journey —",

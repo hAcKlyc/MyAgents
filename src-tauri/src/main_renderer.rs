@@ -21,6 +21,7 @@ pub struct TabOwnerBinding {
 pub struct RendererAttachment {
     renderer_id: String,
     replacement: bool,
+    fresh_profile: bool,
     previous_tab_owners: Vec<TabOwnerBinding>,
 }
 
@@ -32,9 +33,38 @@ struct AttachedRenderer {
 #[derive(Default)]
 pub struct MainRendererState {
     attachment: Mutex<Option<AttachedRenderer>>,
+    fresh_profile: bool,
+}
+
+// Capture this before startup creates the device identity, migrates config or
+// repairs Mino. Missing individual files and unreadable profiles are not new.
+fn is_fresh_profile(root: &std::path::Path) -> bool {
+    [
+        "config.json",
+        "config.json.bak",
+        "projects.json",
+        "projects.json.bak",
+        "projects",
+        "sessions",
+        "device_id",
+    ]
+    .iter()
+    .all(|entry| {
+        matches!(std::fs::symlink_metadata(root.join(entry)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    })
 }
 
 impl MainRendererState {
+    pub fn at_startup() -> Self {
+        Self {
+            fresh_profile: crate::app_dirs::myagents_data_dir()
+                .as_deref()
+                .is_some_and(is_fresh_profile),
+            ..Self::default()
+        }
+    }
+
     async fn attach<R: tauri::Runtime>(
         &self,
         renderer_id: String,
@@ -68,6 +98,7 @@ impl MainRendererState {
         let receipt = RendererAttachment {
             renderer_id,
             replacement,
+            fresh_profile: self.fresh_profile && !replacement,
             previous_tab_owners,
         };
         *current = Some(AttachedRenderer {
@@ -146,6 +177,27 @@ mod tests {
     use super::*;
     use crate::sidecar::{create_sidecar_manager, SidecarOwner};
     use tauri::Manager;
+
+    #[test]
+    fn only_a_clean_profile_is_eligible_for_the_first_run_guide() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        assert!(is_fresh_profile(&root));
+        std::fs::create_dir(&root).unwrap();
+        for name in [
+            "device_id",
+            "config.json",
+            "config.json.bak",
+            "projects.json",
+        ] {
+            let file = root.join(name);
+            std::fs::write(&file, "invalid").unwrap();
+            assert!(!is_fresh_profile(&root));
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::create_dir(root.join("sessions")).unwrap();
+        assert!(!is_fresh_profile(&root));
+    }
 
     #[test]
     fn main_renderer_can_attach_after_browser_child_is_added() {
@@ -258,7 +310,10 @@ mod tests {
 
     #[tokio::test]
     async fn replacement_keeps_exact_tab_owners_and_repeat_attach_is_idempotent() {
-        let state = MainRendererState::default();
+        let state = MainRendererState {
+            fresh_profile: true,
+            ..MainRendererState::default()
+        };
         let manager = create_sidecar_manager();
         let sse = SseProxyState::default();
         let browsers = BrowserManager::new();
@@ -268,6 +323,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!cold.replacement);
+        assert!(cold.fresh_profile);
         {
             let mut manager = manager.lock().unwrap();
             manager.insert_test_ready_frontend_sidecar(
@@ -287,6 +343,7 @@ mod tests {
             .await
             .unwrap();
         assert!(recovered.replacement);
+        assert!(!recovered.fresh_profile);
         assert_eq!(
             recovered.previous_tab_owners,
             vec![

@@ -13,7 +13,7 @@ import { useTranslation } from 'react-i18next';
 
 import { Popover } from '@/components/ui/Popover';
 import Tip from '@/components/Tip';
-import { RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
+import { isDetectedRuntimeReady, RUNTIME_PRESENTATION, type RuntimeOption } from '@/components/runtimePresentation';
 import RuntimeIcon from '@/components/RuntimeIcon';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import type { SystemCli, SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
@@ -214,7 +214,7 @@ export default memo(function RuntimeSelector({
           const detection = isManaged ? undefined : detections[type];
           const reason = optionDisabledReason?.(type);
           const ready = isManaged ? managed.selectable : type === 'builtin'
-            || !!(detection?.installed && detection.reason !== 'protocol-mismatch');
+            || isDetectedRuntimeReady(detection);
           const available = !reason && (ready || allowUnavailable);
           const selected = isNewChat ? undefined : !follow?.selected && type === value;
           const name = RUNTIME_PRESENTATION[type].name;

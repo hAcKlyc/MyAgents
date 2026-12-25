@@ -305,6 +305,7 @@ pub fn run() {
     // instance is launched (which would kill the running app's sidecar processes).
     // The single-instance plugin exits the second process before .setup() is called.
 
+    let main_renderer_state = main_renderer::MainRendererState::at_startup();
     // Create managed sidecar state (now supports multiple instances)
     let sidecar_state = create_sidecar_state(app_dirs::global_sidecar_port_file());
     let agent_network_state = agent_network::registry::NetworkRegistry::new();
@@ -447,7 +448,7 @@ pub fn run() {
         .manage(sidecar_state)
         .manage(agent_network_state)
         .manage(sse_proxy_state)
-        .manage(main_renderer::MainRendererState::default())
+        .manage(main_renderer_state)
         .manage(proxy_spill_state)
         .manage(im_bot_state)
         .manage(agent_state)

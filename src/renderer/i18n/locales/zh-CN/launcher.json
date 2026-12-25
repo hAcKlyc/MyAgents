@@ -1,4 +1,50 @@
 {
+  "guide": {
+    "welcome": "欢迎使用 MyAgents",
+    "intro": "我是 Mino，你在这台电脑上的 AI 助理。",
+    "files": {
+      "title": "整理文件，写出报告",
+      "body": "读完文件夹里的访谈和表格，整理出一份调研报告。"
+    },
+    "reports": {
+      "title": "按时跟进，主动汇报",
+      "body": "每周五汇总项目进展，列出还需要你拍板的事。"
+    },
+    "mobile": {
+      "title": "换到手机，接着聊",
+      "body": "绑定微信或飞书私聊，出门后也能继续安排工作。"
+    },
+    "next": "下一步",
+    "skip": "跳过",
+    "close": "关闭",
+    "back": "上一步",
+    "cancel": "取消",
+    "replay": "重新查看欢迎引导",
+    "title": "选择运行环境",
+    "targetTitle": "为默认工作区「{{name}}」选择运行环境",
+    "builtin": "内置的",
+    "configure": "配置 API Key 或登录已有订阅账号",
+    "local": "本机的 Runtime",
+    "scanning": "正在检测",
+    "detecting": "检测中…",
+    "found": "已检测到",
+    "missing": "未检测到",
+    "incompatible": "版本不兼容",
+    "rescan": "重新检测",
+    "timeout": "检测超时",
+    "failed": "检测失败",
+    "retry": "重试",
+    "choose": "请选择运行环境",
+    "settings": "打开模型供应商设置",
+    "start": "使用 {{name}} 开始",
+    "saving": "正在保存…",
+    "preparing": "正在准备工作区…",
+    "workspaceSettings": "设置默认工作区",
+    "changed": "默认工作区或其配置已变化，请重新确认。",
+    "lost": "原选择已不可用，请重新选择运行环境。",
+    "saveFailed": "保存失败，请重试。",
+    "openFailed": "无法打开设置，请关闭部分标签页后重试。"
+  },
   "brand": {
     "providerPrompt": {
       "prefix": "✨ 只需一步，即刻开启 AI 之旅 —",
