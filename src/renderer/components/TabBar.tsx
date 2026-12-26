@@ -270,7 +270,7 @@ export default memo(function TabBar({
 
           <div
             ref={scrollContainerRef}
-            className="flex min-w-0 items-center overflow-x-auto scrollbar-none"
+            className="flex min-w-0 items-center overflow-x-auto py-1 scrollbar-none"
             style={{
               gap: TAB_BAR_GAP_PX,
               scrollbarWidth: 'none',
