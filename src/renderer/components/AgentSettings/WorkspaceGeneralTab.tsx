@@ -4,6 +4,7 @@ import { useWorkspaceSettingsTarget } from './useWorkspaceSettingsTarget';
 import { useToast } from '@/components/Toast';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
+import { isProjectActiveForUser } from '@/config/types';
 import { setProactiveAgentEnabled, reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
 import WorkspaceDirectories from './WorkspaceDirectories';
 import AgentImSyncPrompt from './AgentImSyncPrompt';
@@ -18,6 +19,8 @@ import AgentTasksSection from './sections/AgentTasksSection';
 import { CapabilitiesIcon, FolderIcon, TeamIcon } from '@/components/icons';
 import type { ChannelType } from '../../../shared/types/agent';
 import AgentIdentityConflicts from './AgentIdentityConflicts';
+import { CUSTOM_EVENTS } from '../../../shared/constants';
+import type { TeamAiOpenRequest } from '@/features/team-ai/tabContract';
 
 const workspaceModes = [
   { mode: 'standard', Icon: FolderIcon },
@@ -165,6 +168,11 @@ export default function WorkspaceGeneralTab({
         {agent && (
           <section key={agent.id} className="space-y-4">
             <AgentChannelsSection agent={agent} status={status} statusLoading={loading} showBindings={mode === 'personal-proactive'} onAgentChanged={handleAgentChanged}
+              onOpenTeamAi={mode === 'team-ai' && isProjectActiveForUser(project) ? filter => {
+                const detail: TeamAiOpenRequest = { projectId: project.id, filter };
+                window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_TEAM_AI, { detail }));
+                if (detail.opened) onLeaveSettings?.();
+              } : undefined}
               initialAddPlatform={initialAddChannelPlatform} onInitialAddPlatformConsumed={onInitialAddChannelPlatformConsumed} />
             {mode === 'personal-proactive' && (
               <PrimaryImBindingsSection agent={agent} onAgentChanged={handleAgentChanged} />

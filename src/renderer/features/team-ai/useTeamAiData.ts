@@ -5,9 +5,23 @@ import type { TeamChannel, TeamSessionState } from '@/../shared/teamAi';
 import { teamChannels, teamStates } from './client';
 import { observationTargets, unobserved } from './model';
 
+// A request may still be in flight when Settings takes over from the page
+// or hands it back. Wait for it, then read afresh after any intervening write.
+const channelReads = new Map<string, ReturnType<typeof teamChannels>>();
+function readChannels(agentId: string) {
+  const previous = channelReads.get(agentId);
+  const start = () => teamChannels(agentId);
+  const read = (previous ? previous.then(start, start) : start()).finally(() => {
+    if (channelReads.get(agentId) === read) channelReads.delete(agentId);
+  });
+  channelReads.set(agentId, read);
+  return read;
+}
+
 /** One read owner per Agent workspace. Notifications coalesce into a trailing
- * read; they never invalidate a slow, otherwise valid snapshot. */
-export function useTeamAiData(agentId: string | undefined, path: string | undefined, isActive: boolean) {
+ * read; they never invalidate a slow, otherwise valid snapshot. Settings
+ * passes null for a membership-only read, without history or state probes. */
+export function useTeamAiData(agentId: string | undefined, path: string | null | undefined, isActive: boolean) {
   const [channels, setChannels] = useState<TeamChannel[]>([]);
   const [sessions, setSessions] = useState<SessionMetadata[]>([]);
   const [states, setStates] = useState<TeamSessionState[]>([]);
@@ -37,7 +51,7 @@ export function useTeamAiData(agentId: string | undefined, path: string | undefi
     let observation = 0;
     setChannels([]); setSessions([]); setStates([]); setLoaded(false); setError(null);
     const read = (): Promise<void> => {
-      if (disposed || !agentId || !path) return Promise.resolve();
+      if (disposed || !agentId || (path !== null && !path)) return Promise.resolve();
       if (running) {
         queued ??= running.then(() => { queued = null; return read(); });
         return queued;
@@ -46,18 +60,18 @@ export function useTeamAiData(agentId: string | undefined, path: string | undefi
         const revision = writeRevision.current;
         // Membership does not wait for Session metadata (nor for state probes).
         const [membership, metadata] = await Promise.allSettled([
-          teamChannels(agentId).then(result => {
+          readChannels(agentId).then(result => {
             if (!disposed && revision === writeRevision.current) { setChannels(result.channels); setLoaded(true); }
             return result.channels;
           }),
-          getSessions(path).then(result => { if (!disposed) setSessions(result); return result; }),
+          path === null ? [] : getSessions(path).then(result => { if (!disposed) setSessions(result); return result; }),
         ]);
         if (disposed) return;
         setLoaded(true);
         const failures = [membership, metadata].flatMap(result => result.status === 'rejected'
           ? [result.reason instanceof Error ? result.reason.message : String(result.reason)] : []);
         setError(failures.length ? failures.join('\n') : null);
-        if (membership.status === 'fulfilled' && metadata.status === 'fulfilled') {
+        if (path !== null && membership.status === 'fulfilled' && metadata.status === 'fulfilled') {
           const targets = observationTargets(membership.value, metadata.value);
           const version = ++observation;
           void teamStates(agentId, targets).then(result => {
@@ -78,6 +92,7 @@ export function useTeamAiData(agentId: string | undefined, path: string | undefi
     const controller = new AbortController();
     const update = () => { void refresh(); };
     for (const event of ['agent:status-changed', 'session:metadata-changed', 'im:bot-config-changed', 'im:user-bound', 'im:group-permission-changed']) {
+      if (path === null && event === 'session:metadata-changed') continue;
       void listenWithCleanup(event, update, controller.signal)
         .catch(failure => console.warn('[team-ai] listener unavailable', failure));
     }

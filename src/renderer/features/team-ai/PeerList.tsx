@@ -1,10 +1,11 @@
 import { useTranslation } from 'react-i18next';
-import { AlertIcon, PlusIcon } from '@/components/icons';
+import { AlertIcon, CloseIcon, PlusIcon } from '@/components/icons';
+import CustomSelect from '@/components/CustomSelect';
 import { GROUP_AVATAR_IMAGES } from '@/assets/team-avatars';
 import { ChannelPlatformIcon, getChannelPlatformLabel } from '@/components/AgentSettings/channelPlatform';
 import { formatPastRelativeTime } from '@/i18n/format';
 import type { TeamChannel, TeamPeer } from '@/../shared/teamAi';
-import { channelOffline, hasPeerName, isBusyActivity, peerLabel, peerRowKey, type PeerRow } from './model';
+import { channelOffline, hasPeerName, isBusyActivity, peerFilterKinds, peerLabel, peerRowKey, type PeerRow, type TeamPeerFilter } from './model';
 import { PEER_AVATAR_PALETTE } from './peerAvatarPalette';
 
 export function PeerAvatar({ peer, platform, size = 32 }: { peer: Pick<TeamPeer, 'name' | 'sourceId' | 'sourceType'>; platform?: string; size?: number }) {
@@ -67,9 +68,11 @@ export function OfflineTag({ channel }: { channel: TeamChannel }) {
   return <span className={`inline-flex h-[18px] shrink-0 items-center rounded-full px-1.5 text-xs ${tone}`}>{t(`teamAi.${off}`)}</span>;
 }
 
-export function PeerList({ rows, channels, selectedKey, onSelect, onRetry, onOpenChannel, onAddChannel }: {
+export function PeerList({ rows, channels, filter, onFilter, selectedKey, onSelect, onRetry, onOpenChannel, onAddChannel }: {
   rows: PeerRow[];
   channels: TeamChannel[];
+  filter?: TeamPeerFilter;
+  onFilter: (filter?: TeamPeerFilter) => void;
   selectedKey: string | null;
   onSelect: (row: PeerRow) => void;
   onRetry: () => void;
@@ -77,6 +80,7 @@ export function PeerList({ rows, channels, selectedKey, onSelect, onRetry, onOpe
   onAddChannel: () => void;
 }) {
   const { t } = useTranslation('app');
+  const scopedChannel = channels.find(channel => channel.channelId === filter?.channelId);
   const select = (index: number) => {
     const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
     if (!row) return;
@@ -117,10 +121,34 @@ export function PeerList({ rows, channels, selectedKey, onSelect, onRetry, onOpe
         ))}
         </div>
       </section>
-      <div className={`${heading} mt-2 px-5`}>
+      <div className={`${heading} mt-2 shrink-0 px-5`}>
         <span>{t('teamAi.peerList')}</span>
         {rows.length > 0 && <span className="font-normal text-[var(--ink-subtle)]">{rows.length}</span>}
+        <CustomSelect
+          ariaLabel={t('teamAi.filters.label')} compact className="ml-auto max-w-[60%]" popoverMinWidth={152}
+          value={filter?.kind ?? 'all'}
+          options={peerFilterKinds.map(kind => ({ value: kind, label: t(`teamAi.filters.${kind}`) }))}
+          onChange={value => {
+            const kind = peerFilterKinds.find(k => k === value);
+            if (kind) onFilter(kind === 'all' && !filter?.channelId ? undefined : { channelId: filter?.channelId, kind });
+          }}
+        />
       </div>
+      {filter?.channelId && (
+        <div className="mx-5 mb-1 flex items-center gap-2 text-xs">
+          <button
+            type="button" aria-label={t('teamAi.filters.removeChannel')}
+            className="flex min-w-0 items-center gap-1 rounded-md bg-[var(--paper-inset)] px-2 py-1 text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]"
+            onClick={() => onFilter(filter.kind === 'all' ? undefined : { kind: filter.kind })}
+          >
+            <span className="truncate">{scopedChannel ? scopedChannel.name || getChannelPlatformLabel(scopedChannel.platform) : t('teamAi.filters.missing')}</span>
+            <CloseIcon className="size-3 shrink-0" />
+          </button>
+          <button type="button" className="ml-auto shrink-0 py-1 text-[var(--accent)] hover:underline" onClick={() => onFilter()}>
+            {t('teamAi.filters.clear')}
+          </button>
+        </div>
+      )}
       <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3" role="listbox" aria-label={t('teamAi.peerList')}>
         {rows.map((row, index) => {
           const key = peerRowKey(row.channel.channelId, row.peer.id);
@@ -165,7 +193,7 @@ export function PeerList({ rows, channels, selectedKey, onSelect, onRetry, onOpe
             </div>
           );
         })}
-        {rows.length === 0 && <p className="px-3 py-6 text-center text-sm text-[var(--ink-muted)]">{t('teamAi.noPeers')}</p>}
+        {rows.length === 0 && <p className="px-3 py-6 text-center text-sm text-[var(--ink-muted)]">{t(filter ? 'teamAi.filters.empty' : 'teamAi.noPeers')}</p>}
       </div>
     </nav>
   );

@@ -4,6 +4,25 @@
 import type { SessionMetadata } from '@/api/sessionClient';
 import type { TeamChannel, TeamPeer, TeamSessionState } from '@/../shared/teamAi';
 
+export const peerFilterKinds = ['all', 'group', 'private', 'custom', 'pending'] as const;
+export type PeerFilterKind = typeof peerFilterKinds[number];
+export interface TeamPeerFilter {
+  channelId?: string;
+  kind: PeerFilterKind;
+}
+
+/** Count chat identities, not historical Sessions. A pending group is an
+ * application, not yet a group in the workspace. Profiles are an overlay. */
+export function matchesPeer(peer: TeamPeer, kind: PeerFilterKind): boolean {
+  switch (kind) {
+    case 'all': return true;
+    case 'pending': return peer.sourceType === 'group' && peer.access === 'pending';
+    case 'group': return peer.sourceType === 'group' && peer.access !== 'pending';
+    case 'private': return peer.sourceType === 'private';
+    case 'custom': return peer.hasProfile;
+  }
+}
+
 /** What the operator needs to know about a Session right now. `dormant` = no
  *  process: not an error, the Channel starts it on the next message. `unknown`
  *  = the observation itself failed, which must not be shown as dormant. */

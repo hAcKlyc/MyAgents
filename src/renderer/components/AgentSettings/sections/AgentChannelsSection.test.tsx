@@ -5,6 +5,11 @@ import type { AgentConfig, ChannelType } from '../../../../shared/types/agent';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { dismissTopmost } from '@/utils/closeLayer';
 import AgentChannelsSection from './AgentChannelsSection';
+import { teamChannels } from '@/features/team-ai/client';
+import type { TeamChannel, TeamPeer } from '@/../shared/teamAi';
+
+vi.mock('@/features/team-ai/client', () => ({ teamChannels: vi.fn() }));
+vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn(async () => {}) }));
 
 vi.mock('@/components/OverlayBackdrop', () => ({
   default: ({ children, className }: { children: ReactNode; className?: string }) => (
@@ -165,6 +170,62 @@ describe('AgentChannelsSection overview', () => {
     expect(empty.querySelectorAll('img')).toHaveLength(3);
     fireEvent.click(screen.getByText('飞书'));
     expect(screen.getByText('platform-picker')).toBeInTheDocument();
+  });
+
+  it('keeps the Team AI entry next to Add and links each count to its exact Bot, not its platform', async () => {
+    const open = vi.fn();
+    const group: TeamPeer = {
+      id: 'g', sourceType: 'group', sourceId: 'g', name: 'private-name', sessionKey: 'key',
+      sessionId: 's', sessionIds: ['s', 'before'], hasProfile: true, access: 'approved',
+    };
+    const bot: TeamChannel = {
+      channelId: 'a', platform: 'telegram', name: 'Alpha', online: true, enabled: true, status: 'online',
+      peers: [group, { ...group, id: 'apply', access: 'pending', hasProfile: false }],
+    };
+    vi.mocked(teamChannels).mockResolvedValueOnce({ channels: [
+      { ...bot, channelId: 'b', name: 'Beta', peers: [{ ...group, sourceType: 'private', access: 'bound', hasProfile: false }] },
+      bot,
+    ] });
+    const target: AgentConfig = { ...agent, channels: [
+      { id: 'a', type: 'telegram', enabled: true, name: 'Alpha' },
+      { id: 'b', type: 'telegram', enabled: true, name: 'Beta' },
+    ] };
+    const { rerender } = render(<AgentChannelsSection agent={target} onOpenTeamAi={open} onAgentChanged={vi.fn()} />);
+    const entry = screen.getByRole('button', { name: '进入 Team AI' });
+    expect(entry.nextElementSibling).toHaveTextContent('添加渠道');
+    fireEvent.click(entry);
+    expect(open).toHaveBeenCalledWith();
+    expect(await screen.findByText('群聊 1')).toBeInTheDocument();
+    expect(screen.queryByText('private-name')).toBeNull();
+    expect(teamChannels).toHaveBeenCalledWith(agent.id);
+    for (const [text, channelId, kind] of [
+      ['群聊 1', 'a', 'group'], ['私聊 1', 'b', 'private'], ['专属配置 1', 'a', 'custom'], ['1 个群待授权', 'a', 'pending'],
+    ]) {
+      fireEvent.click(screen.getByText(text));
+      expect(open).toHaveBeenLastCalledWith({ channelId, kind });
+      expect(screen.queryByRole('dialog')).toBeNull();
+    }
+    expect(document.querySelector('button button')).toBeNull();
+    const details = screen.getByRole('button', { name: /Telegram.*Alpha/i });
+    expect(details).toHaveClass('after:absolute', 'after:inset-0', 'transform-none!');
+    fireEvent.click(details);
+    expect(screen.getByRole('dialog')).toHaveTextContent('detail-a');
+    rerender(<AgentChannelsSection agent={target} showBindings onAgentChanged={vi.fn()} />);
+    expect(screen.queryByText('进入 Team AI')).toBeNull();
+    expect(screen.queryByText('专属配置 1')).toBeNull();
+  });
+
+  it('does not fabricate zeros on channel read failure and retries without opening details', async () => {
+    const target: AgentConfig = { ...agent, channels: [{ id: 'a', type: 'telegram', enabled: false }] };
+    vi.mocked(teamChannels).mockRejectedValueOnce(new Error('unavailable')).mockResolvedValueOnce({ channels: [{
+      channelId: 'a', platform: 'telegram', name: null, enabled: false, online: false, status: 'stopped', peers: [],
+    }] });
+    render(<AgentChannelsSection agent={target} onOpenTeamAi={vi.fn()} onAgentChanged={vi.fn()} />);
+    const retry = await screen.findByRole('button', { name: /读取失败/ });
+    expect(screen.queryByText('群聊 0')).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByText('群聊 0')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).toBeNull();
   });
 
   it('exposes a single detail link for each channel regardless of its connection or enabled state', () => {

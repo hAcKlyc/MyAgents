@@ -2398,6 +2398,7 @@ function WorkspaceRow({
   const { t: tLauncher } = useTranslation('launcher');
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLButtonElement | null>(null);
+  const isTeam = project.purpose === 'team-ai';
   const displayName = project.displayName || project.name;
   const activityTime = primaryActivity(primary);
   const summary = (
@@ -2438,17 +2439,25 @@ function WorkspaceRow({
       {hasUnread && <span className="absolute left-1 top-1.5 pointer-events-none"><TabActivityIndicator hasUnread /></span>}
       {personal ? (
         <>
-          <button
-            type="button"
-            aria-label={tLauncher('workspaceCard.toggleSessions', { name: displayName })}
-            aria-expanded={expanded}
-            onClick={onToggle}
-            className="group/disclosure flex h-full w-12 shrink-0 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
-          >
-            <SidebarDisclosureSlot expanded={expanded} group="workspace" large>
-              <WorkspaceIcon icon={project.icon} size={30} />
-            </SidebarDisclosureSlot>
-          </button>
+          <Tip label={t('tabs.teamAi')} position={actionTipPosition} disabled={!isTeam || menuOpen} className="h-full shrink-0">
+            <button
+              type="button"
+              aria-label={tLauncher('workspaceCard.toggleSessions', { name: displayName })}
+              aria-description={isTeam ? t('tabs.teamAi') : undefined}
+              aria-expanded={expanded}
+              onClick={onToggle}
+              className="group/disclosure relative flex h-full w-12 shrink-0 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+            >
+              <SidebarDisclosureSlot expanded={expanded} group="workspace" large>
+                <WorkspaceIcon icon={project.icon} size={30} />
+              </SidebarDisclosureSlot>
+              {isTeam && (
+                <span aria-hidden="true" className="pointer-events-none absolute right-1 bottom-2 flex size-4 items-center justify-center rounded-full bg-[var(--info)] text-[var(--on-info)] ring-2 ring-[var(--global-sidebar-bg)]">
+                  <AtIcon className="size-4" />
+                </span>
+              )}
+            </button>
+          </Tip>
           <button
             type="button"
             onClick={onOpenPrimary}

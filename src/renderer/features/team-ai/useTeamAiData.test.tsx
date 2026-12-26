@@ -25,6 +25,34 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); });
 
 describe('Team AI refresh ownership', () => {
+  it('hands an in-flight read to Settings without overlapping reads or reusing a pre-write result', async () => {
+    const old = deferred<{ channels: TeamChannel[] }>();
+    mocks.channels.mockReturnValueOnce(old.promise).mockResolvedValueOnce({ channels: [channel('updated')] });
+    const page = renderHook(() => useTeamAiData('team', '/work', true));
+    page.unmount();
+    const settings = renderHook(() => useTeamAiData('team', null, true));
+    await flush();
+    expect(mocks.channels).toHaveBeenCalledTimes(1);
+    await act(async () => { old.resolve({ channels: [channel('previous')] }); });
+    expect(mocks.channels).toHaveBeenCalledTimes(2);
+    expect(settings.result.current.channels[0].name).toBe('updated');
+  });
+
+  it('refreshes only membership in Agent settings, never Session metadata or process state', async () => {
+    const { result, rerender } = renderHook(({ active }) => useTeamAiData('team', null, active), { initialProps: { active: true } });
+    await flush();
+    expect(result.current.channels[0].channelId).toBe('initial');
+    expect(mocks.listeners.has('session:metadata-changed')).toBe(false);
+    mocks.channels.mockResolvedValue({ channels: [channel('reviewed')] });
+    await act(async () => { mocks.listeners.get('im:group-permission-changed')!(); });
+    expect(result.current.channels[0].channelId).toBe('reviewed');
+    rerender({ active: false });
+    await act(async () => { await vi.advanceTimersByTimeAsync(16000); });
+    expect(mocks.channels).toHaveBeenCalledTimes(2);
+    expect(mocks.sessions).not.toHaveBeenCalled();
+    expect(mocks.states).not.toHaveBeenCalled();
+  });
+
   it('does not let a read begun before successful review restore stale approval controls', async () => {
     const waiting = { ...channel('c'), peers: [{ id: 'group:g', sourceId: 'g', sourceType: 'group' as const, name: 'Group', sessionKey: null, sessionId: null, sessionIds: [], hasProfile: false, access: 'pending' as const }] };
     mocks.channels.mockResolvedValue({ channels: [waiting] });

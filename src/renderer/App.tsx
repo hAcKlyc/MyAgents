@@ -98,6 +98,8 @@ import {
   type BuiltinTabBindings,
 } from '@/tab-workspace/builtinComposition';
 import { useTabWorkspaceController } from '@/tab-workspace/useTabWorkspaceController';
+import type { TeamAiOpenRequest } from '@/features/team-ai/tabContract';
+import { canRetargetTeamAi } from '@/features/team-ai/tabModule';
 import {
   isRecordingSnapshotOlder,
   recordingSnapshotFromTab,
@@ -3861,6 +3863,23 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     });
   }, [handleOpenTaskCreate, tabWorkspaceController]);
 
+  useEffect(() => {
+    const open = (event: Event) => {
+      const request = (event as CustomEvent<TeamAiOpenRequest>).detail;
+      if (!request?.projectId) return;
+      if (!canRetargetTeamAi(tabWorkspaceController.getSnapshot(), canClose)) {
+        toastRef.current.warning(t('teamAi.closeDialogFirst'));
+        return;
+      }
+      const result = tabWorkspaceController.open('teamai', {
+        title: t('tabs.teamAi'), projectId: request.projectId, filter: request.filter,
+      });
+      request.opened = result.kind !== 'rejected';
+    };
+    window.addEventListener(CUSTOM_EVENTS.OPEN_TEAM_AI, open);
+    return () => window.removeEventListener(CUSTOM_EVENTS.OPEN_TEAM_AI, open);
+  }, [tabWorkspaceController, canClose, t]);
+
   // Listen for OPEN_TASK_CENTER custom event from child components
   useEffect(() => {
     const handler = (e: Event) => {
@@ -5147,7 +5166,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
       space: spaceBinding,
       agentnetwork: null,
       teamai: { onOpenPrimarySession: handleOpenPrimarySession, onCreate: () => { setNewAgentPurpose('team-ai'); setNewAgentPanelOpen(true); }, onOpenSession: handleOpenSidebarSession,
-        onSelectProject: (tabId, projectId) => tabWorkspaceController.update(tabId, 'teamai', tab => ({ ...tab, projectId })) },
+        onSelectProject: (tabId, projectId, filter) => tabWorkspaceController.update(tabId, 'teamai', tab => ({ ...tab, projectId, filter })) },
       record: recordBinding,
     }),
     [

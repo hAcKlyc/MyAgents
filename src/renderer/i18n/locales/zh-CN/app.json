@@ -1546,6 +1546,22 @@
     "removeConnectionMessage": "移除「{{name}}」会撤销本机在该网络的身份。重新加入需要新 key。本地 Agent 与会话保留。"
   },
   "teamAi": {
+    "openPanel": "进入 Team AI",
+    "closeDialogFirst": "请先回到 Team AI 标签页，处理已打开的面板后再试。",
+    "filters": {
+      "label": "筛选会话",
+      "all": "全部",
+      "private": "私聊",
+      "group": "群聊",
+      "custom": "专属配置",
+      "pending": "待授权",
+      "pendingCount": "{{count}} 个群待授权",
+      "view": "在 Team AI 中查看{{channel}}的{{category}}",
+      "removeChannel": "清除渠道筛选",
+      "clear": "查看全部",
+      "empty": "没有符合筛选条件的会话",
+      "missing": "渠道不可用"
+    },
     "access": {
       "pending": "待授权",
       "approved": "已允许",

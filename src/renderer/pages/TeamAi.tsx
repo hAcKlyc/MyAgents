@@ -1,14 +1,15 @@
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfigData } from '@/config/useConfigData';
 import { useConfigActions } from '@/config/useConfigActions';
-import { isProjectVisibleToUser, isProjectArchived, type Project } from '@/config/types';
+import { isProjectActiveForUser, type Project } from '@/config/types';
+import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
 import { startAndEnableAgentChannel } from '@/config/services/agentConfigService';
 import type { TeamAction, TeamActionResult } from '@/../shared/teamAi';
 import { teamAction, reviewTeamGroup } from '@/features/team-ai/client';
 import type { TeamAiBinding } from '@/features/team-ai/tabModule';
-import { buildPeerRows, peerRowKey, type PeerRow } from '@/features/team-ai/model';
+import { buildPeerRows, matchesPeer, peerRowKey, type PeerRow, type TeamPeerFilter } from '@/features/team-ai/model';
 import { useTeamAiData } from '@/features/team-ai/useTeamAiData';
 import { PeerList } from '@/features/team-ai/PeerList';
 import {
@@ -66,16 +67,18 @@ export default function TeamAi({
   onOpenSession,
   onOpenPrimarySession,
   projectId,
+  filter,
   onSelectProject,
 }: Omit<TeamAiBinding, 'onSelectProject'> & {
   isActive: boolean;
   projectId?: string;
-  onSelectProject: (id: string) => void;
+  filter?: TeamPeerFilter;
+  onSelectProject: (id: string, filter?: TeamPeerFilter) => void;
 }) {
   const { t } = useTranslation('app');
   const { projects, config } = useConfigData();
   const { patchProject, refreshConfig } = useConfigActions();
-  const visible = useMemo(() => projects.filter(p => isProjectVisibleToUser(p) && !isProjectArchived(p) && p.agentId), [projects]);
+  const visible = useMemo(() => projects.filter(p => isProjectActiveForUser(p) && p.agentId), [projects]);
   const teams = useMemo(() => visible.filter(p => p.purpose === 'team-ai'), [visible]);
   const candidates = useMemo(
     () => orderWorkspaceSelectorProjects(visible.filter(p => p.purpose !== 'team-ai'), config.defaultWorkspacePath),
@@ -86,7 +89,9 @@ export default function TeamAi({
   const agent = agentId ? getAgentById(config, agentId) : undefined;
   const path = project?.path;
 
-  const { channels, sessions, states, loaded, error, setError, refresh, reflectGroupReview } = useTeamAiData(agentId, path, isActive);
+  // Workspace settings can open from this page or from the global sidebar.
+  const covered = useSyncExternalStore(subscribeNavigationGuard, navigationDeferred);
+  const { channels, sessions, states, loaded, error, setError, refresh, reflectGroupReview } = useTeamAiData(agentId, path, isActive && !covered);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
   const [pending, setPending] = useState<TeamPending | null>(null);
@@ -111,8 +116,23 @@ export default function TeamAi({
 
   useEffect(() => () => clearTimeout(noteTimer.current), []);
 
-  const rows = useMemo(() => buildPeerRows(channels, sessions, states), [channels, sessions, states]);
-  const selected = rows.find(row => peerRowKey(row.channel.channelId, row.peer.id) === selectedKey);
+  // A deleted or demoted workspace can fall back to the next team. Its
+  // channel IDs and selections must never inherit the original scope.
+  const scope = projectId === project?.id ? filter : undefined;
+  useEffect(() => {
+    setSelectedKey(null);
+    setShowDetail(false);
+  }, [agentId, scope]);
+  const rows = useMemo(() => {
+    const all = buildPeerRows(channels, sessions, states);
+    return scope ? all.filter(({ channel, peer }) =>
+      (!scope.channelId || channel.channelId === scope.channelId) && matchesPeer(peer, scope.kind)) : all;
+  }, [channels, sessions, states, scope]);
+  const selected = rows.find(row => peerRowKey(row.channel.channelId, row.peer.id) === selectedKey)
+    ?? (scope && !selectedKey && rows.length === 1 ? rows[0] : undefined);
+  const visibleKey = selected ? peerRowKey(selected.channel.channelId, selected.peer.id) : null;
+  // A reviewed group or cleared profile can leave the filtered list.
+  const detailVisible = showDetail && !!selected;
 
   const showNote = useCallback((key: string, next: TeamNote) => {
     clearTimeout(noteTimer.current);
@@ -125,6 +145,7 @@ export default function TeamAi({
     actionBusy.current = true;
     const epoch = actionGeneration.current;
     const key = peerRowKey(row.channel.channelId, row.peer.id);
+    if (action.kind === 'clearProfile') setSelectedKey(key);
     const scope = action.kind === 'updateConfig' || action.kind === 'clearProfile' ? 'config' : 'sessions';
     setPending({ key, kind: action.kind, sessionId: action.kind === 'setPrimary' ? action.sessionId : undefined });
     setNote(null);
@@ -149,6 +170,9 @@ export default function TeamAi({
     actionBusy.current = true;
     const epoch = actionGeneration.current;
     const key = peerRowKey(row.channel.channelId, row.peer.id);
+    // Keep the result tied to this group even when it was the sole match
+    // and its detail opened automatically.
+    setSelectedKey(key);
     setPending({ key, kind: decision === 'approve' ? 'approveGroup' : 'rejectGroup' });
     setNote(null);
     try {
@@ -156,7 +180,9 @@ export default function TeamAi({
       if (epoch !== actionGeneration.current) return;
       reflectGroupReview(row.channel.channelId, row.peer.sourceId, decision);
       await refresh();
-      if (epoch === actionGeneration.current && decision === 'reject') showNote(key, { tone: 'ok', scope: 'access', text: t('teamAi.access.rejected') });
+      if (epoch === actionGeneration.current && (decision === 'reject' || scope?.kind === 'pending')) {
+        showNote(key, { tone: 'ok', scope: 'access', text: t(decision === 'approve' ? 'teamAi.access.approved' : 'teamAi.access.rejected') });
+      }
     } catch (failure) {
       if (epoch === actionGeneration.current) showNote(key, { tone: 'err', scope: 'access', text: errorText(failure) });
     } finally {
@@ -273,6 +299,10 @@ export default function TeamAi({
         </div>
       )}
 
+      {!selected && note && note.key === selectedKey && (
+        <p role="status" className="mx-4 mt-3 text-sm text-[var(--ink-muted)]">{note.note.text}</p>
+      )}
+
       {noChannels ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 text-center">
           <span className="mb-4 flex h-11 w-11 items-center justify-center rounded-[var(--radius-lg)] bg-[var(--paper-inset)] text-[var(--ink-muted)]">
@@ -287,7 +317,7 @@ export default function TeamAi({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1">
-          <div className={`${showDetail ? 'hidden' : 'flex'} min-h-0 w-full flex-col @[720px]/team-ai:flex @[720px]/team-ai:w-[300px] @[720px]/team-ai:shrink-0 @[720px]/team-ai:border-r @[720px]/team-ai:border-[var(--line)]`}>
+          <div className={`${detailVisible ? 'hidden' : 'flex'} min-h-0 w-full flex-col @[720px]/team-ai:flex @[720px]/team-ai:w-[300px] @[720px]/team-ai:shrink-0 @[720px]/team-ai:border-r @[720px]/team-ai:border-[var(--line)]`}>
             {!loaded ? (
               <div className="space-y-2 p-3" aria-label={t('teamAi.loading')}>
                 {[0, 1, 2, 3].map(i => <div key={i} className="h-[52px] animate-pulse rounded-[var(--radius-md)] bg-[var(--paper-inset)]" />)}
@@ -296,9 +326,11 @@ export default function TeamAi({
               <PeerList
                 rows={rows}
                 channels={channels}
+                filter={scope}
+                onFilter={next => onSelectProject(project.id, next)}
                 onOpenChannel={channelId => setChannelPage({ view: 'detail', channelId })}
                 onAddChannel={() => setChannelPage({ view: 'add' })}
-                selectedKey={selectedKey}
+                selectedKey={visibleKey}
                 onSelect={row => {
                   setSelectedKey(peerRowKey(row.channel.channelId, row.peer.id));
                   setShowDetail(true);
@@ -307,16 +339,16 @@ export default function TeamAi({
               />
             )}
           </div>
-          <main className={`${showDetail ? 'block' : 'hidden'} min-w-0 flex-1 overflow-y-auto @[720px]/team-ai:block`}>
+          <main className={`${detailVisible ? 'block' : 'hidden'} min-w-0 flex-1 overflow-y-auto @[720px]/team-ai:block`}>
             {selected && agentId ? (
               <PeerDetail
-                key={selectedKey}
+                key={visibleKey}
                 agentId={agentId}
                 row={selected}
                 sessions={sessions}
                 states={states}
-                pending={pending?.key === selectedKey ? pending : null}
-                note={note?.key === selectedKey ? note.note : null}
+                pending={pending?.key === visibleKey ? pending : null}
+                note={note?.key === visibleKey ? note.note : null}
                 run={(action, done) => run(selected, action, done)}
                 review={decision => { void review(selected, decision); }}
                 confirm={setConfirmation}
@@ -331,9 +363,7 @@ export default function TeamAi({
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-[var(--ink-muted)]">
                 <MessageIcon className="h-7 w-7 text-[var(--ink-subtle)]" />
-                {note?.key === selectedKey && note.note.scope === 'access' && <p role="status">{note.note.text}</p>}
-                {t('teamAi.selectPeer')}
-                <div className="@[720px]/team-ai:hidden"><button className={ghostButton} onClick={() => setShowDetail(false)}>{t('teamAi.back')}</button></div>
+                {rows.length > 0 && t('teamAi.selectPeer')}
               </div>
             )}
           </main>
@@ -359,11 +389,9 @@ export default function TeamAi({
           <OverlayOwnerActiveContext.Provider value={isActive}>
           <WorkspaceConfigPanel
             agentDir={project.path}
+            projectId={project.id}
             initialTab="general"
-            onClose={() => {
-              setOverlay(null);
-              void refresh();
-            }}
+            onClose={() => setOverlay(null)}
           />
         </OverlayOwnerActiveContext.Provider>
         </Suspense>

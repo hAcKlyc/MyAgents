@@ -1547,6 +1547,22 @@
     "removeConnectionMessage": "Removing “{{name}}” revokes this device from the network. Rejoining requires a new key. Local Agents and sessions remain."
   },
   "teamAi": {
+    "openPanel": "Open Team AI",
+    "closeDialogFirst": "Return to the Team AI tab and close its open dialog before trying again.",
+    "filters": {
+      "label": "Filter conversations",
+      "all": "All",
+      "private": "Direct chats",
+      "group": "Groups",
+      "custom": "Custom settings",
+      "pending": "Pending",
+      "pendingCount": "{{count}} pending",
+      "view": "View {{category}} for {{channel}} in Team AI",
+      "removeChannel": "Clear channel filter",
+      "clear": "Show all",
+      "empty": "No conversations match these filters",
+      "missing": "Channel unavailable"
+    },
     "access": {
       "pending": "Awaiting approval",
       "approved": "Allowed",

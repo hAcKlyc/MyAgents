@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { registerCloseLayer } from '@/utils/closeLayer';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '@/config/types';
@@ -71,6 +72,38 @@ beforeEach(() => {
 });
 
 describe('Team AI list', () => {
+  it('scopes shortcuts to one Bot, keeps its channel settings and clears the filter explicitly', async () => {
+    const pending = { ...peer, access: 'pending' as const, name: 'Apply here', id: 'pending', sessionKey: null, sessionId: null, sessionIds: [] };
+    const channels = [
+      { ...channel, peers: [pending, peer, privatePeer] },
+      { ...channel, channelId: 'bot-b', name: 'Other bot', peers: [{ ...pending, name: 'Other request' }] },
+    ];
+    mocks.channels.mockResolvedValue({ channels });
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} projectId={project.id} filter={{ channelId: 'bot-a', kind: 'pending' }} />);
+    await screen.findByRole('option', { name: /Apply here/ });
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'teamAi.access.allow' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.filters.clear' }));
+    expect(page.onSelectProject).toHaveBeenCalledWith(project.id, undefined);
+    rerender(<TeamAi {...page} projectId={project.id} filter={{ channelId: 'bot-a', kind: 'group' }} />);
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option')).toHaveTextContent('Planning room');
+    rerender(<TeamAi {...page} projectId={project.id} filter={{ channelId: 'bot-a', kind: 'custom' }} />);
+    expect(screen.queryAllByRole('option')).toHaveLength(0);
+    expect(screen.getByText('teamAi.filters.empty')).toBeInTheDocument();
+    rerender(<TeamAi {...page} projectId={project.id} />);
+    expect(screen.getAllByRole('option')).toHaveLength(4);
+    expect(screen.queryByRole('button', { name: 'teamAi.access.allow' })).toBeNull();
+  });
+
+  it('never applies a stale channel shortcut to the default team when its project is gone', async () => {
+    render(<TeamAi {...props()} projectId="removed" filter={{ channelId: 'bot-a', kind: 'pending' }} />);
+    await screen.findByRole('option', { name: /Planning room/ });
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: 'teamAi.filters.clear' })).toBeNull();
+  });
+
   it('opens the desktop main chat even without a channel', async () => {
     mocks.channels.mockResolvedValue({ channels: [] });
     const open = vi.fn();
@@ -185,6 +218,17 @@ describe('Team AI peer detail', () => {
     await waitFor(() => expect(mocks.channels.mock.calls.length).toBeGreaterThan(1));
     expect(screen.queryByText('teamAi.config.needsNewMessage')).not.toBeInTheDocument();
     expect(screen.queryByText('teamAi.config.differs')).not.toBeInTheDocument();
+  });
+
+  it('keeps reset feedback after the sole custom peer leaves the filter', async () => {
+    mocks.channels.mockResolvedValueOnce({ channels: [{ ...channel, peers: [{ ...peer, hasProfile: true }] }] });
+    mocks.peerConfig.mockResolvedValue(view({ custom: true }));
+    render(<TeamAi {...props()} projectId={project.id} filter={{ channelId: channel.channelId, kind: 'custom' }} />);
+    await openConfig();
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.profile.reset' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.profile.resetConfirm' }));
+    expect(await screen.findByText('teamAi.filters.empty')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('teamAi.profile.resetDone');
   });
 
   it('restores Agent defaults for a peer that owns its settings', async () => {
@@ -435,6 +479,35 @@ describe('Team AI workspaces', () => {
 
 
 describe('Team AI live discovery', () => {
+  it('pauses while sidebar settings cover the panel and refreshes on return', async () => {
+    render(<TeamAi {...props()} />);
+    await screen.findAllByRole('option');
+    const reads = mocks.channels.mock.calls.length;
+    let release!: () => void;
+    act(() => { release = registerCloseLayer(() => true, 200, true); });
+    try {
+      fireEvent.focus(window);
+      expect(mocks.channels).toHaveBeenCalledTimes(reads);
+      expect(mocks.listeners.has('im:group-permission-changed')).toBe(false);
+    } finally {
+      act(() => release());
+    }
+    await waitFor(() => expect(mocks.channels).toHaveBeenCalledTimes(reads + 1));
+  });
+
+  it('returns to the filtered list with feedback when the only pending group is approved', async () => {
+    const waiting = { ...peer, access: 'pending' as const, sessionKey: null, sessionId: null, sessionIds: [] };
+    mocks.channels.mockResolvedValueOnce({ channels: [{ ...channel, peers: [waiting] }] })
+      .mockResolvedValue({ channels: [channel] });
+    render(<TeamAi {...props()} projectId={project.id} filter={{ channelId: channel.channelId, kind: 'pending' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.access.allow' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('teamAi.access.approved');
+    expect(screen.getByText('teamAi.filters.empty')).toBeInTheDocument();
+    expect(screen.queryByText('teamAi.selectPeer')).toBeNull();
+    expect(screen.getByRole('button', { name: 'teamAi.filters.clear' })).toBeEnabled();
+    expect(mocks.review).toHaveBeenCalledWith(channel.channelId, peer.sourceId, 'approve');
+  });
+
   it('refreshes discovered peers immediately on channel config changes', async () => {
     render(<TeamAi {...props()} />);
     await screen.findByRole('option', { name: /Planning room/ });

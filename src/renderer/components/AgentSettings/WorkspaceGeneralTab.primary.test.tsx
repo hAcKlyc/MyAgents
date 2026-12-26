@@ -1,9 +1,12 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import WorkspaceGeneralTab from './WorkspaceGeneralTab';
+import { CUSTOM_EVENTS } from '../../../shared/constants';
+import type { TeamAiOpenRequest } from '@/features/team-ai/tabContract';
 
 const mocked = vi.hoisted(() => ({
   purpose: undefined as 'team-ai' | undefined,
+  archivedAt: undefined as string | undefined,
   enabled: true,
   patchProject: vi.fn(),
   setEnabled: vi.fn(),
@@ -16,7 +19,7 @@ vi.mock('react-i18next', () => ({
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
     config: { agents: [{ id: 'agent', enabled: true, channels: [] }], teamAiEnabled: true },
-    projects: [{ id: 'project', path: '/work', agentId: 'agent', isAgent: true, purpose: mocked.purpose }],
+    projects: [{ id: 'project', path: '/work', agentId: 'agent', isAgent: true, purpose: mocked.purpose, archivedAt: mocked.archivedAt }],
     patchProject: mocked.patchProject,
     refreshConfig: mocked.refresh,
   }),
@@ -33,7 +36,10 @@ vi.mock('../../../shared/agentWorkspaceIdentity', () => ({
   resolveAgentWorkspaceProjections: () => ({ diagnostics: [] }),
 }));
 vi.mock('./WorkspaceBasicsSection', () => ({ default: () => null }));
-vi.mock('./sections/AgentChannelsSection', () => ({ default: () => null }));
+vi.mock('./sections/AgentChannelsSection', () => ({
+  default: ({ onOpenTeamAi }: { onOpenTeamAi?: (filter: TeamAiOpenRequest['filter']) => void }) =>
+    onOpenTeamAi ? <button onClick={() => onOpenTeamAi({ channelId: 'bot-a', kind: 'private' })}>team shortcut</button> : null,
+}));
 vi.mock('./sections/AgentHeartbeatSection', () => ({ default: () => null }));
 vi.mock('./sections/AgentMemoryUpdateSection', () => ({ default: () => null }));
 vi.mock('./sections/AgentMemoryEvolutionSection', () => ({ default: () => null }));
@@ -52,6 +58,7 @@ describe('workspace mode selector', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocked.purpose = undefined;
+    mocked.archivedAt = undefined;
     mocked.enabled = true;
     mocked.patchProject.mockResolvedValue(undefined);
     mocked.setEnabled.mockResolvedValue(undefined);
@@ -63,6 +70,34 @@ describe('workspace mode selector', () => {
     expect(screen.getAllByRole('radio')).toHaveLength(2);
     expect(screen.getByRole('radio', { name: 'agentSettings.general.modes.personal-proactive' })).toHaveProperty('checked', true);
     expect(screen.getByText('primary bindings')).toBeTruthy();
+    expect(screen.queryByText('team shortcut')).toBeNull();
+  });
+
+  it('does not offer a shortcut that would fall back to another team for an archived workspace', () => {
+    mocked.purpose = 'team-ai';
+    mocked.archivedAt = '2026-07-03T00:00:00.000Z';
+    render(<WorkspaceGeneralTab agentDir="/work" projectId="project" />);
+    expect(screen.queryByText('team shortcut')).toBeNull();
+  });
+
+  it('uses project identity and waits for the tab to accept the shortcut before closing settings', () => {
+    mocked.purpose = 'team-ai';
+    const leave = vi.fn();
+    const receive = vi.fn((event: Event) => {
+      const request = (event as CustomEvent<TeamAiOpenRequest>).detail;
+      expect(request).toMatchObject({ projectId: 'project', filter: { channelId: 'bot-a', kind: 'private' } });
+      request.opened = receive.mock.calls.length === 2;
+    });
+    window.addEventListener(CUSTOM_EVENTS.OPEN_TEAM_AI, receive);
+    try {
+      render(<WorkspaceGeneralTab agentDir="/old-path" projectId="project" onLeaveSettings={leave} />);
+      fireEvent.click(screen.getByText('team shortcut'));
+      expect(leave).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText('team shortcut'));
+      expect(leave).toHaveBeenCalledOnce();
+    } finally {
+      window.removeEventListener(CUSTOM_EVENTS.OPEN_TEAM_AI, receive);
+    }
   });
 
   it('compares both modes and waits for confirmation before activating the assistant', async () => {

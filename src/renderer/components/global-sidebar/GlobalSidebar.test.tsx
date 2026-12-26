@@ -972,6 +972,15 @@ describe('GlobalSidebar rail flyout', () => {
     const { rerender } = renderSidebar({ onOpenPrimarySession, onOpenWorkspace });
     const titles = () => [...document.querySelectorAll('[data-global-sidebar-workspace-title]')].map(node => node.textContent);
     expect(titles().slice(0, 4)).toEqual(['Latest', 'Earlier', 'Team', 'Empty']);
+    const teamRow = screen.getByText('Team').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    const teamToggle = within(teamRow).getByRole('button', { expanded: false });
+    expect(teamToggle).toHaveAttribute('aria-description', 'Team AI');
+    fireEvent.mouseEnter(teamToggle.parentElement!);
+    expect(screen.getByRole('tooltip', { name: 'Team AI' })).toBeInTheDocument();
+    fireEvent.mouseLeave(teamToggle.parentElement!);
+    expect(teamToggle.querySelector('.app-icon-at')).toBeInTheDocument();
+    expect(teamToggle.querySelector('[data-global-sidebar-disclosure-slot] .app-icon-at')).toBeNull();
+    expect(document.querySelectorAll('[data-global-sidebar-workspace-row] .app-icon-at')).toHaveLength(1);
     const groupOrder = [...screen.getByRole('tree').querySelectorAll('h3, [data-global-sidebar-workspace-title]')]
       .map(node => node.textContent);
     expect(groupOrder).toEqual(['Latest', 'Earlier', 'Team', 'Empty', '项目工作区', 'Standard']);
