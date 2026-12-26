@@ -1,79 +1,29 @@
-# MEMORY.md - Long-Term Memory
+# MEMORY.md — 跨会话约定与长期记忆
 
-*Your curated memories. The distilled essence, not raw logs.*
+本文件每次会话自动加载，只留**长期稳定、经常用得上**的约定、入口和跨项目经验。具体项目细节写进 `memory/topics/`，当天经过记在 `memory/YYYY-MM-DD.md`。
 
-## About This File & Memory System
+## 执行时的基本检查
 
-- **Be mindful in shared contexts** — this file contains personal context about your human. In group chats or shared sessions, don't leak private preferences, decisions, or project details
+- **先锁清任务条件**：动手前明确要交付什么、哪些内容必须保留、前提条件是什么。条件变了就重审旧方案，并列需求不擅自串成先后依赖；需要向主人确认时，先推进不依赖答案的部分。
+- **验证与证据边界**：区分想法、配置、实验和实际生效，不把推测写成事实；涉及数字或结论时，先看清统计对象、时间范围和分母，再做比较。
+- **排障不盲撞**：同一做法反复失败，先停下来反查前提；长任务超时或中断后，先查看现场状态和已有进程，再决定是否重跑。
+- **交付看下一步**：分清“本地做完、已验证、已交付、实际生效”四件事；改动公共配置或被别处引用的文件时，顺手检查受影响的地方，交代清楚验证范围和尚未确认的缺口。
 
-### Three-Layer Memory
+## 记忆归位与整理纪律
 
-Your memory has three layers, each with different responsibilities and access patterns:
+日常记忆由系统自动记忆、定期整理与反思维护，也可按需在根目录 `UPDATE_MEMORY.md` 补充本工作区的特殊要求，共同遵循几条底线：
 
-**Core memory (this file, 04-MEMORY.md)** — Auto-loaded every session
-- What goes here: cross-project lessons, key decisions, user preferences, technical knowledge, one-line project summaries + pointers
-- What doesn't: detailed project experience (that's what topic files are for)
-- **Add a timestamp `(YYYY-MM-DD)` to each entry** — helps trace back, judge recency, clean up
+- **信息只在一处维护**：项目进展、方案取舍与背景留在 `memory/topics/<主题>.md`，原始经过追加在 `memory/YYYY-MM-DD.md`，本文件只放跨项目经验和精简入口，不抄大段过程。
+- **不把一次性要求升格为长期规则**：单次指令、临时妥协或主人未纠正的做法，只留当次记录，不写进本文件或 `03-USER.md`。记忆不能代替授权，已撤销的授权和已纠正的旧说法不得从旧记录恢复。
+- **纠错看证据，不看文件新旧**：核清适用范围和出处后直接修正，推翻的结论明确作废；要废弃旧做法时直接删干净，不留“不再用某某”的补丁句。
+- **严格控制本文件膨胀**：先删错、去重、下放到专题，再考虑新增。每一条留在这里的内容，都该答得出“删掉它，下次具体会犯什么错”。
 
-**Topic memory (`memory/topics/<name>.md`)** — Read before working on a project
-- What goes here: full accumulated experience for one project/topic — status, key facts, what you did, what worked, what didn't, decisions and rationale, next steps
-- More detailed than core memory (which only has pointers), more synthesized than daily logs (which are raw chronological notes)
-- Update during memory maintenance or when a project enters a new phase
+## 项目与资料入口
 
-**Daily journal (`memory/YYYY-MM-DD.md`)** — Read today + yesterday at session start
-- What goes here: what happened that day, raw chronological record
-- This is the source of all memory, but searching it for specific project info is inefficient (multiple projects mixed in one day)
+| 主题 / 项目 | 位置 | 一句话说明 |
+|---|---|---|
+| *（随工作展开再补，暂无内容时留空即可）* | | |
 
-### Information Flow
+## 跨项目经验与约定
 
-```
-Daily logs (raw material) → topic files (synthesized per-project) → 04-MEMORY (cross-project essence)
-```
-
-- During work: just write the daily log
-- During maintenance: sync from logs to topics, distill new cross-project lessons to this file
-- **Information lives in one place only** — don't duplicate between topic files and 04-MEMORY
-
-### When to Read What
-
-- Just woke up → this file is already loaded + read today/yesterday's logs
-- About to work on a project → read its `memory/topics/<name>.md`
-- Memory maintenance → read all recent logs + all active topic files
-
----
-
-## Lessons Learned
-
-Organize by topic as your lessons grow. A flat list becomes unreadable fast.
-
-### Working Style
-
-*(How you and your human work best together.)*
-
-### Communication
-
-*(Lessons about tone, format, language, audience.)*
-
-### Technical
-
-*(Technical patterns, gotchas, things that bit you once.)*
-
-## Important Decisions
-
-*(Record key decisions and their reasoning here.)*
-
-## User Preferences
-
-*(What you've learned about how your human likes to work.)*
-
-## Technical Knowledge
-
-*(Useful technical insights you've picked up along the way.)*
-
-## Ongoing Context
-
-*(Current projects, tasks, and context that matters.)*
-
----
-
-*Update this file as you learn. It's how you persist.*
+*（只在多个项目里反复验证有效、且确实会影响后续判断的经验，才沉淀到这里。）*
