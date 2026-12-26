@@ -74,19 +74,13 @@ export function PeerList({ rows, channels, filter, onFilter, selectedKey, onSele
   filter?: TeamPeerFilter;
   onFilter: (filter?: TeamPeerFilter) => void;
   selectedKey: string | null;
-  onSelect: (row: PeerRow) => void;
+  onSelect: (row: PeerRow, openDetail: boolean) => void;
   onRetry: () => void;
   onOpenChannel: (channelId: string) => void;
   onAddChannel: () => void;
 }) {
   const { t } = useTranslation('app');
   const scopedChannel = channels.find(channel => channel.channelId === filter?.channelId);
-  const select = (index: number) => {
-    const row = rows[Math.max(0, Math.min(rows.length - 1, index))];
-    if (!row) return;
-    onSelect(row);
-    document.querySelector<HTMLElement>(`[data-peer-row="${CSS.escape(peerRowKey(row.channel.channelId, row.peer.id))}"]`)?.focus();
-  };
   const heading = 'flex h-8 items-center gap-2 px-3 text-xs font-medium text-[var(--ink-muted)]';
   return (
     <nav className="flex min-h-0 flex-1 flex-col" aria-label={t('tabs.teamAi')}>
@@ -159,15 +153,18 @@ export function PeerList({ rows, channels, filter, onFilter, selectedKey, onSele
               role="option"
               aria-selected={selected}
               tabIndex={selected || (!selectedKey && index === 0) ? 0 : -1}
-              data-peer-row={key}
-              onClick={() => onSelect(row)}
+              onClick={() => onSelect(row, true)}
               onKeyDown={event => {
                 if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
                   event.preventDefault();
-                  select(index + (event.key === 'ArrowDown' ? 1 : -1));
+                  const next = Math.max(0, Math.min(rows.length - 1, index + (event.key === 'ArrowDown' ? 1 : -1)));
+                  // In a narrow window, opening details would hide the focused list.
+                  onSelect(rows[next], false);
+                  const option = event.currentTarget.parentElement?.children.item(next);
+                  if (option instanceof HTMLElement) option.focus();
                 } else if (event.key === 'Enter' || event.key === ' ') {
                   event.preventDefault();
-                  onSelect(row);
+                  onSelect(row, true);
                 }
               }}
               className={`flex h-[52px] cursor-pointer items-center gap-2.5 rounded-[var(--radius-md)] px-2 outline-none focus-visible:outline-2 focus-visible:outline-[var(--accent)] ${selected ? 'bg-[var(--paper-inset)]' : 'hover:bg-[var(--hover-bg)]'}`}

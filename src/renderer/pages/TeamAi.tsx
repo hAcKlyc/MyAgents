@@ -96,8 +96,12 @@ export default function TeamAi({
   const [pending, setPending] = useState<TeamPending | null>(null);
   const [note, setNote] = useState<{ key: string; note: TeamNote } | null>(null);
   const [leavingProjectId, setLeavingProjectId] = useState<string>();
-  const [joiningProject, setJoiningProject] = useState<Project>();
-  const [joining, setJoining] = useState(false);
+  const [joining, setJoining] = useState<{
+    project?: Project;
+    saving?: boolean;
+    error?: { action: 'join' | 'open'; text: string };
+  }>();
+  const joiningProject = joining?.project;
   // Agent settings opens the whole settings panel; a Bot or "add Channel" opens only that Channel page.
   // One overlay at a time, so a Channel page can never stack over (and later reveal) the settings panel.
   const [overlay, setOverlay] = useState<
@@ -198,30 +202,37 @@ export default function TeamAi({
   };
 
   const join = async (target: Project) => {
+    setJoining({ project: target, saving: true });
     try {
       await patchProject(target.id, { purpose: 'team-ai' });
+      setJoining(undefined);
       selectProject(target.id);
     } catch (failure) {
-      setError(errorText(failure));
+      setJoining({ project: target, error: { action: 'join', text: errorText(failure) } });
     }
   };
 
   const joiningAgent = joiningProject?.agentId ? getAgentById(config, joiningProject.agentId) : undefined;
   const heartbeat = joiningAgent && heartbeatOnTeamEntry(joiningAgent);
-  const picker = joiningProject ? (
+  const picker = joining && joiningProject ? (
     <ConfirmDialog
       title={t('teamAi.joinTitle', { name: joiningProject.displayName || joiningProject.name })}
       message={<>{t('teamAi.joinMessage')} {' '}
         {heartbeat?.enabled ? t('teamAi.heartbeatOn', { minutes: heartbeat.intervalMinutes }) : t('teamAi.heartbeatOff')}
         {heartbeat?.enabled && heartbeat.activeHours && ` ${heartbeat.activeHours.start}–${heartbeat.activeHours.end} (${heartbeat.activeHours.timezone})`}
         <br />
-        <button className="text-[var(--accent)] underline" onClick={() => {
-          void openPathExternal({ fullPath: joiningProject.path, workspace: joiningProject.path }).catch(failure => setError(errorText(failure)));
-        }}>{t('teamAi.reviewChecklist')}</button></>}
-      confirmText={t('teamAi.join')}
+        <button className="text-[var(--accent)] underline" disabled={joining.saving} onClick={() => {
+          void openPathExternal({ fullPath: joiningProject.path, workspace: joiningProject.path }).catch(failure => {
+            setJoining(current => current === joining ? { ...joining, error: { action: 'open', text: errorText(failure) } } : current);
+          });
+        }}>{t('teamAi.reviewChecklist')}</button>
+        {joining.error && <span role="alert" className="mt-2 block text-[var(--error)]">{joining.error.text}</span>}
+      </>}
+      loading={joining.saving}
+      confirmText={t(joining.error?.action === 'join' ? 'teamAi.retry' : 'teamAi.join')}
       confirmVariant="primary"
-      onConfirm={() => { setJoiningProject(undefined); void join(joiningProject); }}
-      onCancel={() => setJoiningProject(undefined)}
+      onConfirm={() => { void join(joiningProject); }}
+      onCancel={() => setJoining(undefined)}
     />
   ) : joining && (
     <AgentWorkspacePickerDialog
@@ -229,11 +240,8 @@ export default function TeamAi({
       title={t('teamAi.selectWorkspaceTitle')}
       description={t('teamAi.selectWorkspaceDescription')}
       emptyLabel={t('teamAi.noCandidates')}
-      onClose={() => setJoining(false)}
-      onSelect={target => {
-        setJoining(false);
-        setJoiningProject(target);
-      }}
+      onClose={() => setJoining(undefined)}
+      onSelect={target => setJoining({ project: target })}
     />
   );
 
@@ -256,7 +264,7 @@ export default function TeamAi({
   if (!project) {
     return (
       <div className="h-full overflow-y-auto bg-[var(--paper)] text-[var(--ink)]" data-testid="team-ai-page">
-        <Onboarding onCreate={onCreate} onJoin={() => setJoining(true)} />
+        <Onboarding onCreate={onCreate} onJoin={() => setJoining({})} />
         {picker}
         {settingsPanel}
       </div>
@@ -272,7 +280,7 @@ export default function TeamAi({
           current={project}
           onSelect={selectProject}
           onCreate={onCreate}
-          onJoin={() => setJoining(true)}
+          onJoin={() => setJoining({})}
         />
         <div className="flex-1" />
         <button className={ghostButton} aria-label={t('teamAi.primary')} title={t('teamAi.primary')} onClick={() => onOpenPrimarySession?.(project)}>
@@ -335,9 +343,9 @@ export default function TeamAi({
                 onOpenChannel={channelId => setChannelPage({ view: 'detail', channelId })}
                 onAddChannel={() => setChannelPage({ view: 'add' })}
                 selectedKey={visibleKey}
-                onSelect={row => {
+                onSelect={(row, openDetail) => {
                   setSelectedKey(peerRowKey(row.channel.channelId, row.peer.id));
-                  setShowDetail(true);
+                  setShowDetail(openDetail);
                 }}
                 onRetry={() => { void refresh(); }}
               />
@@ -351,6 +359,7 @@ export default function TeamAi({
                 row={selected}
                 sessions={sessions}
                 states={states}
+                writesBusy={pending !== null}
                 pending={pending?.key === visibleKey ? pending : null}
                 note={note?.key === visibleKey ? note.note : null}
                 run={(action, done) => run(selected, action, done)}

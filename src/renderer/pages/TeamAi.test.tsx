@@ -78,6 +78,53 @@ beforeEach(() => {
 });
 
 describe('Team AI list', () => {
+  it('moves selection and keyboard focus together inside the active list', async () => {
+    const user = userEvent.setup();
+    mocks.channels.mockResolvedValue({ channels: [channel, { ...channel, channelId: 'bot-b', peers: [privatePeer] }] });
+    render(<TeamAi {...props()} />);
+    const other = render(<TeamAi {...props()} />);
+    const rows = await within(other.container).findAllByRole('option');
+    expect(rows).toHaveLength(3);
+    const detail = within(other.container).getByRole('main', { hidden: true });
+    rows[0].focus();
+    for (const [key, index] of [
+      ['ArrowDown', 1], ['ArrowDown', 2], ['ArrowDown', 2],
+      ['ArrowUp', 1], ['ArrowUp', 0], ['ArrowUp', 0],
+    ] as const) {
+      await user.keyboard(`{${key}}`);
+      expect(rows[index]).toHaveFocus();
+      expect(rows[index]).toHaveAttribute('aria-selected', 'true');
+      expect(detail).toHaveClass('hidden'); // keep the list visible in the narrow layout
+    }
+    for (const [key, index] of [['{Enter}', 1], [' ', 2]] as const) {
+      rows[index].focus();
+      await user.keyboard(key);
+      expect(rows[index]).toHaveAttribute('aria-selected', 'true');
+      expect(detail).not.toHaveClass('hidden');
+      fireEvent.click(within(detail).getByRole('button', { name: 'teamAi.back' }));
+    }
+  });
+
+  it('locks conflicting writes across contacts but keeps history openable until a failed action settles', async () => {
+    let fail!: () => void;
+    mocks.action.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('busy')); }));
+    const page = props();
+    render(<TeamAi {...page} />);
+    await selectPeer('Li');
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.new' }));
+    expect(screen.getByRole('button', { name: 'teamAi.creating' })).toBeDisabled();
+    await selectPeer();
+    const create = screen.getByRole('button', { name: 'teamAi.new' });
+    expect(create).toBeDisabled();
+    fireEvent.click(await screen.findByRole('button', { name: /Earlier analysis/ }));
+    expect(page.onOpenSession).toHaveBeenCalledWith(earlier, project);
+    await act(async () => fail());
+    expect(create).toBeEnabled();
+    expect(screen.queryByText('busy')).not.toBeInTheDocument();
+    fireEvent.click(create);
+    await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, { kind: 'new' }));
+  });
+
   it('scopes shortcuts to one Bot, keeps its channel settings and clears the filter explicitly', async () => {
     const pending = { ...peer, access: 'pending' as const, name: 'Apply here', id: 'pending', sessionKey: null, sessionId: null, sessionIds: [] };
     const channels = [
@@ -211,6 +258,29 @@ describe('Team AI peer detail', () => {
     expect(mocks.action.mock.calls.some(call => call[3].kind === 'new')).toBe(false);
     fireEvent.click(screen.getByRole('button', { name: 'teamAi.config.needsNewConfirm' }));
     await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, { kind: 'new' }));
+  });
+
+  it('waits to offer a new Session when a slow refresh overlaps a later write', async () => {
+    const refresh = Promise.withResolvers<SessionMetadata[]>();
+    const save = Promise.withResolvers<{ success: boolean }>();
+    mocks.action.mockResolvedValueOnce({ success: true, peerProfile: 'saved', sessionApply: 'skipped' })
+      .mockReturnValueOnce(save.promise);
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    mocks.sessions.mockReturnValueOnce(refresh.promise);
+    fireEvent.click(within(row('teamAi.runtime')).getByRole('button'));
+    fireEvent.click(await screen.findByText('MyAgents (DeepSeek Harness)'));
+    await waitFor(() => expect(mocks.sessions).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
+    expect(mocks.action).toHaveBeenCalledTimes(2);
+
+    await act(async () => refresh.resolve([metadata, earlier]));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await act(async () => save.resolve({ success: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.config.needsNewConfirm' }));
+    expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, { kind: 'new' });
   });
 
   it('asks nothing when the change reached the current Session', async () => {
@@ -538,6 +608,46 @@ describe('Team AI header and connected Channels', () => {
 });
 
 describe('Team AI workspaces', () => {
+  it('keeps the first workspace confirmation on failure and retries the same project', async () => {
+    mocks.projects = [{ ...project, displayName: 'Support', purpose: undefined }];
+    const page = props();
+    let reject!: (error: Error) => void;
+    mocks.patch.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Support/ }));
+    const dialog = within(screen.getByRole('alertdialog'));
+    const join = dialog.getByRole('button', { name: 'teamAi.join' });
+    fireEvent.click(join);
+    expect(join).toBeDisabled();
+    await act(async () => reject(new Error('Cannot save workspace')));
+    expect(dialog.getByRole('alert')).toHaveTextContent('Cannot save workspace');
+    expect(page.onSelectProject).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole('button', { name: 'teamAi.retry' }));
+    await waitFor(() => expect(page.onSelectProject).toHaveBeenCalledWith(project.id));
+    expect(mocks.patch.mock.calls).toEqual(Array(2).fill([project.id, { purpose: 'team-ai' }]));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('keeps a checklist error separate from joining and clears it when dismissed', async () => {
+    const user = userEvent.setup();
+    mocks.projects = [{ ...project, purpose: undefined }];
+    mocks.openPath.mockRejectedValueOnce(new Error('Cannot open folder'));
+    render(<TeamAi {...props()} />);
+    const pick = async () => {
+      await user.click(screen.getByRole('button', { name: 'teamAi.join' }));
+      await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Support department/ }));
+      return within(screen.getByRole('alertdialog'));
+    };
+    const dialog = await pick();
+    await user.click(dialog.getByRole('button', { name: 'teamAi.reviewChecklist' }));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Cannot open folder');
+    expect(dialog.getByRole('button', { name: 'teamAi.join' })).toBeEnabled();
+    await user.keyboard('{Escape}');
+    expect((await pick()).queryByRole('alert')).toBeNull();
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+
   it('joins an existing workspace with a usage patch and preserves its identity', async () => {
     mocks.projects = [
       { ...project, displayName: 'Support department', purpose: undefined },
@@ -690,7 +800,9 @@ describe('Team AI live discovery', () => {
     fireEvent.click(screen.getByRole('button', { name: 'teamAi.access.allow' }));
     expect(mocks.review).toHaveBeenCalledTimes(1);
     await selectPeer('Li');
+    expect(screen.getByRole('button', { name: 'teamAi.new' })).toBeDisabled();
     complete();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'teamAi.new' })).toBeEnabled());
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Li' })).toBeInTheDocument());
     expect(screen.queryByText('teamAi.access.rejected')).not.toBeInTheDocument();
   });

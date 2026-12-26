@@ -50,11 +50,12 @@ export type RunTeamAction = (action: TeamAction, done: string) => Promise<TeamAc
 const toolTotal = (config: TeamPeerProfile) =>
   (config.mcpEnabledServers?.length ?? 0) + (config.enabledPluginIds?.length ?? 0) + (config.enabledOfficialToolIds?.length ?? 0);
 
-export function PeerDetail({ agentId, row, sessions, states, pending, note, run, review, onOpen, onEnable, onBack }: {
+export function PeerDetail({ agentId, row, sessions, states, writesBusy, pending, note, run, review, onOpen, onEnable, onBack }: {
   agentId: string;
   row: PeerRow;
   sessions: SessionMetadata[];
   states: TeamSessionState[];
+  writesBusy: boolean;
   pending: TeamPending | null;
   note: TeamNote | null;
   run: RunTeamAction;
@@ -90,8 +91,8 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
         </div>
         {peer.sourceType === 'group' && peer.access === 'pending' && (
           <div className="ml-auto flex w-full shrink-0 justify-end gap-2 @[480px]/team-ai:w-auto" aria-busy={pending?.kind === 'approveGroup' || pending?.kind === 'rejectGroup'}>
-            <button className={secondaryButton} disabled={!!pending} onClick={() => review('reject')}>{t(pending?.kind === 'rejectGroup' ? 'teamAi.access.processing' : 'teamAi.access.reject')}</button>
-            <button className={primaryButton} disabled={!!pending} onClick={() => review('approve')}>{t(pending?.kind === 'approveGroup' ? 'teamAi.access.processing' : 'teamAi.access.allow')}</button>
+            <button className={secondaryButton} disabled={writesBusy} onClick={() => review('reject')}>{t(pending?.kind === 'rejectGroup' ? 'teamAi.access.processing' : 'teamAi.access.reject')}</button>
+            <button className={primaryButton} disabled={writesBusy} onClick={() => review('approve')}>{t(pending?.kind === 'approveGroup' ? 'teamAi.access.processing' : 'teamAi.access.allow')}</button>
           </div>
         )}
       </header>
@@ -124,8 +125,8 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
       </dl>
 
       {peer.sessionKey ? <>
-        <ConfigSection key={JSON.stringify([agentId, peer.sessionKey])} agentId={agentId} row={row} editable={!off && !pending} note={note?.scope === 'config' ? note : null} run={run} />
-        <SessionList row={row} sessions={sessions} states={states} disabled={!!off || !!pending} pending={pending} note={note?.scope === 'sessions' ? note : null} run={run} onOpen={onOpen} />
+        <ConfigSection key={JSON.stringify([agentId, peer.sessionKey])} agentId={agentId} row={row} editable={!off && !writesBusy} note={note?.scope === 'config' ? note : null} run={run} />
+        <SessionList row={row} sessions={sessions} states={states} disabled={!!off || writesBusy} pending={pending} note={note?.scope === 'sessions' ? note : null} run={run} onOpen={onOpen} />
       </> : <div className="mt-8 text-sm text-[var(--ink-muted)]">
         <p>{t('teamAi.access.noConversation')}</p>
         <p className="mt-2 text-xs">{t(peer.access === 'pending' ? 'teamAi.access.waitingApproval' : 'teamAi.access.waitingMessage')}</p>
@@ -303,7 +304,7 @@ function ConfigSection({ agentId, row, editable, note, run }: {
           )}
         </div>
       )}
-      {confirmation && (
+      {confirmation && editable && (
         <ConfirmDialog
           title={t(confirmation.kind === 'new' ? 'teamAi.config.needsNewTitle' : 'teamAi.profile.resetTitle')}
           message={t(confirmation.kind === 'new' ? 'teamAi.config.needsNewMessage' : 'teamAi.profile.resetMessage')}
