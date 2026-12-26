@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import type { AppConfig, Project, WorkspaceTemplate } from '../types';
-import { DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID, PRESET_TEMPLATES } from '../types';
+import {
+  DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID,
+  PRESET_TEMPLATES,
+  TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+} from '../types';
 import {
   applyOpenClawPluginConfigMutation,
   buildAgentForProject,
@@ -163,6 +167,41 @@ describe('agentConfigService template Agent defaults', () => {
       end: '21:00',
       timezone: 'Asia/Shanghai',
     });
+  });
+
+  it('creates proactive Timo Team AI Agents without arming personal primary IM auto-bind', () => {
+    const cfg: AppConfig = {
+      defaultPermissionMode: 'auto',
+      themeId: 'myagents-default',
+      appearanceMode: 'system',
+      minimizeToTray: true,
+      showDevTools: false,
+      autoStart: false,
+      osNotifications: true,
+      notificationSound: true,
+      agents: [],
+    };
+    const timoPreset = PRESET_TEMPLATES.find((t) => t.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID)!;
+    const projects = [project({
+      purpose: 'team-ai',
+      templateId: TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+      templateSource: 'builtin',
+      displayName: 'Timo',
+    })];
+
+    const result = ensureAllProjectsHaveAgent(cfg, projects, cfg.defaultPermissionMode);
+
+    expect(result.changed).toBe(true);
+    expect(cfg.agents).toHaveLength(1);
+    expect(cfg.agents![0]).toMatchObject({
+      name: 'Timo',
+      enabled: true,
+      heartbeat: timoPreset.agentDefaults!.heartbeat,
+      memoryAutoUpdate: timoPreset.agentDefaults!.memoryAutoUpdate,
+      memoryEvolution: timoPreset.agentDefaults!.memoryEvolution,
+      channels: [],
+    });
+    expect(cfg.agents![0].primaryImAutoBindState).toBeUndefined();
   });
 
   it('preserves an existing linked Agent while normalizing the required identity mirror', () => {

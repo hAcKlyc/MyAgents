@@ -53,10 +53,10 @@ function project(overrides: Partial<Project> & Pick<Project, 'id' | 'path'>): Pr
   return { name: 'p', lastOpened: '', providerId: null, permissionMode: null, ...overrides };
 }
 
-function renderPanel() {
+function renderPanel(purpose?: Project['purpose']) {
   const onClose = vi.fn();
   const onCreated = vi.fn();
-  render(<NewAgentPanel onClose={onClose} onCreated={onCreated} />);
+  render(<NewAgentPanel purpose={purpose} onClose={onClose} onCreated={onCreated} />);
   return { onClose, onCreated };
 }
 
@@ -88,10 +88,26 @@ describe('NewAgentPanel list', () => {
     expect(labels[0]).toContain(tl('newAgentPanel.local.title'));
     expect(labels[1]).toContain(tl('newAgentPanel.mino.title'));
     expect(labels[1]).toContain(tl('newAgentPanel.recommended'));
-    expect(labels[2]).toContain('研究助手');
-    expect(labels[2]).toContain(tl('newAgentPanel.noDescription'));
-    expect(labels[3]).toContain(tl('newAgentPanel.addTemplate'));
+    expect(labels[2]).toContain(tl('newAgentPanel.timo.title'));
+    expect(labels[2]).not.toContain(tl('newAgentPanel.recommended'));
+    expect(labels[3]).toContain('研究助手');
+    expect(labels[3]).toContain(tl('newAgentPanel.noDescription'));
+    expect(labels[4]).toContain(tl('newAgentPanel.addTemplate'));
     expect(within(list).getByText(tl('newAgentPanel.myTemplates'))).toBeInTheDocument();
+  });
+
+  it('hides Mino and keeps Timo and user templates when opened for Team AI', async () => {
+    mocks.userTemplates = [{ id: 'ops', name: '运营模板', description: '', isBuiltin: false, path: '/t/ops', icon: 'book' }];
+    renderPanel('team-ai');
+
+    const list = await screen.findByText('运营模板').then((node) => node.closest('[data-new-agent-panel-list]') as HTMLElement);
+    const labels = within(list).getAllByRole('button').map((button) => button.textContent ?? '');
+    expect(labels[0]).toContain(tl('newAgentPanel.local.title'));
+    expect(labels[1]).toContain(tl('newAgentPanel.timo.title'));
+    expect(labels[1]).toContain(tl('newAgentPanel.recommended'));
+    expect(labels.some((label) => label.includes(tl('newAgentPanel.mino.title')))).toBe(false);
+    expect(labels[2]).toContain('运营模板');
+    expect(labels[3]).toContain(tl('newAgentPanel.addTemplate'));
   });
 
   it('closes on Escape from the list', () => {
@@ -239,6 +255,46 @@ describe('NewAgentPanel Mino', () => {
 
     await waitFor(() => expect(mocks.addProject).toHaveBeenCalled());
     expect(mocks.addProject.mock.calls[0][1]).toMatchObject({ icon: 'fox' });
+  });
+});
+
+describe('NewAgentPanel Timo', () => {
+  async function openTimo(purpose?: Project['purpose']) {
+    renderPanel(purpose);
+    fireEvent.click(screen.getByRole('button', { name: new RegExp(tl('newAgentPanel.timo.title')) }));
+    return screen.findByRole('textbox', { name: tl('newAgentPanel.nameLabel') });
+  }
+
+  it('shows three team capabilities and creates from the bundled Timo template with Agent defaults', async () => {
+    const nameInput = await openTimo('team-ai');
+    expect(nameInput).toHaveValue('timo');
+
+    const capabilities = document.querySelector('[data-new-agent-panel-capabilities]') as HTMLElement;
+    expect(within(capabilities).getAllByRole('listitem')).toHaveLength(3);
+    expect(within(capabilities).getByText(tl('newAgentPanel.timo.capEvolveTitle'))).toBeInTheDocument();
+    expect(within(capabilities).getByText(tl('newAgentPanel.timo.capMethodsTitle'))).toBeInTheDocument();
+    expect(within(capabilities).getByText(tl('newAgentPanel.capChannelsTitle'))).toBeInTheDocument();
+
+    fireEvent.click(createButton());
+
+    await waitFor(() => expect(mocks.addProject).toHaveBeenCalled());
+    expect(mocks.invoke).toHaveBeenCalledWith('cmd_create_workspace_from_bundled_template', {
+      templateId: 'timo',
+      destPath: '/Users/me/.myagents/projects/timo',
+    });
+    const [path, options] = mocks.addProject.mock.calls[0];
+    expect(path).toBe('/Users/me/.myagents/projects/timo');
+    expect(options).toMatchObject({
+      purpose: 'team-ai',
+      displayName: 'timo',
+      icon: 'compass',
+      templateId: 'timo',
+      templateSource: 'builtin',
+      onExisting: 'reject',
+    });
+    expect(options.agentDefaults?.heartbeat?.enabled).toBe(true);
+    expect(options.agentDefaults?.memoryAutoUpdate?.enabled).toBe(true);
+    expect(options.agentDefaults?.memoryEvolution?.enabled).toBe(true);
   });
 });
 
