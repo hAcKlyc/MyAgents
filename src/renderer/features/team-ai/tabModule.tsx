@@ -1,4 +1,5 @@
 import { lazy, memo, Suspense } from 'react';
+import { TeamAiIcon } from '@/components/icons';
 import type { TabModuleDefinition } from '@/tab-workspace/contracts';
 import type { TabWorkspaceState } from '@/tab-workspace/workspaceState';
 import type { Tab } from '@/types/tab';
@@ -36,7 +37,7 @@ const Renderer = memo(function TeamAiRenderer({ tab, isActive, isDeferred, bindi
 });
 export const teamAiTabModule = {
   kind: 'teamai', render: Renderer,
-  chrome: (_tab, { t }) => ({ title: t('tabs.teamAi'), subtitle: t('tabs.teamAi') }),
+  chrome: (_tab, { t }) => ({ title: t('tabs.teamAi'), subtitle: t('tabs.teamAi'), icon: TeamAiIcon }),
   identity: () => 'teamai',
   open: {
     findExisting: tabs => tabs[0],

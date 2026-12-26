@@ -68,7 +68,7 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
     >
       <span
         ref={titleRef}
-        className="flex min-w-0 flex-1 items-center text-xs font-medium select-none"
+        className={`flex min-w-0 flex-1 items-center text-xs font-medium select-none${chrome.icon ? ' @container/tab-title' : ''}`}
         aria-label={accessibleTitle}
         aria-pressed={isActive}
         role="button"
@@ -76,6 +76,7 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
         aria-description={t('tabs.reorderHelp')}
       >
         {(isRecording || isPaused) && <span className="mr-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--error)]" />}
+        {chrome.icon && <chrome.icon className="mr-1.5 hidden size-3.5 shrink-0 @min-[4rem]/tab-title:block" />}
         <span className="min-w-0 truncate">{chrome.title}</span>
       </span>
 

@@ -48,6 +48,24 @@ function setTabTrackMetrics(track: HTMLElement, scrollWidth: number, clientWidth
 }
 
 describe('TabBar', () => {
+    it('shows the Team AI mark on its tab and overflow entry without changing selection or labelling', () => {
+        const props = renderTabBar({
+            tabs: [makeTab('tab-1', 'Session 1'), { id: 'team', view: 'teamai', title: 'Team AI' }],
+        });
+        const team = screen.getByRole('button', { name: 'Team AI' });
+        const mark = team.querySelector('.app-icon-team-ai')!;
+        expect(mark).toHaveAttribute('aria-hidden', 'true');
+        expect(screen.getByRole('button', { name: 'demo, Session 1' }).querySelector('.app-icon-team-ai')).toBeNull();
+        fireEvent.mouseDown(mark, { button: 0 });
+        expect(props.onSelectTab).toHaveBeenCalledWith('team');
+
+        const track = screen.getByLabelText('打开的标签页');
+        setTabTrackMetrics(track, 600, 240);
+        fireEvent.scroll(track);
+        fireEvent.click(screen.getByLabelText('所有标签页'));
+        expect(screen.getByRole('button', { name: '切换到 Team AI' }).querySelector('.app-icon-team-ai')).toBeInTheDocument();
+    });
+
     it('targets the right-clicked background tab without selecting it, and hides undo when empty', () => {
         const props = renderTabBar();
         const title = screen.getByText('Session 2');

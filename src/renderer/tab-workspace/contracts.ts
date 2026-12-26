@@ -12,6 +12,8 @@ export type TabMountPolicy = 'immediate' | 'deferred-content';
 
 export interface TabChromeModel {
   title: string;
+  /** Optional decorative mark. The title remains the accessible name. */
+  icon?: ComponentType<{ className?: string }>;
   subtitle?: string;
   /** Include subtitle even when it equals title (Chat workspace context). */
   contextualSubtitle?: boolean;

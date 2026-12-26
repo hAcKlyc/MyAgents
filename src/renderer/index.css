@@ -562,6 +562,12 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
+/* Clear the 30px avatar under the 14px Team AI mark. The gap shows the actual
+   row surface, including selection, instead of painting a ring over it. */
+.global-sidebar-team-avatar {
+  mask-image: radial-gradient(circle at 25px 25px, transparent 7.5px, currentColor 8.5px);
+}
+
 .global-sidebar-resource-row[data-global-sidebar-session-row][aria-current='page'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }

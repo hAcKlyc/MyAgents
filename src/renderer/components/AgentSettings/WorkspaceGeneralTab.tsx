@@ -16,7 +16,7 @@ import AgentMemoryEvolutionSection from './sections/AgentMemoryEvolutionSection'
 import PrimaryImBindingsSection from './sections/PrimaryImBindingsSection';
 import type { AgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
 import AgentTasksSection from './sections/AgentTasksSection';
-import { CapabilitiesIcon, FolderIcon, TeamIcon } from '@/components/icons';
+import { CapabilitiesIcon, FolderIcon, TeamAiIcon } from '@/components/icons';
 import type { ChannelType } from '../../../shared/types/agent';
 import AgentIdentityConflicts from './AgentIdentityConflicts';
 import { CUSTOM_EVENTS } from '../../../shared/constants';
@@ -25,7 +25,7 @@ import type { TeamAiOpenRequest } from '@/features/team-ai/tabContract';
 const workspaceModes = [
   { mode: 'standard', Icon: FolderIcon },
   { mode: 'personal-proactive', Icon: CapabilitiesIcon },
-  { mode: 'team-ai', Icon: TeamIcon },
+  { mode: 'team-ai', Icon: TeamAiIcon },
 ] as const;
 
 interface WorkspaceGeneralTabProps {

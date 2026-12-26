@@ -5,7 +5,7 @@ import { Fragment, useState, useCallback, useRef, useEffect, useId, type ReactNo
 import { createPortal } from 'react-dom';
 import { Trans, useTranslation } from 'react-i18next';
 import { currentSupportedLocale, formatPastRelativeTime } from '@/i18n/format';
-import { AtIcon, CloseIcon, ChevronRightIcon, LinkIcon } from '@/components/icons';
+import { TeamAiIcon, CloseIcon, ChevronRightIcon, LinkIcon } from '@/components/icons';
 import type { AgentConfig, ChannelType } from '../../../../shared/types/agent';
 import type { AgentStatusData, ChannelStatusData } from '@/hooks/useAgentStatuses';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
@@ -200,7 +200,7 @@ export default function AgentChannelsSection({
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             {onOpenTeamAi && (
-              <ChannelActionButton icon={<AtIcon className="size-4 text-[var(--info)]" />} onClick={() => onOpenTeamAi()}>
+              <ChannelActionButton icon={<TeamAiIcon className="size-4 text-[var(--accent-warm)]" />} onClick={() => onOpenTeamAi()}>
                 {t('app:teamAi.openPanel')}
               </ChannelActionButton>
             )}

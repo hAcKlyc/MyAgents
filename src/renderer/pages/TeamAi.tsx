@@ -28,7 +28,7 @@ import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Popover } from '@/components/ui/Popover';
 import { heartbeatOnTeamEntry } from '../../shared/proactiveAgentPolicy';
-import { AtIcon, CheckIcon, ChevronDownIcon, CloseIcon, FolderIcon, FolderOpenIcon, MessageIcon, PlusIcon, SettingsIcon } from '@/components/icons';
+import { TeamAiIcon, CheckIcon, ChevronDownIcon, CloseIcon, FolderIcon, FolderOpenIcon, MessageIcon, PlusIcon, SettingsIcon } from '@/components/icons';
 import { ChannelOverlay, type ChannelOverlayEntry } from '@/components/AgentSettings/sections/AgentChannelsSection';
 import { getAgentById } from '@/config/services/agentConfigService';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
@@ -466,7 +466,7 @@ function Onboarding({ onCreate, onJoin }: { onCreate: () => void; onJoin: () => 
   return (
     <div className="mx-auto flex max-w-[640px] flex-col items-center px-6 py-20 text-center">
       <span className="mb-5 flex h-[52px] w-[52px] items-center justify-center rounded-[14px] bg-[var(--accent-warm-subtle)] text-[var(--accent-warm)]">
-        <AtIcon className="h-6 w-6" />
+        <TeamAiIcon className="h-6 w-6" />
       </span>
       <h1 className="text-2xl font-semibold tracking-tight">{t('teamAi.onboarding.title')}</h1>
       <p className="mt-3 max-w-[480px] text-sm leading-relaxed text-[var(--ink-muted)]">{t('teamAi.onboarding.body')}</p>

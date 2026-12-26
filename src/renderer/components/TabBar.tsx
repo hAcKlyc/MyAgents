@@ -352,6 +352,7 @@ export default memo(function TabBar({
                               : 'bg-[var(--line-strong)]'
                       }`}
                     />
+                    {chrome.icon && <chrome.icon className="size-4 shrink-0" />}
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium">
                         {chrome.title}

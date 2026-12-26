@@ -192,6 +192,7 @@ describe('AgentChannelsSection overview', () => {
     ] };
     const { rerender } = render(<AgentChannelsSection agent={target} onOpenTeamAi={open} onAgentChanged={vi.fn()} />);
     const entry = screen.getByRole('button', { name: '进入 Team AI' });
+    expect(entry.querySelector('.app-icon-team-ai')).toBeInTheDocument();
     expect(entry.nextElementSibling).toHaveTextContent('添加渠道');
     fireEvent.click(entry);
     expect(open).toHaveBeenCalledWith();

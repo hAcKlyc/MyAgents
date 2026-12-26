@@ -8,7 +8,7 @@ import { resolveAgentWorkspaceProjections, selectUsableAgentWorkspaceRecords } f
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import {
   AlertIcon,
-  AtIcon,
+  TeamAiIcon,
   RadioIcon,
   CheckIcon,
   ClockIcon,
@@ -1278,7 +1278,7 @@ export default memo(function GlobalSidebar({
     records: { label: t('tabs.records'), icon: <NoteIcon className="size-4" />, active: activeView === 'records' || activeView === 'record', open: () => onOpenRecords?.() },
     space: { label: t('globalSidebar.team'), icon: <TeamIcon className="size-4" />, active: activeView === 'space', available: teamSpaceAvailable, open: onOpenSpace },
     bot: { label: t('sidebar.nav.bots', { ns: 'settings' }), icon: <MessageIcon className="size-4" />, open: () => onOpenSettings('agent') },
-    teamai: { label: t('tabs.teamAi'), icon: <AtIcon className="size-4" />, active: activeView === 'teamai', available: config.teamAiPanelEnabled === true && !!onOpenTeamAi, open: () => onOpenTeamAi?.() },
+    teamai: { label: t('tabs.teamAi'), icon: <TeamAiIcon className="size-4" />, active: activeView === 'teamai', available: config.teamAiPanelEnabled === true && !!onOpenTeamAi, open: () => onOpenTeamAi?.() },
     more: { label: t('globalSidebar.more'), icon: <MoreIcon className="size-4" />, open: () => setDraft(normalizeNavOrder(preference.navOrder)) },
   };
   const order = (draft ?? normalizeNavOrder(preference.navOrder)).filter(id => items[id].available !== false);
@@ -2449,13 +2449,14 @@ function WorkspaceRow({
               className="group/disclosure relative flex h-full w-12 shrink-0 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
             >
               <SidebarDisclosureSlot expanded={expanded} group="workspace" large>
-                <WorkspaceIcon icon={project.icon} size={30} />
+                <WorkspaceIcon icon={project.icon} size={30} className={isTeam ? 'global-sidebar-team-avatar' : undefined} />
+                {isTeam && (
+                  <TeamAiIcon
+                    className="pointer-events-none absolute -right-px -bottom-px size-3.5 text-[color-mix(in_srgb,var(--accent-warm)_80%,var(--ink))]"
+                    strokeWidth={2.8}
+                  />
+                )}
               </SidebarDisclosureSlot>
-              {isTeam && (
-                <span aria-hidden="true" className="pointer-events-none absolute right-1 bottom-2 flex size-4 items-center justify-center rounded-full bg-[var(--info)] text-[var(--on-info)] ring-2 ring-[var(--global-sidebar-bg)]">
-                  <AtIcon className="size-4" />
-                </span>
-              )}
             </button>
           </Tip>
           <button
