@@ -12954,7 +12954,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         if (agentError) {
           if (sdkMessage.type === 'assistant') {
             markAssistantMessageError(agentError);
-            console.warn('[agent] SDK assistant message reported provisional error; waiting for result frame:', agentError);
+            console.warn('[agent] SDK assistant message reported provisional error, waiting for result frame');
           } else {
             lastAgentError = agentError;
             broadcast('chat:agent-error', { message: agentError });

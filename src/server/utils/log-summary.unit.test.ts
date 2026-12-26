@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  formatAssistantOutputForLog,
   formatTextPreviewForLog,
   summarizeSensitiveValueForLog,
 } from './log-summary';
@@ -15,6 +16,12 @@ describe('log summary', () => {
     expect(formatted).toContain(`chars=${value.length}`);
     const preview = JSON.parse(formatted.match(/^text=(".*") chars=/)?.[1] ?? 'null') as string;
     expect(preview).toHaveLength(100);
+  });
+
+  it('keeps previews for ordinary chat and only counts code points for Task and Goal output', () => {
+    const value = 'PRIVATE_😀';
+    expect(formatAssistantOutputForLog(value, false)).toBe(formatTextPreviewForLog(value));
+    expect(formatAssistantOutputForLog(value, true)).toBe('chars=9');
   });
 
   it('fingerprints sensitive values without retaining a prefix', () => {

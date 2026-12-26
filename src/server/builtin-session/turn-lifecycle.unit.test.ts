@@ -277,8 +277,9 @@ describe('turn-lifecycle owner', () => {
       undefined,
     );
     expect(logSpy).toHaveBeenCalledWith(
-      '[assistant-output] runtime=builtin status=complete text="hello streamed answer" chars=21',
+      '[assistant-output] runtime=builtin status=complete chars=21',
     );
+    expect(JSON.stringify(logSpy.mock.calls)).not.toContain('hello streamed answer');
     logSpy.mockRestore();
   });
 
@@ -348,6 +349,58 @@ describe('turn-lifecycle owner', () => {
       expect(deps.completeOutputOwnerAfterPersistence).toHaveBeenCalledOnce();
     }
     expect(peekPendingOutputOwner()).toMatchObject({ queueId: 'queue-b', requestId: 'request-b' });
+  });
+
+  it('does not preview an earlier Task answer after a realtime desktop input takes over', async () => {
+    const { deps } = makeDeps();
+    const lifecycle = createBuiltinTurnLifecycle(deps);
+    const desktop = {
+      id: 'desktop', message: { role: 'user' as const, content: 'next' }, messageText: 'next',
+      wasQueued: false, resolve: vi.fn(), channelDelivery: NO_CHANNEL_DELIVERY,
+    };
+    pushPendingOutputOwner({
+      queueId: 'task-turn', requestId: null, channelSessionId: 'session-1',
+      assistantChannelDelivery: NO_CHANNEL_DELIVERY.assistant,
+      sourceItem: { ...desktop, id: 'task-turn', turnOwner: { kind: 'task', id: 'task' } },
+    });
+    appendCurrentTurnTextBlock('PRIVATE_TASK_REPLY');
+    markCurrentTurnHasOutput();
+    setCurrentTurnSourceItem(desktop);
+    pushOutputOwner(desktop.id, null);
+    const log = vi.spyOn(console, 'log');
+    try {
+      await lifecycle.handleSdkResult(makeResult({ result: 'PRIVATE_TASK_REPLY' }));
+      await lifecycle.getLastTurnEndPersist();
+      expect(log).toHaveBeenCalledWith('[assistant-output] runtime=builtin status=complete chars=18');
+      expect(JSON.stringify(log.mock.calls)).not.toContain('PRIVATE_TASK_REPLY');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('keeps result-only Task text in delivery but out of diagnostics', async () => {
+    const { deps } = makeDeps();
+    const lifecycle = createBuiltinTurnLifecycle(deps);
+    setCurrentTurnSourceItem({
+      id: 'task-result',
+      message: { role: 'user', content: 'run' },
+      messageText: 'run',
+      wasQueued: false,
+      resolve: vi.fn(),
+      turnOwner: { kind: 'task', id: 'task' },
+      channelDelivery: NO_CHANNEL_DELIVERY,
+    });
+    const warn = vi.spyOn(console, 'warn');
+    const log = vi.spyOn(console, 'log');
+    try {
+      await lifecycle.handleSdkResult(makeResult({ result: 'PRIVATE_RESULT' }));
+      await lifecycle.getLastTurnEndPersist();
+      expect(deps.stageAssistantChannelBlock).toHaveBeenCalledWith('PRIVATE_RESULT');
+      expect(JSON.stringify([warn.mock.calls, log.mock.calls])).not.toContain('PRIVATE_RESULT');
+    } finally {
+      warn.mockRestore();
+      log.mockRestore();
+    }
   });
 
   it('stages builtin result-only text and releases Session delivery only on success', async () => {
@@ -650,6 +703,7 @@ describe('turn-lifecycle owner', () => {
     expect(broadcasts.map(item => item.event)).toContain('chat:message-error');
     expect(broadcasts.map(item => item.event)).not.toContain('chat:message-complete');
     expect(deps.setLastAgentError).toHaveBeenCalledWith(expect.stringContaining('已自动重试 3 次仍失败'));
+    expect(JSON.stringify(vi.mocked(deps.emitTrace).mock.calls)).not.toContain('Concurrency limit exceeded');
     expect(transcriptState.messages.at(-1)).toMatchObject({
       role: 'assistant',
       content: expect.stringContaining('Error: 上游模型服务达到账号并发限制'),

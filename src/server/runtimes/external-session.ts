@@ -107,7 +107,7 @@ import {
 } from './image-payload';
 import { maybeSpill } from '../utils/large-value-store';
 import {
-  formatTextPreviewForLog,
+  formatAssistantOutputForLog,
   summarizeSensitiveValueForLog,
 } from '../utils/log-summary';
 import type {
@@ -471,6 +471,7 @@ import {
   isExternalTurnPromotionCurrent,
   isExternalTurnPromotionInFlight,
   markExternalSessionComplete,
+  getExternalCurrentTurnIdentity,
   getExternalExecutionTurnId,
   markExternalTurnComplete,
   isSuccessfulExternalTurnCompletion,
@@ -10690,6 +10691,8 @@ async function persistTurnResult(
   clientOperationId?: string,
 ): Promise<void> {
   const resultTurnId = getExternalExecutionTurnId() ?? undefined;
+  // Deferred work can log an intermediate result without a completion terminal.
+  const taskOrGoal = getExternalCurrentTurnIdentity() !== null;
   // Defense-in-depth: the `session_complete` handler reads `persistInFlight`
   // to decide whether to fire `setExternalSessionState('idle')` synchronously.
   // When persistInFlight=true, idle is deferred to this function. If we throw
@@ -11044,7 +11047,7 @@ async function persistTurnResult(
       if (capturedReplyText.trim()) {
         console.log(
           `[assistant-output] runtime=${runtimeType} status=${completionTerminal?.status ?? completionStatus} ` +
-            formatTextPreviewForLog(capturedReplyText),
+            formatAssistantOutputForLog(capturedReplyText, taskOrGoal),
         );
       }
       broadcast(

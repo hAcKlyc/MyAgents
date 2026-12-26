@@ -2999,33 +2999,6 @@ pub async fn cmd_read_workspace_file(path: String) -> Result<Option<String>, Str
     }
 }
 
-/// Write content to a workspace text file, creating parent directories if needed.
-/// Bypasses Tauri fs plugin scope (which only covers ~/.myagents).
-#[tauri::command]
-pub async fn cmd_write_workspace_file(path: String, content: String) -> Result<(), String> {
-    let resolved = validate_file_path(&path)?;
-    if let Some(parent) = resolved.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed to create directory: {}", e))?;
-    }
-    tokio::fs::write(&resolved, content)
-        .await
-        .map_err(|e| format!("Failed to write {}: {}", path, e))
-}
-
-/// Delete a workspace file. Returns true if deleted, false if not found.
-/// Bypasses Tauri fs plugin scope (which only covers ~/.myagents).
-#[tauri::command]
-pub async fn cmd_delete_workspace_file(path: String) -> Result<bool, String> {
-    let resolved = validate_file_path(&path)?;
-    match tokio::fs::remove_file(&resolved).await {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("Failed to delete {}: {}", path, e)),
-    }
-}
-
 /// Read a local file and return its contents as base64.
 /// Used by the audio player to create blob URLs without asset protocol scope issues.
 #[tauri::command]

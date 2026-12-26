@@ -160,7 +160,7 @@ Rust 侧直接调用 `ulog_*!`；在 App / Sidecar logger 尚未挂载前，init
 
 关键脱敏与摘要规则：
 
-- **助手输出摘要（`[assistant-output]`）**：在回合/内容完成边界输出（V1 在持久化后，V2 不等待落盘，保存状态另由 `TranscriptWriter` 报告），仅记录归一为单行后的前 100 个 Unicode 码点与原始 `chars`。
+- **助手输出摘要（`[assistant-output]`）**：在回合/内容完成边界输出（V1 在持久化后，V2 不等待落盘，保存状态另由 `TranscriptWriter` 报告），Task 与会话 Goal 轮次按执行归属只记录 Runtime、状态与 `chars`，其他轮次保留归一为单行后的前 100 个 Unicode 码点与原始 `chars`。后台执行的 HTTP 响应仅记录状态、大小和受控诊断字段，解析失败不输出响应或解析器回显的值。
 - **Plugin Bridge 与外部 Runtime**：Plugin Bridge 待派发终态仅记终稿的 `count / chars / hash`。Codex `thread/start|resume` 的 `developerInstructions`、`cwd`、thread ID 以及通知中的命令、路径、工具值、Provider 错误与 stderr 均属敏感载荷，日志仅允许计数、协议枚举与 `{ present, chars, hash }`（不打前缀）；`external-session.ts` 写日志前同样将 Runtime 错误转为不可逆元数据，面向 Chat / IM 的原始产品错误保持不变。
 - **SDK 用户消息与 Antigravity**：SDK 用户消息摘要用 `contentKind`、`textLength`、`isEmptyContent` 与 `isReplay` 区分字符串、内容块、空值与缺失（`contentBlockCount=0` 不等于字符串消息为空，纯图片数组也不算空消息），关联 `queueId / requestId` 不记正文。Antigravity 工具与审批日志仅记稳定工具类别。
 

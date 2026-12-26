@@ -1,8 +1,7 @@
 /**
  * IntroductionPanel — Manages INTRODUCTION.md for workspace welcome content.
- * Supports three states: file not found (with create CTA), preview, and editing.
+ * Read errors never offer creation. A null save baseline means create only.
  *
- * Uses Rust IPC (cmd_read/write/delete_workspace_file) — no Sidecar dependency.
  * Pattern follows SystemPromptsPanel (preview/edit toggle, isEditing guard, MonacoEditor).
  */
 import {
@@ -12,9 +11,9 @@ import {
   LoaderIcon,
   TrashIcon,
 } from '@/components/icons';
-import { useCallback, useEffect, useMemo, useState, useImperativeHandle, forwardRef, useRef } from 'react';
+import { useCallback, useEffect, useState, useImperativeHandle, forwardRef, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
-import { invoke } from '@tauri-apps/api/core';
+import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 
 import { FileIcon } from '@/components/file-icon';
 import { useToast } from '@/components/Toast';
@@ -44,81 +43,77 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
     tRef.current = t;
 
     const isMountedRef = useRef(true);
-    useEffect(() => () => { isMountedRef.current = false; }, []);
+    useEffect(() => {
+      isMountedRef.current = true;
+      return () => { isMountedRef.current = false; };
+    }, []);
 
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
-    const [content, setContent] = useState('');
+    const { readSettingsFile, saveSettingsFile, deleteIntroduction } = useWorkspaceFileService(agentDir);
+    const [content, setContent] = useState<string | null>(null);
+    const [readFailed, setReadFailed] = useState(false);
+    const [saveFailed, setSaveFailed] = useState(false);
     const [editContent, setEditContent] = useState('');
     const [isEditing, setIsEditing] = useState(false);
-    const [exists, setExists] = useState(false);
+    const exists = content !== null;
     const [deleteConfirm, setDeleteConfirm] = useState(false);
 
     useImperativeHandle(ref, () => ({
       isEditing: () => isEditing,
     }), [isEditing]);
 
-    const filePath = useMemo(() => {
-      const sep = agentDir.includes('\\') ? '\\' : '/';
-      return `${agentDir}${sep}${FILENAME}`;
-    }, [agentDir]);
-
-    // Load file content
     const loadContent = useCallback(async () => {
       setLoading(true);
       try {
-        const result = await invoke<string | null>('cmd_read_workspace_file', { path: filePath });
+        const result = await readSettingsFile(FILENAME);
         if (!isMountedRef.current) return;
-        if (result !== null) {
-          setContent(result);
-          setEditContent(result);
-          setExists(true);
-        } else {
-          setContent('');
-          setEditContent('');
-          setExists(false);
-        }
+        setContent(result);
+        setReadFailed(false);
+        setSaveFailed(false);
+        setIsEditing(false);
       } catch {
         if (!isMountedRef.current) return;
-        setContent('');
-        setEditContent('');
-        setExists(false);
+        setReadFailed(true);
       } finally {
         if (isMountedRef.current) setLoading(false);
       }
-    }, [filePath]);
+    }, [readSettingsFile]);
 
     // Initial load
     useEffect(() => { loadContent(); }, [loadContent]);
 
     // Edit mode handlers
     const handleEdit = useCallback(() => {
-      setEditContent(content);
+      setEditContent(content ?? '');
       setIsEditing(true);
     }, [content]);
 
-    const handleCancel = useCallback(() => {
-      setEditContent(content);
-      setIsEditing(false);
-    }, [content]);
+    const handleCancel = () => {
+      if (saveFailed) void loadContent();
+      else setIsEditing(false);
+    };
 
     // Save
     const handleSave = useCallback(async () => {
       setSaving(true);
       try {
-        await invoke('cmd_write_workspace_file', { path: filePath, content: editContent });
+        await saveSettingsFile({ path: FILENAME, content: editContent, expectedContent: content });
         if (!isMountedRef.current) return;
         setContent(editContent);
-        setExists(true);
+        setReadFailed(false);
+        setSaveFailed(false);
         setIsEditing(false);
         toastRef.current.success(tRef.current('agentSettings.introduction.saveSuccess'));
       } catch (err) {
         if (!isMountedRef.current) return;
-        toastRef.current.error(err instanceof Error ? err.message : tRef.current('agentSettings.common.saveFailed'));
+        setSaveFailed(true);
+        toastRef.current.error(tRef.current(String(err).includes('File changed externally')
+          ? 'agentSettings.common.documentChanged' : 'agentSettings.common.saveFailed'));
       } finally {
         if (isMountedRef.current) setSaving(false);
       }
-    }, [editContent, filePath]);
+    }, [content, editContent, saveSettingsFile]);
 
     // Create (with default template)
     const handleCreate = useCallback(async () => {
@@ -129,20 +124,27 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
     // Delete
     const handleDelete = useCallback(async () => {
       try {
-        await invoke<boolean>('cmd_delete_workspace_file', { path: filePath });
+        if (content !== null) await deleteIntroduction(content);
         if (!isMountedRef.current) return;
-        setContent('');
+        setContent(null);
         setEditContent('');
-        setExists(false);
+        setSaveFailed(false);
+        setReadFailed(false);
         setIsEditing(false);
         setDeleteConfirm(false);
         toastRef.current.success(tRef.current('agentSettings.introduction.deleteSuccess'));
       } catch (err) {
         if (!isMountedRef.current) return;
-        toastRef.current.error(err instanceof Error ? err.message : tRef.current('agentSettings.common.deleteFailed'));
+        if (String(err).includes('File changed externally')) {
+          if (isEditing) setSaveFailed(true);
+          else void loadContent();
+          toastRef.current.error(tRef.current('agentSettings.common.documentChanged'));
+        } else {
+          toastRef.current.error(tRef.current('agentSettings.common.deleteFailed'));
+        }
         setDeleteConfirm(false);
       }
-    }, [filePath]);
+    }, [deleteIntroduction, content, isEditing, loadContent]);
 
     return (
       <div className="flex h-full flex-col px-[clamp(1rem,5.4cqw,2.5rem)] pb-6">
@@ -158,6 +160,7 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                 <>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={() => setDeleteConfirm(true)}
                     className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--error)]/10 hover:text-[var(--error)]"
                   >
@@ -166,11 +169,12 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
                   </button>
                   <button
                     type="button"
+                    disabled={saving}
                     onClick={handleCancel}
                     className="flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium text-[var(--ink-muted)] hover:bg-[var(--paper-inset)]"
                   >
                     <CloseIcon className="h-3.5 w-3.5" />
-                    {t('agentSettings.common.cancel')}
+                    {t(saveFailed ? 'agentSettings.common.discardAndReload' : 'agentSettings.common.cancel')}
                   </button>
                   <button
                     type="button"
@@ -206,13 +210,21 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
           </div>
         )}
 
+        {readFailed && !loading && (
+          <div role="alert" className="flex items-center justify-center gap-3 py-4 text-sm">
+            {t('agentSettings.common.documentReadFailed', { name: FILENAME })}
+            {!isEditing && <button type="button" className="text-[var(--accent)]" onClick={loadContent}>
+              {t('agentSettings.common.retryRead')}
+            </button>}
+          </div>
+        )}
         {/* Content Area */}
         <div className="min-h-0 flex-1 overflow-auto">
           {loading ? (
             <div className="flex h-full items-center justify-center">
               <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
             </div>
-          ) : !exists && !isEditing ? (
+          ) : readFailed && !isEditing ? null : !exists && !isEditing ? (
             // Mirrors the SystemPromptsPanel CLAUDE.md empty state — single "手动创建"
             // card here since INTRODUCTION.md has no AI-generation or template paths.
             <div className="flex min-h-full flex-col items-center justify-center gap-6 py-6">
@@ -244,13 +256,14 @@ const IntroductionPanel = forwardRef<IntroductionPanelRef, IntroductionPanelProp
             <div className="h-full bg-[var(--paper)]">
               <MonacoEditor
                 value={editContent}
+                readOnly={saving}
                 onChange={setEditContent}
                 language="markdown"
               />
             </div>
           ) : (
             <div className="h-full overflow-auto">
-              {content.trim() ? (
+              {content?.trim() ? (
                 <div className="introduction-content">
                   <Markdown raw>{content}</Markdown>
                 </div>

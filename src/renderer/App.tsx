@@ -451,8 +451,12 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     return { tabs: [tab] as Tab[], activeTabId: tab.id };
   });
   const focusRevision = useRef(0);
+  // A primary click precedes Tab creation. Losing a failed optimistic Tab
+  // changes process focus, but must not supersede a newer navigation intent.
+  const navigationRevision = useRef(0);
   const rendererId = rendererAttachment.rendererId;
-  const publishTabFocus = useCallback((tabId: string) => {
+  const publishTabFocus = useCallback((tabId: string, reason?: 'navigation' | 'fallback') => {
+    if (reason === 'navigation') navigationRevision.current++;
     const revision = ++focusRevision.current;
     if (rendererId) void tauriInvoke('cmd_publish_tab_focus', { rendererId, tabId, focusRevision: revision })
       .catch(error => console.warn('[App] Failed to publish Tab focus', error));
@@ -2814,16 +2818,21 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     if (!project.agentId) return;
     const agent = getAgentById(configRef.current, project.agentId);
     if (!agent || resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) === 'standard') return;
+    const request = ++navigationRevision.current;
     const tabs = tabWorkspaceController.getSnapshot().tabs;
     if (tabs.length >= MAX_TABS && !tabs.some(tab => tab.view === 'chat' && tab.sessionId === agent.primarySessionId)) {
       toastRef.current.info(t('appChrome.maxTabsReached'));
       return;
     }
+    const current = () => request === navigationRevision.current;
     try {
       const { sessionId } = await ensurePrimarySession(agent.id);
+      if (!current()) return;
       const metadata = getTaskCenterSnapshot().sessions.find(session => session.id === sessionId) ?? await readSessionMetadataForOpen(sessionId);
+      if (!current()) return;
       await handleOpenTargetSession(sessionId, metadata.agentDir, getSessionDisplayText(metadata), 'global_sidebar', { metadata });
     } catch (error) {
+      if (!current()) return;
       toastRef.current.error(t('appChrome.launchFailed', { message: String(error) }));
     }
   }, [handleOpenTargetSession, t, tabWorkspaceController]);

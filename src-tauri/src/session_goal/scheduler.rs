@@ -256,7 +256,7 @@ async fn run_once(goal_id: &str) -> Option<u64> {
                 &queue_id,
                 GoalTurnFinalizationRequest {
                     success: false,
-                    error: error.clone(),
+                    error,
                     output_text: None,
                     duration_ms: 0,
                     consumed_tokens: 0,
@@ -281,7 +281,7 @@ async fn run_once(goal_id: &str) -> Option<u64> {
     }
 
     let updated = match manager
-        .record_dispatch_failure(goal_id, expected_control_revision, error.clone())
+        .record_dispatch_failure(goal_id, expected_control_revision, error)
         .await
     {
         Ok(goal) => goal,
@@ -299,11 +299,10 @@ async fn run_once(goal_id: &str) -> Option<u64> {
     }
     let delay = failure_backoff(updated.consecutive_failures);
     ulog_warn!(
-        "[Goal] Continuation {} failure #{}; retrying in {}s: {}",
+        "[Goal] Continuation {} failure #{}; retrying in {}s",
         goal_id,
         updated.consecutive_failures,
-        delay,
-        error.as_deref().unwrap_or("unknown failure")
+        delay
     );
     Some(delay)
 }

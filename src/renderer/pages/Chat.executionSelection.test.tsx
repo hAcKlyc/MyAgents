@@ -29,6 +29,7 @@ const mocks = vi.hoisted(() => ({
   renderPermission: vi.fn(),
   input: null as ComponentProps<typeof SimpleChatInput> | null,
   messageList: null as ComponentProps<typeof MessageList> | null,
+  quote: null as null | ((text: string) => void),
   elaborate: null as null | ((text: string) => void),
   questions: null as AsyncQuestionActions | null,
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
@@ -193,8 +194,13 @@ vi.mock("@/components/ChatBootOverlay", () => ({
 }));
 vi.mock("@/components/chat/QueryNavigator", () => ({ default: () => null }));
 vi.mock("@/components/ChatSearchPanel", () => ({ default: () => null }));
+vi.mock("@/components/search/history", async importOriginal => ({
+  ...await importOriginal<typeof import("@/components/search/history")>(),
+  verifyQuotes: vi.fn(async () => undefined),
+}));
 vi.mock("@/components/SelectionCommentMenu", () => ({
-  default: function SelectionMenu({ onElaborate }: { onElaborate: (text: string) => void }) {
+  default: function SelectionMenu({ onElaborate, onQuote }: { onElaborate: (text: string) => void; onQuote: (text: string) => void }) {
+    mocks.quote = onQuote;
     mocks.elaborate = onElaborate;
     mocks.questions = useContext(AsyncQuestionContext);
     return null;
@@ -390,6 +396,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.input = null;
   mocks.messageList = null;
+  mocks.quote = null;
   mocks.elaborate = null;
   mocks.questions = null;
   mocks.realPicker = false;
@@ -1759,6 +1766,36 @@ describe("Chat execution selection (#685)", () => {
     expect(await screen.findByText("Earlier chat")).toBeVisible();
     expect(screen.getByDisplayValue(initialMessage.text)).toBeVisible();
     expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("keeps history quotes and remote mentions when appending selected text to a draft", async () => {
+    mocks.realPicker = true;
+    mocks.send.mockResolvedValueOnce(false);
+    const initialMessage = {
+      ...launchMessage(),
+      text: "feedback @Agent-id:remote",
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+      agentMentions: [{
+        agent: { selector: "remote", name: "Reviewer", isLocal: false, deviceId: "host",
+          deviceName: "host", platform: null, description: "Reviewer", source: null },
+        authGeneration: 1, principalId: "user", networkId: "net",
+      }],
+    };
+    vi.stubGlobal("__TAURI__", {});
+    try {
+      render(<Harness metadata={ownedMetadata()} initialMessage={initialMessage} />);
+      const input = await screen.findByDisplayValue(initialMessage.text);
+      act(() => mocks.quote!("selected"));
+      expect(screen.getByText("Earlier chat")).toBeVisible();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(2));
+      const sent = mocks.send.mock.calls[1];
+      expect(sent[0]).toContain(initialMessage.text + "\n> selected");
+      expect(sent[10]).toEqual(initialMessage.agentMentions);
+      expect(sent[15]).toEqual(initialMessage.sessionQuotes);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("recovers the original launcher draft without overwriting later edits", async () => {

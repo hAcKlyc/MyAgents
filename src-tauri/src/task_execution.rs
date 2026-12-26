@@ -113,9 +113,7 @@ fn interrupted_startup(
         failure.timeout_ms,
     );
     crate::ulog_info!(
-        "[task] startup phase={} reason={} elapsedMs={} timeoutMs={} interruptedBySleep={}",
-        failure.phase,
-        failure.reason,
+        "[task] startup elapsedMs={} timeoutMs={} interruptedBySleep={}",
         failure.elapsed_ms,
         failure.timeout_ms,
         slept

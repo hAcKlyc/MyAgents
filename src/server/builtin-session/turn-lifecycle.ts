@@ -72,7 +72,7 @@ import {
   buildImCompletePayload,
   buildImErrorPayload,
 } from '../utils/im-terminal-payload';
-import { formatTextPreviewForLog } from '../utils/log-summary';
+import { formatAssistantOutputForLog } from '../utils/log-summary';
 
 export type BuiltinTurnTraceSnapshot = {
   turnId: string;
@@ -489,7 +489,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     const errorTrace = deps.snapshotTrace();
     deps.emitTrace('final', {
       status: 'error',
-      detail: { source: 'message_error', error },
+      detail: { source: 'message_error' },
     }, errorTrace);
     if (getInFlightQueueId() !== null) {
       if (deps.terminalEventAppliesToCurrentInFlight()) {
@@ -516,7 +516,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         timestamp: new Date().toISOString(),
       });
     } else {
-      console.log('[agent] Skipping error persistence for expected termination:', error);
+      console.log('[agent] Skipping error persistence for expected termination');
     }
     stampTurnUsageOnPendingAssistant({ usage: getCurrentTurnUsage(), toolCount: getCurrentTurnToolCount() });
     if (product) {
@@ -602,7 +602,10 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     resultMessage: BuiltinSdkResultMessage,
     recoverRejectedReloadAnchor?: (rawError: string) => boolean,
   ): Promise<'retrying' | 'terminal'> => {
-    const resultTurnId = getCurrentTurnSourceItem()?.id;
+    const source = getCurrentTurnSourceItem();
+    const resultTurnId = source?.id;
+    // A realtime input can replace the source before the earlier output settles.
+    const taskOrGoal = !!(source?.turnOwner || peekPendingOutputOwner()?.sourceItem?.turnOwner);
     deps.resetInFlightToolCount();
     deps.resetWatchdogFired();
 
@@ -751,14 +754,14 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     if (isTerminalFailure && !isAbortResult && hasProviderErrorDetail) {
       const formatted = nativeResumeError
         ?? formatApiErrorDetail({ status: apiErrorStatus, rawMessage: resultErrorText });
-      console.warn('[agent] SDK terminal error surfaced as agent-error:', formatted, 'raw=', resultErrorText);
+      console.warn('[agent] SDK terminal error surfaced as agent-error', { status: apiErrorStatus });
       deps.setLastAgentError(formatted);
       deps.broadcast('chat:agent-error', { message: formatted });
     }
 
     // 非错误 result 且无流式输出：把 result 文本作为消息回显（原行为不变）。
     if (!isTerminalFailure && hasResultText && !hasCurrentTurnOutput() && !getCurrentTurnToolCount() && !isAbortResult) {
-      console.warn('[agent] SDK non-error result with no streamed output, showing as message:', resultText);
+      console.warn('[agent] SDK result with no streamed output, showing as message');
       deps.emitFirstDeltaTrace(resultText);
       if (deps.appendTextChunk(resultText)) {
         deps.broadcast('chat:message-chunk', resultText);
@@ -792,7 +795,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
 
     const lastAssistantMessageError = getLastAssistantMessageError();
     if (recoveredAssistantMessageError && lastAssistantMessageError) {
-      console.log('[agent] SDK assistant message error recovered by successful result:', lastAssistantMessageError);
+      console.log('[agent] SDK assistant message error recovered by successful result');
     }
     const terminalError = isTerminalFailure
       ? (nativeResumeError || resultErrorText || resultText || `turn ended with terminal reason ${resultMessage.terminal_reason ?? 'unknown'}`)
@@ -822,7 +825,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
 
     if (emptySuccessfulResult && !successfulCompactControlTurn) {
       const emptyResultError = 'AI 未返回任何内容，但 SDK 将本轮标记为完成。请在当前会话重试；如果使用第三方兼容供应商，建议切换模型、减少上下文或压缩后重试。';
-      console.warn(`[agent][empty_result] model=${finalTurnUsage.model ?? 'unknown'} terminal_reason=${resultMessage.terminal_reason ?? 'none'} input=${finalTurnUsage.inputTokens} output=${finalTurnUsage.outputTokens} duration_ms=${durationMs} provisional_error=${lastAssistantMessageError ?? 'none'}`);
+      console.warn(`[agent][empty_result] model=${finalTurnUsage.model ?? 'unknown'} terminal_reason=${resultMessage.terminal_reason ?? 'none'} input=${finalTurnUsage.inputTokens} output=${finalTurnUsage.outputTokens} duration_ms=${durationMs} provisional_error=${!!lastAssistantMessageError}`);
       deps.setLastAgentError(emptyResultError);
       const completionTerminal = failTurn(emptyResultError, undefined, {
         source: 'empty_result',
@@ -937,7 +940,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
             if (composedAssistantText.trim()) {
               console.log(
                 `[assistant-output] runtime=builtin status=${completionTerminal?.status ?? completionStatus} `
-                  + formatTextPreviewForLog(composedAssistantText),
+                  + formatAssistantOutputForLog(composedAssistantText, taskOrGoal),
               );
             }
             deps.broadcast(

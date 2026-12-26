@@ -498,9 +498,7 @@ export function useCronTask(options: UseCronTaskOptions) {
     const ownerSessionId = optionsRef.current.sessionId;
     if (!currentTask || currentTask.id !== payload.taskId) return;
 
-    console.error('[useCronTask] Execution error from Rust scheduler:', payload);
-    // Task will continue to next interval, just log the error
-    // Optionally refresh to get updated lastError
+    // Keep the error in Task state. The console is forwarded to diagnostic logs.
     getCronTask(currentTask.id).then(task => {
       if (!ownsTaskSnapshot(currentTask, ownerSessionId)) return;
       setState(prev => stateWithTaskSnapshot(prev, task, {

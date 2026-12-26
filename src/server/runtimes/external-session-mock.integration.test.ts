@@ -6670,6 +6670,7 @@ describe('external SessionEngine with fake runtime', () => {
     ]);
     const onTerminal = vi.fn();
 
+    const log = vi.spyOn(console, 'log');
     await runInjectedTurn(harness, {
       prompt: 'measured Goal turn',
       sessionId: 'session-measured-goal',
@@ -6688,6 +6689,8 @@ describe('external SessionEngine with fake runtime', () => {
         usage: { inputTokens: 900, outputTokens: 120 },
       }),
     );
+    expect(log).toHaveBeenCalledWith('[assistant-output] runtime=codex status=complete chars=15');
+    expect(JSON.stringify(log.mock.calls)).not.toContain('measured answer');
     const persisted = await harness.sessionStore.getSessionData('session-measured-goal');
     const completedAt = persisted?.messages.filter(row => row.role === 'assistant').at(-1)?.completedAt;
     expect(completedAt).toEqual(expect.any(String));
@@ -12526,6 +12529,7 @@ describe('external SessionEngine with fake runtime', () => {
 
   it('waits for Antigravity subagent settlement before finalizing a Task turn', async () => {
     const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'antigravity' });
+    const log = vi.spyOn(console, 'log');
     const sessionId = 'agy-task-subagent-settlement';
     const workspacePath = join(harness.home, 'workspace');
     let settledResult: Awaited<ReturnType<typeof runInjectedTurn>> | undefined;
@@ -12583,6 +12587,7 @@ describe('external SessionEngine with fake runtime', () => {
       enqueued: true,
       text: 'Task complete with full child report.',
     });
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/Waiting on audit child|Task complete with full child report/);
     const settledCompleteEvents = broadcastEvents
       .slice(beforeSettleCount)
       .filter((event) => event.event === 'chat:message-complete');

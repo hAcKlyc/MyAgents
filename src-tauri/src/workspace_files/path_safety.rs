@@ -564,16 +564,9 @@ fn atomic_write_file_inner(
     }
 
     if let Some(expected) = expected_current {
-        let current = match read_prefix(target, expected.len().saturating_add(1)) {
-            Ok(current) => current,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        };
-        if current != expected {
+        if let Err(err) = verify_current_content(target, expected) {
             let _ = fs::remove_file(&tmp_path);
-            return Err("File changed externally".to_string());
+            return Err(err);
         }
     }
 
@@ -585,13 +578,18 @@ fn atomic_write_file_inner(
     Ok(())
 }
 
-fn read_prefix(target: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Read at most one byte beyond the baseline, even if a large file replaced it.
+pub(super) fn verify_current_content(target: &Path, expected: &[u8]) -> WfResult<()> {
+    let max_bytes = expected.len().saturating_add(1);
     let file = fs::File::open(target).map_err(|_| "File not found".to_string())?;
     let mut current = Vec::with_capacity(max_bytes.min(64 * 1024));
     file.take(max_bytes as u64)
         .read_to_end(&mut current)
         .map_err(|e| format!("Failed to read file: {}", e))?;
-    Ok(current)
+    if current != expected {
+        return Err("File changed externally".to_string());
+    }
+    Ok(())
 }
 
 /// Open one explicit regular file without following a symlink/reparse-point

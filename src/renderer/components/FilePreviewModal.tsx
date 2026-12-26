@@ -8,10 +8,7 @@
  *   and temporary source mode; the document survives embedded/fullscreen changes.
  * - **Settings Markdown**: its existing preview/edit entry uses a CM source editor.
  *
- * Edit capability comes from two sources (either is sufficient):
- * 1. `workspacePath` prop — Rust workspace_files via `useWorkspaceFileService`
- * 2. Explicit `onSave` — when caller provides save logic directly
- *    (e.g. Settings panels editing `~/.myagents/agents/...`)
+ * Edits always go through the workspace file service.
  */
 import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -109,8 +106,8 @@ interface FilePreviewModalProps {
     onClose: () => void;
     /** Callback after file is saved successfully */
     onSaved?: () => void;
-    /** External save handler — enables editing even without Tab context */
-    onSave?: (content: string) => Promise<void>;
+    /** Settings keeps the lightweight preview/edit switch and does not watch or rename the file. */
+    settingsDocument?: 'existing' | 'missing';
     /** External reveal-in-finder handler — enables "Open in Finder" without Tab context */
     onRevealFile?: () => Promise<void>;
     /** Workspace authority for workspace files. External documents resolve
@@ -387,7 +384,7 @@ export default function FilePreviewModal({
     error = null,
     onClose,
     onSaved,
-    onSave,
+    settingsDocument,
     onRevealFile,
     workspacePath = null,
     onRenamed,
@@ -453,14 +450,9 @@ export default function FilePreviewModal({
 
     const fileService = useWorkspaceFileService(workspacePath);
 
-    // Phase E (PRD 0.2.7): the legacy `apiPost('/agent/save-file')` fallback
-    // is removed — workspace edits go through Rust workspace_files
-    // exclusively. Edit is enabled when `workspacePath` is provided
-    // (fileService.saveFile path) OR an explicit `onSave` prop overrides
-    // (Settings panels editing `~/.myagents/agents/...`).
     // Rich documents are read-only — never engage the edit machinery (autosave,
     // Monaco, the 预览/编辑 segment) even when a workspacePath is present.
-    const canEdit = !richDocKind && !!(workspacePath || onSave);
+    const canEdit = !richDocKind && !!workspacePath;
     // Reveal: explicit `onRevealFile` prop OR `workspacePath` (modal asks
     // fileService directly). Phase D.5 red-line: routes go through Rust
     // workspace_files, never sidecar HTTP. Either path is acceptable, so
@@ -469,7 +461,7 @@ export default function FilePreviewModal({
     const canReveal = !!(onRevealFile || workspacePath || localPath);
 
     const isMarkdown = useMemo(() => isMarkdownFile(name), [name]);
-    const isWorkspaceMarkdown = isMarkdown && canEdit && !!workspacePath && !onSave;
+    const isWorkspaceMarkdown = isMarkdown && canEdit && !settingsDocument;
     const markdownEditorRef = useRef<MarkdownEditorHandle>(null);
     const [markdownSourceMode, setMarkdownSourceMode] = useState(false);
     const conflictDiskRef = useRef<string | null>(null);
@@ -487,8 +479,9 @@ export default function FilePreviewModal({
     const isDirectEdit = canEdit;
 
     // ─── State ───────────────────────────────────────────────────────────────
-    // Only onSave-owned Settings Markdown retains the preview/edit segment.
+    // Only Settings Markdown retains the preview/edit segment.
     // Workspace Markdown always opens the unified editable surface.
+    const settingsRef = useRef(settingsDocument);
     const [mdViewMode, setMdViewMode] = useState<'preview' | 'edit'>(initialEditMode ? 'edit' : 'preview');
     const [editContent, setEditContent] = useState(content);
     const [savedContent, setSavedContent] = useState(content); // Last saved baseline (for diff/dirty)
@@ -538,6 +531,7 @@ export default function FilePreviewModal({
             return;
         }
         relocationRef.current = null;
+        settingsRef.current = settingsDocument;
         documentGenerationRef.current += 1;
         pathGenerationRef.current += 1;
         markdownEditorRef.current?.invalidateImports();
@@ -554,7 +548,7 @@ export default function FilePreviewModal({
         editContentRef.current = content;
         setSavedContent(content);
         setMoreMenuOpen(false);
-    }, [content, path, name, workspacePath, isWorkspaceMarkdown]);
+    }, [content, path, name, workspacePath, isWorkspaceMarkdown, settingsDocument]);
 
     // Reset markdown view-mode + cancel any in-flight inline rename when the
     // file identity changes. Modal is reused for split-view file switches
@@ -601,8 +595,6 @@ export default function FilePreviewModal({
 
     // ─── Save logic (shared by auto-save and manual save) ────────────────────
     // Stable refs for save dependencies to avoid re-creating callbacks
-    const onSaveRef = useRef(onSave);
-    onSaveRef.current = onSave;
     const fileServiceRef = useRef(fileService);
     fileServiceRef.current = fileService;
     const pathRef = useRef(path);
@@ -614,14 +606,13 @@ export default function FilePreviewModal({
     const onExternalContentUpdatedRef = useRef(onExternalContentUpdated);
     onExternalContentUpdatedRef.current = onExternalContentUpdated;
 
-    /** Core save function — saves the given content string. Phase E (PRD 0.2.7):
-     *  workspace-relative paths go through `fileService.saveFile` (Rust
-     *  `cmd_workspace_save_file`); explicit `onSave` prop still takes
-     *  precedence for non-workspace surfaces (Settings panels editing
-     *  `~/.myagents/...` files via direct fs writes). */
-    const executeSave = useCallback(async (contentToSave: string, expectedContent?: string) => {
-        if (onSaveRef.current) {
-            await onSaveRef.current(contentToSave);
+    const executeSave = useCallback(async (contentToSave: string, expectedContent: string) => {
+        if (settingsRef.current) {
+            await fileServiceRef.current.saveSettingsFile({
+                path: pathRef.current,
+                content: contentToSave,
+                expectedContent: settingsRef.current === 'missing' ? null : expectedContent,
+            });
         } else if (fileServiceRef.current.isAvailable) {
             await fileServiceRef.current.saveFile({
                 path: pathRef.current,
@@ -666,7 +657,7 @@ export default function FilePreviewModal({
     }, [readEditContent]);
     const workspaceChangeSignal = useWorkspaceChangeSignal(
         workspacePath,
-        Boolean(workspacePath && path && !onSave),
+        Boolean(workspacePath && path && !settingsDocument),
         applyPathMoves,
     );
 
@@ -698,7 +689,7 @@ export default function FilePreviewModal({
     }, []);
 
     const revalidateOpenFile = useCallback(async () => {
-        if (!workspacePath || onSaveRef.current || richDocKind || !fileServiceRef.current.isAvailable) return false;
+        if (!workspacePath || settingsRef.current || richDocKind || !fileServiceRef.current.isAvailable) return false;
         const targetPath = pathRef.current;
         if (!targetPath) return false;
         const reqId = ++liveReloadReqIdRef.current;
@@ -823,7 +814,7 @@ export default function FilePreviewModal({
     // commit handler (which depends on `handleManualFlush`) lives further
     // down — `handleRenameCommit` is the forward-declared ref filled in
     // below; the toolbar reads it via `handleRenameCommitRef.current`.
-    const canRename = !!workspacePath;
+    const canRename = !!workspacePath && !settingsDocument;
     const [isEditingName, setIsEditingName] = useState(false);
     const [nameDraft, setNameDraft] = useState(name);
     const [renameInFlight, setRenameInFlight] = useState(false);
@@ -857,7 +848,7 @@ export default function FilePreviewModal({
     const doAutoSave = useCallback((contentToSave: string) => {
         if (contentToSave === savedContentRef.current) return;
         if (fileUnavailableRef.current) { setAutoSaveStatus('error'); return; }
-        const oversized = !!markdownEditorRef.current && !onSaveRef.current && new TextEncoder().encode(contentToSave).byteLength > 2 * 1024 * 1024;
+        const oversized = !!markdownEditorRef.current && !settingsRef.current && new TextEncoder().encode(contentToSave).byteLength > 2 * 1024 * 1024;
         setMarkdownOversized(oversized);
         if (oversized) { setAutoSaveStatus('error'); return; }
         if (externalUpdatePendingRef.current) {
@@ -881,6 +872,7 @@ export default function FilePreviewModal({
             try {
                 await executeSave(contentToSave, expectedContent);
                 if (!isMountedRef.current || generation !== documentGenerationRef.current) return;
+                if (settingsRef.current) settingsRef.current = 'existing';
                 setFileUnavailable(false);
                 // Always update the ref (drives `flushAndClose`'s dirty check)
                 // unless an external-update conflict appeared while this save
@@ -903,7 +895,7 @@ export default function FilePreviewModal({
                     }
                     if (savedIndicatorTimerRef.current) clearTimeout(savedIndicatorTimerRef.current);
                     savedIndicatorTimerRef.current = setTimeout(() => {
-                        if (isMountedRef.current) setAutoSaveStatus('idle');
+                        if (isMountedRef.current) setAutoSaveStatus(status => status === 'saved' ? 'idle' : status);
                     }, 2000);
                 }
                 onSavedRef.current?.();
@@ -918,7 +910,12 @@ export default function FilePreviewModal({
                 if (!isMountedRef.current || generation !== documentGenerationRef.current) return;
                 if (isWorkspaceSaveConflict(err)) {
                     setAutoSaveStatus('idle');
-                    void revalidateOpenFileRef.current();
+                    if (settingsRef.current) {
+                        externalUpdatePendingRef.current = true;
+                        setExternalUpdatePending(true);
+                    } else {
+                        void revalidateOpenFileRef.current();
+                    }
                     return;
                 }
                 setAutoSaveStatus('error');
@@ -1027,9 +1024,7 @@ export default function FilePreviewModal({
     //
     // Rename uses fileService.rename → Rust `cmd_workspace_rename` (validates
     // Windows reserved names, path traversal, collision; rejects with error
-    // string). Available only when `workspacePath` is set — Settings panels
-    // editing `~/.myagents/agents/...` (which use the `onSave` prop) keep
-    // the filename as a static span.
+    // string). Settings documents have fixed names.
     useEffect(() => {
         handleRenameCommitRef.current = async (next: string) => {
             // Synchronous in-flight guard: Enter on the input followed
@@ -1219,6 +1214,10 @@ export default function FilePreviewModal({
         try {
             if (onRevealFile) {
                 await onRevealFile();
+            } else if (settingsDocument && workspacePath) {
+                // The settings file may not exist yet. Reveal its workspace as before.
+                const { open } = await import('@tauri-apps/plugin-shell');
+                await open(workspacePath);
             } else if (workspacePath) {
                 // No explicit override → modal handles it via the workspace
                 // file service. `pathRef.current` reflects the latest path
@@ -1230,7 +1229,7 @@ export default function FilePreviewModal({
         } catch {
             toastRef.current.error(tRef.current('workspaceFiles.common.openFolderFailed'));
         }
-    }, [canReveal, localPath, onRevealFile, workspacePath]);
+    }, [canReveal, localPath, onRevealFile, settingsDocument, workspacePath]);
 
     const renderMoreMenu = (compact: boolean) => {
         const iconClass = compact ? 'h-3.5 w-3.5' : 'h-4 w-4';
@@ -1506,7 +1505,28 @@ export default function FilePreviewModal({
         await pending;
         return accepted;
     };
-    const conflictControls = isWorkspaceMarkdown && <>
+    const reloadSettingsDocument = async () => {
+        const generation = documentGenerationRef.current;
+        const draft = readEditContent();
+        const baseline = savedContentRef.current;
+        try {
+            const disk = await fileService.readSettingsFile(path);
+            if (!isMountedRef.current || generation !== documentGenerationRef.current ||
+                draft !== readEditContent() || isSavingRef.current || savedContentRef.current !== baseline) return;
+            if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+            settingsRef.current = disk === null ? 'missing' : 'existing';
+            acceptComparison(disk ?? '', true);
+            setEditContent(disk ?? '');
+        } catch {
+            toast.error(t('settings:agentSettings.common.documentReadFailed', { name }));
+        }
+    };
+    const conflictControls = settingsDocument && (externalUpdatePending || autoSaveStatus === 'error') ? (
+        <div role="alert" className="flex items-center justify-between gap-2 px-4 py-1 text-xs text-[var(--ink-muted)]">
+            <span>{externalUpdatePending ? t('app:markdownEditor.conflict.paused') : t('settings:agentSettings.common.saveFailed')}</span>
+            <button onClick={() => void reloadSettingsDocument()}>{t('settings:agentSettings.common.discardAndReload')}</button>
+        </div>
+    ) : isWorkspaceMarkdown && <>
         {markdownOversized && <div role="alert" className="px-4 py-1 text-xs text-[var(--error)]">{t('app:markdownEditor.oversized')}</div>}
         {(fileUnavailable || autoSaveStatus === 'error') && <div className="px-4 py-1 text-xs"><button disabled={copyBusy} onClick={() => { void copyMarkdownDraft().catch(() => toast.error(t('app:markdownEditor.conflict.failed'))); }}>{t('app:markdownEditor.conflict.copy')}</button></div>}
         {externalUpdatePending && <div className="flex items-center justify-between gap-2 px-4 py-1 text-xs text-[var(--ink-muted)]"><span>{t('app:markdownEditor.conflict.paused')}</span><button onClick={() => {

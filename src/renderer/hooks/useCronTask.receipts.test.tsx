@@ -61,6 +61,7 @@ describe('Task snapshot receipt ownership', () => {
           onExecutionComplete,
         }),
       );
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
       act(() => result.current.restoreFromTask(task('old')));
       act(() => {
         if (event === 'refresh') void result.current.refresh();
@@ -77,6 +78,9 @@ describe('Task snapshot receipt ownership', () => {
       expect(result.current.state.task?.id).toBe('new');
       expect(onComplete).not.toHaveBeenCalled();
       expect(onExecutionComplete).not.toHaveBeenCalled();
+      const diagnostics = JSON.stringify(consoleError.mock.calls);
+      consoleError.mockRestore();
+      expect(diagnostics).not.toContain('old error');
     },
   );
   it('does not notify the next Session even if the old task projection is still present', async () => {

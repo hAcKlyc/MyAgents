@@ -717,8 +717,6 @@ pub fn run() {
             browser::cmd_browser_close,
             // File utility commands
             commands::cmd_read_workspace_file,
-            commands::cmd_write_workspace_file,
-            commands::cmd_delete_workspace_file,
             commands::cmd_read_file_base64,
             commands::cmd_open_file,
             config_io::cmd_fsync_path,
@@ -766,6 +764,8 @@ pub fn run() {
             workspace_files::attachment_export::cmd_export_tool_attachment,
             workspace_files::attachment_export::cmd_read_tool_attachment_bytes,
             workspace_files::save_file::cmd_workspace_save_file,
+            workspace_files::save_file::cmd_workspace_save_settings_file,
+            workspace_files::save_file::cmd_workspace_delete_introduction,
             workspace_files::claude_md::cmd_workspace_read_claude_md,
             workspace_files::claude_md::cmd_workspace_write_claude_md,
             workspace_files::crud::cmd_workspace_new_file,

@@ -5798,7 +5798,7 @@ export default function Chat({
         currentValue,
         stoppedCronRecovery.prompt,
       );
-      chatInputRef.current?.setValue(nextValue);
+      chatInputRef.current?.setValue(nextValue, chatInputRef.current.getQueryContext());
       chatInputRef.current?.focus();
     }
     setStoppedCronRecovery(null);
@@ -5840,7 +5840,7 @@ export default function Chat({
       const prefix = currentValue ? '\n' : '';
       const quote = `${prefix}${formatQuote(selectedText)}\n${t('shell.selection.quotePrompt')}`;
       const appended = currentValue + quote;
-      chatInputRef.current?.setValue(appended);
+      chatInputRef.current?.setValue(appended, chatInputRef.current.getQueryContext());
       // Move cursor to end + scroll textarea to bottom so user sees the appended quote
       setTimeout(() => {
         const textarea = inputRef.current;

@@ -14,6 +14,8 @@ const mocks = vi.hoisted(() => ({
   moves: new Set<(moves: { oldPath: string; newPath: string }[]) => void>(),
   readPreview: vi.fn(),
   saveFile: vi.fn(),
+  saveSettingsFile: vi.fn(),
+  readSettingsFile: vi.fn(),
   saveMarkdownCopy: vi.fn(),
   checkPaths: vi.fn(),
   rename: vi.fn(),
@@ -31,6 +33,8 @@ vi.mock('@/hooks/useWorkspaceFileService', () => ({
     isAvailable: true,
     readPreview: mocks.readPreview,
     saveFile: mocks.saveFile,
+    saveSettingsFile: mocks.saveSettingsFile,
+    readSettingsFile: mocks.readSettingsFile,
     saveMarkdownCopy: mocks.saveMarkdownCopy,
     checkPaths: mocks.checkPaths,
     rename: mocks.rename,
@@ -122,6 +126,58 @@ describe('FilePreviewModal live reload', () => {
   afterEach(() => {
     cleanup();
     vi.clearAllMocks();
+  });
+
+  it('retains the settings draft through a conflict and a failed reload until explicit discard', async () => {
+    const ref = createRef<FilePreviewHandle>();
+    const name = 'UPDATE_MEMORY.md';
+    mocks.saveSettingsFile.mockRejectedValueOnce('File changed externally');
+    mocks.readSettingsFile.mockRejectedValueOnce('unreadable').mockResolvedValueOnce('external');
+    render(<FilePreviewModal {...baseProps} name={name} path={name} ref={ref} settingsDocument="existing" initialEditMode />);
+    const editor = await screen.findByTestId('markdown-editor');
+    expect(editor).toHaveAttribute('data-source-mode', 'true');
+    fireEvent.change(editor, { target: { value: 'draft' } });
+    await act(async () => { expect(await ref.current?.prepareTransition()).toBe(false); });
+    expect(mocks.saveSettingsFile).toHaveBeenCalledWith({ path: name, content: 'draft', expectedContent: 'old content' });
+    const reload = screen.getByRole('button', { name: '放弃修改并重新加载' });
+    await act(async () => { fireEvent.click(reload); });
+    expect(editor).toHaveValue('draft');
+    await act(async () => { fireEvent.click(reload); });
+    expect(editor).toHaveValue('external');
+    fireEvent.change(editor, { target: { value: 'next' } });
+    await act(async () => { expect(await ref.current?.prepareTransition()).toBe(true); });
+    expect(mocks.saveSettingsFile).toHaveBeenLastCalledWith({ path: name, content: 'next', expectedContent: 'external' });
+    expect(mocks.saveFile).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reload action when the previous success indicator expires after a failed save', async () => {
+    const ref = createRef<FilePreviewHandle>();
+    render(<FilePreviewModal {...baseProps} ref={ref} settingsDocument="existing" initialEditMode />);
+    const editor = await screen.findByTestId('markdown-editor');
+    vi.useFakeTimers();
+    try {
+      fireEvent.change(editor, { target: { value: 'saved' } });
+      await act(async () => { expect(await ref.current?.prepareTransition()).toBe(true); });
+      mocks.saveSettingsFile.mockRejectedValueOnce('File not found');
+      fireEvent.change(editor, { target: { value: 'draft' } });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2100); });
+      expect(screen.getByRole('button', { name: '放弃修改并重新加载' })).toBeVisible();
+      expect(editor).toHaveValue('draft');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('creates missing HEARTBEAT.md just once and checks the saved version on subsequent edits', async () => {
+    const ref = createRef<FilePreviewHandle>();
+    const name = 'HEARTBEAT.md';
+    render(<FilePreviewModal {...baseProps} name={name} path={name} ref={ref} settingsDocument="missing" content="" initialEditMode />);
+    const editor = await screen.findByTestId('markdown-editor');
+    for (const [content, expectedContent] of [['one', null], ['two', 'one']]) {
+      fireEvent.change(editor, { target: { value: content } });
+      await act(async () => { expect(await ref.current?.prepareTransition()).toBe(true); });
+      expect(mocks.saveSettingsFile).toHaveBeenLastCalledWith({ path: name, content, expectedContent });
+    }
   });
 
   async function openLineComparison() {

@@ -574,7 +574,7 @@ vi.mock('@/config/services/agentConfigService', () => ({
     if (mocks.project.purpose !== 'team-ai') await mocks.patchAgentConfig(mocks.agent.id, patch);
   }),
   getProjectAgent: vi.fn(() => mocks.agent),
-  getAgentById: vi.fn(() => mocks.agent),
+  getAgentById: vi.fn((_, id) => id === 'other' ? { ...mocks.agent, id } : mocks.agent),
   supportsPrimarySession: vi.fn(() => false),
   primaryNotificationChecked: vi.fn(() => false),
 }));
@@ -953,6 +953,71 @@ describe('App helper launch', () => {
     expect(primaryTabs).toHaveLength(1);
     expect(mocks.ensureSessionSidecar).toHaveBeenCalledWith('shared-primary', '/published-workspace', 'tab', primaryTabs[0].id);
     expect(mocks.createSession).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('honors the last primary click when the first resolves early=%s', async firstEarly => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    const pending: Array<(id: string) => void> = [];
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_ensure_primary_session'
+      ? new Promise(resolve => pending.push(sessionId => resolve({ sessionId }))) : undefined);
+    const open = latestSidebarProps().onOpenPrimarySession;
+    const first = open(mocks.project);
+    await waitFor(() => expect(pending).toHaveLength(1));
+    const last = open({ ...mocks.project, id: 'second', agentId: 'other' });
+    await waitFor(() => expect(pending).toHaveLength(2));
+    const resolveFirst = () => act(async () => { pending[0]('published'); await first; });
+    const resolveLast = () => act(async () => { pending[1]('shared-primary'); await last; });
+    if (firstEarly) { await resolveFirst(); await resolveLast(); }
+    else { await resolveLast(); await resolveFirst(); }
+    const { tabs, activeTabId } = latestTabbarProps();
+    expect(tabs.find(tab => tab.id === activeTabId)?.sessionId).toBe('shared-primary');
+    expect(tabs.some(tab => tab.sessionId === 'published')).toBe(false);
+  });
+
+  it('keeps the latest primary click when a previous optimistic Tab rolls back', async () => {
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    let rejectFirst!: () => void;
+    let completeSecond!: () => void;
+    mocks.ensureSessionSidecar.mockImplementationOnce(() => new Promise((_, reject) => {
+      rejectFirst = () => reject(new Error('startup failed'));
+    }));
+    tauriCoreMocks.invoke.mockImplementation(async (cmd, args) => {
+      if (cmd !== 'cmd_ensure_primary_session') return undefined;
+      if (args?.agentId === 'other') return new Promise(resolve => {
+        completeSecond = () => resolve({ sessionId: 'shared-primary' });
+      });
+      return { sessionId: 'published' };
+    });
+    const open = latestSidebarProps().onOpenPrimarySession;
+    let first!: Promise<void>;
+    await act(async () => { first = open(mocks.project); });
+    await waitFor(() => expect(rejectFirst).toBeDefined());
+    const second = open({ ...mocks.project, id: 'second', agentId: 'other' });
+    await waitFor(() => expect(completeSecond).toBeDefined());
+    await act(async () => { rejectFirst(); await first; });
+    await act(async () => { completeSecond(); await second; });
+    const { tabs, activeTabId } = latestTabbarProps();
+    expect(tabs.find(tab => tab.id === activeTabId)?.sessionId).toBe('shared-primary');
+  });
+
+  it('respects manual navigation during the primary metadata read', async () => {
+    const { getSessions } = await import('@/api/sessionClient');
+    render(<App />);
+    await screen.findByTestId('launcher-page');
+    tauriCoreMocks.invoke.mockImplementation(async cmd => cmd === 'cmd_ensure_primary_session' ? { sessionId: 'shared-primary' } : undefined);
+    let finish!: () => void;
+    vi.mocked(getSessions).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve([{ id: 'shared-primary', agentDir: '/published-workspace', title: 'Primary' } as Awaited<ReturnType<typeof getSessions>>[number]]);
+    }));
+    const opening = latestSidebarProps().onOpenPrimarySession(mocks.project);
+    await waitFor(() => expect(finish).toBeDefined());
+    await act(async () => { await latestSidebarProps().onOpenSettings(); });
+    const selected = latestTabbarProps().activeTabId;
+    await act(async () => { finish(); await opening; });
+    expect(latestTabbarProps().activeTabId).toBe(selected);
+    expect(latestTabbarProps().tabs.some(tab => tab.sessionId === 'shared-primary')).toBe(false);
   });
 
   it('uses current capacity even for a fork callback captured before opening other tabs', async () => {

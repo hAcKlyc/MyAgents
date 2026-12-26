@@ -150,6 +150,33 @@ fn unconfirmed_transport_response(session_id: &str, error: String) -> Background
     }
 }
 
+// Both the response and serde errors can contain private model output. Keep
+// business fields on the receipt and expose only controlled transport errors.
+fn parse_background_response<'a>(
+    body: &str,
+    status: u16,
+    session_id: &str,
+    trace: PerfTrace<'a>,
+) -> (BackgroundTurnResponse, PerfTrace<'a>) {
+    let trace = trace.size_bytes(body.len() as u64).detail("statusCode", status);
+    match serde_json::from_str::<BackgroundTurnResponse>(body) {
+        Ok(mut result) => {
+            result.status.get_or_insert(status);
+            let trace = trace
+                .status(if result.success { "ok" } else { "error" })
+                .detail("aiRequestedExit", result.ai_requested_exit.unwrap_or(false));
+            (result, trace)
+        }
+        Err(_) => (
+            unconfirmed_transport_response(
+                session_id,
+                "[sidecar] Failed to parse background response JSON".into(),
+            ),
+            trace.status("error").detail("error", "invalid_response"),
+        ),
+    }
+}
+
 fn runtime_source_from_runtime_config(
     runtime_config: Option<&serde_json::Value>,
 ) -> Option<String> {
@@ -443,57 +470,18 @@ async fn execute_background_turn<R: Runtime, P: serde::Serialize>(
         }
     };
 
-    ulog_info!(
-        "[sidecar] Background turn {} response: status={}, body={}",
-        execution_id,
-        status,
-        body.chars().take(500).collect::<String>()
-    );
-
-    // Parse response
-    let mut result: BackgroundTurnResponse = match serde_json::from_str(&body) {
-        Ok(result) => result,
-        Err(error) => {
-            let message = format!(
-                "[sidecar] Failed to parse response JSON: {} (body: {})",
-                error, body
-            );
-            emit_perf_trace(
-                PerfTrace::new(PerfTraceName::BackgroundJob, trace_operation)
-                    .duration_ms(elapsed_ms(cron_started))
-                    .session_id(Some(&session_id))
-                    .runtime(Some(&execution_runtime))
-                    .status("error")
-                    .detail("executionId", &execution_id)
-                    .detail("statusCode", status.as_u16())
-                    .detail("error", &message),
-            );
-            return Ok(unconfirmed_transport_response(&session_id, message));
-        }
-    };
-    if result.status.is_none() {
-        result.status = Some(status.as_u16());
-    }
-
-    ulog_info!(
-        "[sidecar] Background turn {} parsed response: success={}, error={:?}, ai_requested_exit={:?}",
-        execution_id,
-        result.success,
-        result.error,
-        result.ai_requested_exit
-    );
-    emit_perf_trace(
+    let (result, trace) = parse_background_response(
+        &body,
+        status.as_u16(),
+        &session_id,
         PerfTrace::new(PerfTraceName::BackgroundJob, trace_operation)
             .duration_ms(elapsed_ms(cron_started))
             .session_id(Some(&session_id))
             .runtime(Some(&execution_runtime))
-            .status(if result.success { "ok" } else { "error" })
             .detail("executionId", &execution_id)
-            .detail("statusCode", status.as_u16())
-            .detail("isNewSidecar", sidecar_is_new)
-            .detail("aiRequestedExit", result.ai_requested_exit.unwrap_or(false)),
+            .detail("isNewSidecar", sidecar_is_new),
     );
-
+    emit_perf_trace(trace);
     Ok(result)
 }
 
@@ -576,6 +564,34 @@ mod tests {
             response.error.as_deref(),
             Some("response connection closed")
         );
+    }
+
+    #[test]
+    fn background_response_keeps_private_fields_only_on_valid_receipts() {
+        let parse = |body: &str| {
+            let (response, trace) = parse_background_response(
+                body,
+                200,
+                "session",
+                PerfTrace::new(PerfTraceName::BackgroundJob, "test"),
+            );
+            // emit_perf_trace is the only response log. It prints these fields.
+            assert!(!format!("{trace:?}").contains("PRIVATE"));
+            assert_eq!(trace.size_bytes, Some(body.len() as u64));
+            response
+        };
+        let success = parse(r#"{"success":true,"outputText":"PRIVATE_OUTPUT"}"#);
+        assert_eq!(success.output_text.as_deref(), Some("PRIVATE_OUTPUT"));
+        assert_eq!(success.status, Some(200));
+        let failure = parse(r#"{"success":false,"status":409,"error":"PRIVATE_ERROR"}"#);
+        assert_eq!(failure.error.as_deref(), Some("PRIVATE_ERROR"));
+        assert_eq!(failure.status, Some(409));
+
+        for body in [r#"{"success":"PRIVATE_VALUE"}"#, "PRIVATE_BODY"] {
+            let response = parse(body);
+            assert!(response.termination_unconfirmed);
+            assert!(!response.error.unwrap().contains("PRIVATE"));
+        }
     }
 
     #[test]

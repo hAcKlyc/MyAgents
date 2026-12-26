@@ -26,7 +26,7 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
   const toastRef = useRef(toast);
   useEffect(() => { toastRef.current = toast; }, [toast]);
 
-  const [previewFile, setPreviewFile] = useState<{ name: string; content: string; size: number; path: string } | null>(null);
+  const [previewFile, setPreviewFile] = useState<{ workspace: string; content: string } | null>(null);
   const [moreSettingsOpen, setMoreSettingsOpen] = useState(false);
 
   const updateConfig = useCallback(async (patch: Partial<MemoryAutoUpdateConfig>) => {
@@ -47,7 +47,6 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
   }, [agent.id, agent.memoryAutoUpdate, onAgentChanged, t]);
 
   // Resolve file path (cross-platform separator)
-  const filePath = `${workspacePath}${workspacePath.includes('\\') ? '\\' : '/'}UPDATE_MEMORY.md`;
 
   const ensureRuleSubstrate = useCallback(async (): Promise<boolean> => {
     try {
@@ -93,21 +92,8 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
   const handleOpenFile = useCallback(async () => {
     const { ok, content } = await ensureFile();
     if (!ok) return;
-    setPreviewFile({ name: 'UPDATE_MEMORY.md', content, size: new TextEncoder().encode(content).length, path: filePath });
-  }, [ensureFile, filePath]);
-
-  const handleDirectSave = useCallback(async (content: string) => {
-    const { invoke } = await import('@tauri-apps/api/core');
-    await invoke('cmd_write_workspace_file', { path: filePath, content });
-  }, [filePath]);
-
-  const handleRevealFile = useCallback(async () => {
-    if (!previewFile) return;
-    const parentDir = previewFile.path.substring(0, previewFile.path.lastIndexOf('/'))
-      || previewFile.path.substring(0, previewFile.path.lastIndexOf('\\'));
-    const { open } = await import('@tauri-apps/plugin-shell');
-    await open(parentDir);
-  }, [previewFile]);
+    setPreviewFile({ workspace: workspacePath, content });
+  }, [ensureFile, workspacePath]);
 
   const enabled = config?.enabled ?? false;
   const intervalHours = config?.intervalHours ?? 24;
@@ -260,16 +246,16 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
       </div>
 
       {/* FilePreviewModal */}
-      {previewFile && (
+      {previewFile && previewFile.workspace === workspacePath && (
         <Suspense fallback={null}>
           <FilePreviewModal
-            name={previewFile.name}
+            name="UPDATE_MEMORY.md"
             content={previewFile.content}
-            size={previewFile.size}
-            path={previewFile.path}
+            size={new TextEncoder().encode(previewFile.content).length}
+            path="UPDATE_MEMORY.md"
+            workspacePath={previewFile.workspace}
+            settingsDocument="existing"
             onClose={() => setPreviewFile(null)}
-            onSave={handleDirectSave}
-            onRevealFile={handleRevealFile}
           />
         </Suspense>
       )}
