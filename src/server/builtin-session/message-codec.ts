@@ -1,3 +1,4 @@
+import { parseStoredAssistantBlocks } from '../../shared/sessionTranscript';
 import type { SessionMessage } from '../types/session';
 import type { ContentBlock, MessageWire } from './types';
 
@@ -8,7 +9,7 @@ export function stripPlaywrightResults(content: ContentBlock[]): ContentBlock[] 
   return content.map(block => {
     if (
       block.type === 'tool_use' &&
-      block.tool?.name.startsWith('mcp__playwright__') &&
+      typeof block.tool?.name === 'string' && block.tool.name.startsWith('mcp__playwright__') &&
       block.tool.result &&
       block.tool.result !== PLAYWRIGHT_RESULT_SENTINEL
     ) {
@@ -50,21 +51,11 @@ export function messageWireToSessionMessage(msg: MessageWire): SessionMessage {
 }
 
 export function sessionMessageToMessageWire(storedMsg: SessionMessage): MessageWire {
-  let parsedContent: string | ContentBlock[] = storedMsg.content;
-  if (storedMsg.content.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(storedMsg.content);
-      if (Array.isArray(parsed)) {
-        parsedContent = parsed as ContentBlock[];
-      }
-    } catch {
-      // Keep as string if parse fails.
-    }
-  }
+  const blocks = parseStoredAssistantBlocks(storedMsg.role, storedMsg.content);
   return {
     id: storedMsg.id,
     role: storedMsg.role,
-    content: parsedContent,
+    content: (blocks as ContentBlock[] | null) ?? storedMsg.content,
     timestamp: storedMsg.timestamp,
     ...(storedMsg.turnId ? { turnId: storedMsg.turnId } : {}),
     ...(storedMsg.transcriptState ? { transcriptState: storedMsg.transcriptState } : {}),

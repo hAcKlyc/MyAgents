@@ -188,7 +188,7 @@ function getRuntimeSessionId(): string {
 function sessionMessageToReplayMessage(message: SessionMessage): SessionEngineReplayMessage {
   return {
     ...message,
-    content: shrinkReplayContentForClient(message.content),
+    content: shrinkReplayContentForClient(message.content, message.role),
   };
 }
 

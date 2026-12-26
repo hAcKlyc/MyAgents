@@ -253,7 +253,7 @@ function messageWireToReplayMessage(message: MessageWire | SessionMessage): Sess
   const strippedContent = typeof message.content !== 'string'
     ? stripPlaywrightResults(message.content)
     : message.content;
-  const content = shrinkReplayContentForClient(strippedContent);
+  const content = shrinkReplayContentForClient(strippedContent, message.role);
   return {
     id: message.id,
     role: message.role,

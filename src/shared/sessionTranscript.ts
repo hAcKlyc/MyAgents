@@ -303,22 +303,27 @@ export function projectTranscriptToolInput(tool: TranscriptObject): TranscriptOb
   };
 }
 
+/** Only assistant rows encode blocks as JSON. User JSON is literal text. */
+export function parseStoredAssistantBlocks(
+  role: SessionMessage['role'], content: string,
+): (TranscriptObject & { type: string })[] | null {
+  if (role !== 'assistant' || !content.startsWith('[')) return null;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    return Array.isArray(parsed) && parsed.every(block => typeof object(block)?.type === 'string') ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Assign product block identities once when importing an existing message. */
 export function fromStoredTranscriptMessage(message: SessionMessage): TranscriptMessage {
-  let content: TranscriptContent = message.content;
-  if (message.role === 'assistant' && message.content.startsWith('[')) {
-    try {
-      const parsed: unknown = JSON.parse(message.content);
-      if (Array.isArray(parsed) && parsed.every(value => value && typeof value === 'object' && typeof value.type === 'string')) {
-        content = parsed.map((block, index) => ({
-          ...block, id: typeof block.id === 'string' ? block.id : `${message.id}:block:${index}`,
-          ...(object(block.tool) ? { tool: importToolInput(object(block.tool)!) } : {}),
-        }));
-      }
-    } catch {
-      // Legacy plain text that starts with '[' remains plain text on fork.
-    }
-  }
+  const blocks = parseStoredAssistantBlocks(message.role, message.content);
+  if (!blocks) return { ...message };
+  const content = blocks.map((block, index) => ({
+    ...block, id: typeof block.id === 'string' ? block.id : `${message.id}:block:${index}`,
+    ...(object(block.tool) ? { tool: importToolInput(object(block.tool)!) } : {}),
+  }));
   return { ...message, content };
 }
 

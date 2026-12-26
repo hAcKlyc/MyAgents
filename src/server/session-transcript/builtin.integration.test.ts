@@ -316,6 +316,31 @@ afterEach(async () => {
 });
 
 describe('builtin V2 execution independent of product storage', () => {
+  it('keeps literal user JSON across cold init, paging, replay and a follow-up', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const { id } = await store.createSession(workspace, { runtime: 'builtin' });
+    const inputs = ['[null]', '[ 1, 2 ]', '[{"type":"text","text":"原文"}]',
+      JSON.stringify([{ type: 'tool_use', tool: { name: 'Read', id: 'call', result: 'x'.repeat(270_000) } }])];
+    const rows = inputs.map((content, i) => ({
+      role: 'user' as const, id: `literal-${i}`, timestamp: new Date().toISOString(), content,
+    }));
+    const { cursor } = await store.loadSessionTranscript(id);
+    expect(await store.appendSessionMessages(id, cursor, rows)).toMatchObject({ ok: true });
+    expect(await store.publishSessionForHandoff(id)).toBe(true);
+    await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const page = agent.getBuiltinLiveSessionSnapshot(id, { page: { before: 'literal-2', from: null, limit: 2 } });
+    expect(page?.inMemoryMessages.map(row => row.content)).toEqual(inputs.slice(0, 2));
+    expect(engine.getStreamReplaySnapshot().replayMessages.map(row => row.content)).toEqual(inputs);
+    const sent = await engine.sendDesktopMessage({
+      text: 'continue', images: [], sessionId: id, workspacePath: workspace, scenario: { type: 'desktop' },
+    });
+    expect(sent.success).toBe(true);
+    expect(await engine.waitIdle(2_000, 10)).toBe(true);
+    expect(agent.getMessages().filter(row => row.role === 'user').map(row => row.content)).toEqual([...inputs, 'continue']);
+  });
+
   it('authorizes the first Launcher quote after a cold owned birth and a rejected source', async () => {
     const workspacePath = join(state.home, 'launcher-quote');
     await mkdir(workspacePath);

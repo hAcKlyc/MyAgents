@@ -16,10 +16,12 @@ function toolIdentity(tool: TranscriptObject): TranscriptObject {
 }
 
 function displayContent(content: TranscriptContent): TranscriptContent {
-  const value = typeof content === 'string' ? content : content.map(block => ({
+  // V2 already distinguishes literal text from structured assistant blocks.
+  if (typeof content === 'string') return content;
+  const value = content.map(block => ({
     ...block, ...(object(block.tool) ? { tool: toolIdentity(block.tool) } : {}),
   }));
-  return shrinkReplayContentForClient(value) as TranscriptContent;
+  return shrinkReplayContentForClient(value, 'assistant') as TranscriptContent;
 }
 
 /** Stable display targets, not a second raw transcript transport. The renderer

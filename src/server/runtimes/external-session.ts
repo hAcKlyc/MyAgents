@@ -3565,13 +3565,18 @@ export async function restoreExternalSessionState(
     persistedRuntimeType !== undefined &&
     persistedRuntimeType !== currentRuntimeType;
 
-  if (
-    !isCrossRuntime &&
-    currentRuntimeType === 'dsh' &&
-    meta?.runtimeSessionId &&
-    !hasExistingMessages &&
-    !meta.pendingDshRootOperation
-  ) {
+  // A missing Product history cannot prove this is a fresh native Session.
+  // A valid prefix or an active root still follows normal DSH reconciliation.
+  const emptyDsh = !isCrossRuntime && currentRuntimeType === 'dsh'
+    && !hasExistingMessages && !meta?.pendingDshRootOperation;
+  if (emptyDsh && transcript.hasMalformedRows) {
+    return { success: false, error: 'Cannot restore DSH Session: no readable conversation history.' };
+  }
+  if (emptyDsh && meta?.dshProjectionCursor && !meta.runtimeSessionId) {
+    return { success: false, error: 'Cannot restore DSH Session: the native Session ID is missing.' };
+  }
+  // A rewind to the first turn leaves a valid native identity and cursor.
+  if (emptyDsh && meta?.runtimeSessionId && !meta.dshProjectionCursor) {
     const cleared = await updateSessionMetadata(sessionId, {
       runtimeSessionId: '',
     });

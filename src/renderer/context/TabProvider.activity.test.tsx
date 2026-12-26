@@ -3180,7 +3180,9 @@ describe('TabProvider session activity ownership', () => {
     expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('replays a buffered live echo after the initial REST snapshot becomes visible', async () => {
+  it('keeps user JSON literal in the initial REST snapshot and buffered live echo while decoding assistant blocks', async () => {
+    const blocks = [{ type: 'text', text: '**live**' }];
+    const content = JSON.stringify(blocks);
     let resolveSnapshot!: (response: Response) => void;
     const snapshot = new Promise<Response>((resolve) => {
       resolveSnapshot = resolve;
@@ -3208,7 +3210,7 @@ describe('TabProvider session activity ownership', () => {
       message: {
         id: 'live-echo',
         role: 'user',
-        content: JSON.stringify([{ type: 'text', text: '**live**' }]),
+        content,
         timestamp: '2026-07-15T00:00:01.000Z',
       },
     }, {
@@ -3228,7 +3230,10 @@ describe('TabProvider session activity ownership', () => {
           createdAt: '2026-07-15T00:00:00.000Z',
           lastActiveAt: '2026-07-15T00:00:01.000Z',
           runtime: 'builtin',
-          messages: [],
+          messages: [
+            { id: 'original', role: 'user', content, timestamp: '2026-07-15T00:00:00.000Z' },
+            { id: 'answer', role: 'assistant', content, timestamp: '2026-07-15T00:00:00.500Z' },
+          ],
           snapshotRevision: 0,
           liveSessionState: 'idle',
           liveStreamingMessage: null,
@@ -3238,10 +3243,8 @@ describe('TabProvider session activity ownership', () => {
       await snapshot;
     });
 
-    await waitFor(() => expect(readActivity().historyCount).toBe(1));
-    expect(screen.getByTestId('history-content')).toHaveTextContent(
-      JSON.stringify([[{ type: 'text', text: '**live**' }]]),
-    );
+    await waitFor(() => expect(readActivity().historyCount).toBe(3));
+    expect(JSON.parse(screen.getByTestId('history-content').textContent!)).toEqual([content, blocks, content]);
     expect(screen.getByTestId('session-loading')).toHaveTextContent('false');
   });
 

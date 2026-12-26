@@ -9,6 +9,14 @@ import {
 } from "../../shared/sessionTranscript";
 import type { MessageWire } from "./types";
 
+it('leaves malformed assistant arrays as text without importing tool IDs or rewriting arguments in the wire view', () => {
+  const message = { id: 'answer', role: 'assistant' as const, timestamp: '2026-11-07T05:00:00Z' };
+  const malformed = '[{"type":"text","text":"partial"},null]';
+  expect(sessionMessageToMessageWire({ ...message, content: malformed }).content).toBe(malformed);
+  const blocks = [{ type: 'tool_use', tool: { id: 't', name: 'Read', input: { file: 'test' } } }];
+  expect(sessionMessageToMessageWire({ ...message, content: JSON.stringify(blocks) }).content).toEqual(blocks);
+});
+
 describe("desktop mention query annotations", () => {
   it("retains the successful completion instant across wire, disk and cold projection", () => {
     const message: MessageWire = { id: 'answer', role: 'assistant', content: 'done',

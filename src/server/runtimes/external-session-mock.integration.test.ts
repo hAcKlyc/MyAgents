@@ -9626,6 +9626,53 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each(['missing', 'unreadable', 'missing native ID'])('refuses to rebind an existing DSH Session on %s', async fault => {
+    const harness = await createHarness([], { runtimeType: 'dsh' });
+    const workspace = join(harness.home, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const store = harness.sessionStore;
+    const nativeId = fault === 'missing native ID' ? undefined : 'existing-native';
+    const { id } = await store.createSession(workspace, {
+      runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId: nativeId,
+      ...(!nativeId && { dshProjectionCursor: {
+        schemaVersion: 1 as const, runtimeSessionId: 'existing-native', durableSequence: 7, transcriptPostcondition: 'a'.repeat(64),
+      } }),
+    });
+    expect(await store.publishSessionForHandoff(id)).toBe(true);
+    const path = join(harness.home, '.myagents', 'sessions-v2', id + '.jsonl');
+    if (fault === 'missing') rmSync(path);
+    if (fault === 'unreadable') writeFileSync(path, 'broken\n');
+    const { restoreInitialExternalSessionAtSelector } = await import('../session-engine');
+    try {
+      await expect(restoreInitialExternalSessionAtSelector(id, workspace)).rejects.toThrow(/DSH/);
+      expect(store.getSessionMetadata(id)?.runtimeSessionId).toBe(nativeId);
+      expect(store.getActiveSessionTranscript(id)?.writer.caughtUp).toBe(true);
+      expect(harness.runtime.startSessionResumeIds).toEqual([]);
+    } finally {
+      await store.getActiveSessionTranscript(id)?.revoke();
+    }
+  });
+
+  it('resumes the existing DSH binding after a rewind to an empty transcript with a projection cursor', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'resumed' }], { runtimeType: 'dsh' });
+    const workspace = join(harness.home, 'workspace');
+    mkdirSync(workspace, { recursive: true });
+    const nativeId = 'existing-native';
+    const { id } = await harness.sessionStore.createSession(workspace, {
+      runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId: nativeId,
+      dshProjectionCursor: { schemaVersion: 1, runtimeSessionId: nativeId, durableSequence: 7, transcriptPostcondition: 'a'.repeat(64) },
+    });
+    expect(await harness.sessionStore.publishSessionForHandoff(id)).toBe(true);
+    const { restoreInitialExternalSessionAtSelector } = await import('../session-engine');
+    expect(await restoreInitialExternalSessionAtSelector(id, workspace)).toBe(true);
+    const sent = await harness.engine.sendDesktopMessage({
+      ...desktopRequest(id, workspace, 'continue'), model: 'deepseek-v4-pro', permissionMode: getMaxPermissionForRuntime('dsh'),
+    });
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    expect(await harness.engine.waitIdle(2_000, 10)).toBe(true);
+    expect(harness.runtime.startSessionResumeIds).toEqual([nativeId]);
+  });
+
   it('denies history when a damaged DSH prefix retains only the active root', async () => {
     const sessionId = 'session-dsh-incomplete-recovery';
     const harness = await createHarness([{ kind: 'silent' }], { runtimeType: 'dsh',

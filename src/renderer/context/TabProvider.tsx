@@ -509,7 +509,7 @@ function wireAssistantToStreamingMessage(
   return {
     id: message.id,
     role: 'assistant',
-    content: normalizeSessionMessageContent(message.content),
+    content: normalizeSessionMessageContent(message.content, message.role),
     timestamp: new Date(message.timestamp),
     sdkUuid: message.sdkUuid,
     runtimeTurnAnchor: message.runtimeTurnAnchor,
@@ -544,7 +544,7 @@ function wireSessionMessageToMessage(message: WireSessionMessage): Message {
   return {
     id: message.id,
     role: message.role,
-    content: normalizeSessionMessageContent(message.content),
+    content: normalizeSessionMessageContent(message.content, message.role),
     timestamp: new Date(message.timestamp),
     sdkUuid: message.sdkUuid,
     runtimeTurnAnchor: message.runtimeTurnAnchor,
@@ -3046,7 +3046,7 @@ export default function TabProvider({
 
           // Replayed assistant messages are completed — mark thinking blocks as isComplete
           // so the UI doesn't show a spinner on them.
-          let replayContent = normalizeSessionMessageContent(msg.content);
+          let replayContent = normalizeSessionMessageContent(msg.content, msg.role);
           if (
             !isV2 &&
             msg.role === 'assistant' &&
