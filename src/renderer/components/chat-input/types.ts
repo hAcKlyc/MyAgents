@@ -179,4 +179,5 @@ export interface SimpleChatInputHandle {
   clearQueryContext: () => void;
   getQueryContext: () => import("../../../shared/agentMentions").QueryMentionContext;
   getImages: () => ImageAttachment[];
+  hasPendingImports: () => boolean;
 }

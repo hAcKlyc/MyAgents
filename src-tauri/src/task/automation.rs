@@ -254,11 +254,14 @@ impl TaskUpdateInput {
     }
 }
 
-/// Supplied by the authenticated management bridge only. Never accept these
+/// Internal creation options. Never accept these
 /// internal fields in a Task definition or via an interactive editor patch.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateOptions {
+    /// Desktop-only, temporary attachment references. Never persist in Task metadata.
+    #[serde(skip)]
+    pub image_refs: Vec<String>,
     pub dry_run: bool,
     pub enable: bool,
     pub first_after_interval: bool,

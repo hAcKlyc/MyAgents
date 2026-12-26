@@ -352,6 +352,94 @@ pub(crate) fn metadata_is_link_like(metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum FileSnapshot {
+    Missing,
+    Present {
+        identity: same_file::Handle,
+        metadata: String,
+        is_dir: bool,
+        is_file: bool,
+    },
+}
+
+impl FileSnapshot {
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(self, Self::Present { is_dir: true, .. })
+    }
+
+    pub(crate) fn is_file(&self) -> bool {
+        matches!(self, Self::Present { is_file: true, .. })
+    }
+}
+
+pub(crate) fn file_snapshot(path: &Path) -> Option<FileSnapshot> {
+    let identity = match same_file::Handle::from_path(path) {
+        Ok(identity) => identity,
+        Err(_) => {
+            return match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Some(FileSnapshot::Missing)
+                }
+                _ => None,
+            };
+        }
+    };
+    let metadata = identity.as_file().metadata().ok()?;
+    let path_metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata_is_link_like(&path_metadata) {
+        return None;
+    }
+    let current_identity = same_file::Handle::from_path(path).ok()?;
+    let current_metadata = current_identity.as_file().metadata().ok()?;
+    let signature = metadata_signature(&metadata);
+    if current_identity != identity || metadata_signature(&current_metadata) != signature {
+        return None;
+    }
+    Some(FileSnapshot::Present {
+        is_dir: metadata.is_dir(),
+        is_file: metadata.is_file(),
+        metadata: signature,
+        identity,
+    })
+}
+
+pub(crate) fn file_snapshot_matches(before: Option<&FileSnapshot>, path: &Path) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    file_snapshot(path).as_ref() == Some(before)
+}
+
+fn metadata_signature(metadata: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.mode(),
+            metadata.size(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.file_attributes(),
+            metadata.creation_time(),
+            metadata.last_write_time(),
+            metadata.file_size(),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        format!("{}:{}", metadata.len(), metadata.is_dir())
+    }
+}
+
 /// Reject filenames that would break on Windows or hide the file (`.`, `..`,
 /// names beginning with whitespace, names containing path separators, NTFS
 /// reserved names, and the Windows reserved character set).

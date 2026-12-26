@@ -14,6 +14,7 @@
 //!   atomic history append, side-effect dispatch, progress.md, notification, SSE.
 
 pub mod automation;
+mod input_images;
 pub mod notification;
 pub mod notification_worker;
 mod provider_routing;
@@ -2928,6 +2929,15 @@ impl TaskStore {
         // harmless (never shows up in list()) and can be swept by a background
         // cleanup job later.
         self.ensure_writable()?;
+        // Import before taking the task-table lock. A failed publication drops
+        // only this attempt's workspace copies.
+        let images = input_images::PendingImages::prepare(
+            self.data_dir(),
+            &t,
+            input.options.image_refs,
+            &mut input.task_md_content,
+        )
+        .await?;
         let mut inner = self.inner.write().await;
         if let Some(key) = &input.options.creation {
             if let Some(previous) = inner
@@ -2986,6 +2996,7 @@ impl TaskStore {
             }
             return Err(e);
         }
+        images.commit();
         *inner = next;
         drop(inner);
         drop(session_lifecycle);
@@ -6294,6 +6305,74 @@ mod tests {
             source_record_id: Some("record-1".to_string()),
             tags: vec!["MyAgents".to_string()],
             notification: None,
+        }
+    }
+
+    fn image_task_fixture() -> (tempfile::TempDir, TaskStore, TaskCreateDirectInput) {
+        ensure_test_docs_root();
+        let scratch = crate::workspace_files::test_support::make_test_workspace("task_inputs");
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        let attachment = store.data_dir().join("attachments/pending");
+        fs::create_dir_all(&attachment).unwrap();
+        image::RgbaImage::new(1, 1).save(attachment.join("one.png")).unwrap();
+        input.options.image_refs = vec!["pending/one.png".into()];
+        (dir, store, input)
+    }
+
+    #[tokio::test]
+    async fn scheduled_images_are_scoped_per_task_and_survive_reopen() {
+        let (dir, store, mut input) = image_task_fixture();
+        let source = store.data_dir().join("attachments/pending/one.png");
+        let image = fs::read(&source).unwrap();
+        input.options.image_refs.push("pending/one.png".into());
+        let first = store.create_direct(input.clone()).await.unwrap();
+        input.options.creation = Some(automation::Creation {
+            key_digest: "desktop-image:two".into(),
+            request_digest: "two".into(),
+            target_at: None,
+        });
+        let second = store.create_direct(input).await.unwrap();
+        assert_ne!(first.id, second.id);
+        drop(store);
+        fs::remove_file(source).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let recovered = store.find_creation("desktop-image:two", Some("personal")).await.unwrap();
+        assert_eq!(recovered.id, second.id);
+        for id in [first.id, second.id] {
+            let task = store.get(&id).await.unwrap();
+            let prefix = format!("myagents_files/tasks/{id}/inputs");
+            let prompt = compose_dispatch_prompt(&task).unwrap();
+            assert!(prompt.starts_with("执行任务：跑通 v2.4"));
+            let refs = [format!("{prefix}/01.png"), format!("{prefix}/02.png")];
+            assert!(prompt.contains(&format!("@{} @{}", refs[0], refs[1])));
+            assert_eq!(compose_dispatch_prompt(&task).unwrap(), prompt);
+            assert_eq!(fs::read_dir(dir.path().join(&prefix)).unwrap().count(), 2);
+            for path in refs {
+                assert_eq!(fs::read(dir.path().join(path)).unwrap(), image);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_images_rollback_on_missing_invalid_or_uncommitted_inputs() {
+        let (dir, store, mut input) = image_task_fixture();
+        let attachment = store.data_dir().join("attachments/pending");
+        input.options.image_refs.push("pending/two.png".into());
+        assert!(store.create_direct(input.clone()).await.unwrap_err().contains("Attachment not found"));
+        fs::write(attachment.join("two.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(store.create_direct(input.clone()).await.unwrap_err().contains("Cannot read task image 2"));
+
+        // Fail the final JSONL rename after the image and task.md have been written.
+        input.options.image_refs.pop();
+        fs::create_dir(&store.jsonl_path).unwrap();
+        assert!(store.create_direct(input).await.unwrap_err().contains("rename tasks.jsonl"));
+        assert!(store.inner.read().await.is_empty());
+        assert!(attachment.join("one.png").exists());
+        let tasks = dir.path().join("myagents_files/tasks");
+        for entry in fs::read_dir(tasks).unwrap() {
+            assert!(!entry.unwrap().path().join("inputs/01.png").exists());
         }
     }
 

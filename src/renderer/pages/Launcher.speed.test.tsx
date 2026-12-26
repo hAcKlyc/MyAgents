@@ -58,14 +58,15 @@ it.each(['rejected', 'stopped', 'started'])('consumes a standalone schedule only
   const launch = vi.fn();
   render(<Launcher selectedWorkspacePath="/workspace" isActive={false} onLaunchProject={launch}
     onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+  const images = [{ id: 'photo', file: new File([], 'one.png'), preview: 'data:image/png;base64,AAAA' }];
   await act(async () => {
-    const accepted = await mocks.input?.onSend('scheduled', undefined, {
+    const accepted = await mocks.input?.onSend('scheduled', images, {
       taskKind: 'cron', executionTarget: 'new_task', schedule: { kind: 'every', minutes: 10 },
       intervalMinutes: 10, runMode: 'new_session', endConditions: { aiCanExit: true }, notifyEnabled: false,
     });
     expect(accepted).toBe(outcome !== 'rejected');
   });
-  expect(mocks.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: 'scheduled', runMode: 'new_session' }));
+  expect(mocks.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ prompt: 'scheduled', runMode: 'new_session', images }));
   expect(mocks.error).toHaveBeenCalledTimes(outcome === 'started' ? 0 : 1);
   expect(launch).not.toHaveBeenCalled();
 });

@@ -272,7 +272,19 @@ impl<'a> TaskApplication<'a> {
         &self,
         input: TaskCreateDirectInput,
     ) -> Result<(Task, Option<String>), TaskApplicationError> {
+        let has_images = !input.options.image_refs.is_empty();
         let task = self.create_direct(input).await?;
+        if task.automation.as_ref().is_some_and(|a| a.replayed) {
+            return Ok((task, None));
+        }
+        if has_images {
+            // Match workspace uploads before arming, so the ignore-file lock
+            // cannot delay the receipt after the scheduler starts emitting events.
+            let _ = crate::workspace_files::gitignore::cmd_workspace_add_gitignore(
+                task.workspace_path.clone(),
+                "myagents_files/".into(),
+            ).await;
+        }
         match self.start_scheduled_task(&task.id).await {
             Ok(started) => Ok((started, None)),
             Err(error) => Ok((self.any_task(&task.id).await?, Some(error.to_string()))),

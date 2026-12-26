@@ -2,8 +2,6 @@ import { open } from '@tauri-apps/plugin-dialog';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import type { Provider } from '@/config/types';
-import { modelSupportsModality } from '@/config/services/providerService';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { renameIfBareClipboardImage } from '@/utils/clipboardImage';
 import { isDebugMode } from '@/utils/debug';
@@ -63,14 +61,14 @@ interface AttachmentToast {
 
 interface AttachmentImportScope {
   workspaceIdentity: string;
+  pending: number;
 }
 
 interface UseAttachmentHandlingParams {
   fileService: AttachmentFileService;
   workspacePath?: string | null;
-  provider?: Provider | null;
-  currentModelId?: string | null;
-  isExternalRuntime: boolean;
+  scheduled: boolean;
+  fallbackImagesToFiles: boolean;
   attachmentSessionId?: string | null;
   inputValueRef: MutableRefObject<string>;
   textareaRef: RefObject<HTMLTextAreaElement | null>;
@@ -86,9 +84,8 @@ interface UseAttachmentHandlingParams {
 export function useAttachmentHandling({
   fileService,
   workspacePath,
-  provider,
-  currentModelId,
-  isExternalRuntime,
+  scheduled,
+  fallbackImagesToFiles,
   attachmentSessionId,
   inputValueRef,
   textareaRef,
@@ -106,11 +103,17 @@ export function useAttachmentHandling({
   const mountedRef = useRef(true);
   const activeReadersRef = useRef<Set<FileReader>>(new Set());
   const workspaceIdentity = normalizeWorkspacePathIdentity(workspacePath ?? '');
-  const currentImportScopeRef = useRef<AttachmentImportScope>({ workspaceIdentity });
+  const currentImportScopeRef = useRef<AttachmentImportScope>({ workspaceIdentity, pending: 0 });
+
+  // A read may have reserved an image slot before React commits the preview.
+  // A late restore must not replace that image or mix it into a different draft.
+  const hasPendingImports = useCallback(() =>
+    activeReadersRef.current.size > 0 || currentImportScopeRef.current.pending > 0 ||
+    imageCountRef.current > images.length, [images.length]);
 
   const invalidateImports = useCallback(() => {
     // A conversation change can replace the draft within the same workspace.
-    currentImportScopeRef.current = { workspaceIdentity };
+    currentImportScopeRef.current = { workspaceIdentity, pending: 0 };
     for (const reader of activeReadersRef.current) {
       if (reader.readyState === FileReader.LOADING) {
         reader.abort();
@@ -217,10 +220,13 @@ export function useAttachmentHandling({
         },
       ]);
     };
-    reader.onerror = () => forgetReader(reader);
+    reader.onerror = () => {
+      forgetReader(reader);
+      if (scheduled && isImportScopeCurrent(importScope)) toastRef.current.error(t('input.scheduledImageFailed'));
+    };
     reader.onabort = () => forgetReader(reader);
     reader.readAsDataURL(file);
-  }, [forgetReader, isImportScopeCurrent, reserveImageSlot, toastRef, t]);
+  }, [forgetReader, isImportScopeCurrent, reserveImageSlot, scheduled, toastRef, t]);
 
   const addPreparedImageAttachment = useCallback((attachment: PreparedImageAttachment) => {
     const preview = resolveAttachmentUrl({ relativePath: attachment.relativePath });
@@ -296,7 +302,7 @@ export function useAttachmentHandling({
     const oversizedImageFiles = imageFiles.filter((file) => file.size > MAX_IMAGE_SIZE);
     if (oversizedImageFiles.length > 0) {
       toastRef.current.warning(
-        oversizedImageFiles.length === 1
+        scheduled ? t('input.scheduledImageFailed') : oversizedImageFiles.length === 1
           ? t('input.attachments.oversizedImageAsFile')
           : t('input.attachments.oversizedImagesAsFile', { count: oversizedImageFiles.length }),
       );
@@ -306,12 +312,7 @@ export function useAttachmentHandling({
       }
     }
 
-    const fallbackImagesToFiles =
-      imageFiles.length > 0 &&
-      !isExternalRuntime &&
-      !modelSupportsModality(provider, currentModelId, 'image');
-
-    if (fallbackImagesToFiles) {
+    if (imageFiles.length && fallbackImagesToFiles) {
       notifyUnsupportedImageFallback();
       for (const img of imageFiles) {
         otherFiles.push(renameIfBareClipboardImage(img));
@@ -333,6 +334,7 @@ export function useAttachmentHandling({
         );
         return;
       }
+      importScope.pending++;
       try {
         const base64Files = await Promise.all(
           otherFiles.map(async (file) => ({
@@ -382,9 +384,11 @@ export function useAttachmentHandling({
         if (!isImportScopeCurrent(importScope)) return;
         console.error('[SimpleChatInput] File upload error:', err);
         toastRef.current.error(err instanceof Error ? err.message : t('input.attachments.fileUploadFailed'));
+      } finally {
+        importScope.pending--;
       }
     }
-  }, [fileService, workspacePath, addImage, undoStack, fileToBase64, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, provider, currentModelId, isExternalRuntime, toastRef, insertReferenceText, t]);
+  }, [fileService, workspacePath, addImage, undoStack, fileToBase64, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, scheduled, fallbackImagesToFiles, toastRef, insertReferenceText, t]);
 
   const processDroppedFilePaths = useCallback(async (paths: string[]) => {
     const importScope = currentImportScopeRef.current;
@@ -414,14 +418,9 @@ export function useAttachmentHandling({
       }
     }
 
-    const fallbackImagesToFiles =
-      imagePaths.length > 0 &&
-      !isExternalRuntime &&
-      !modelSupportsModality(provider, currentModelId, 'image');
-
     const userIntendedPathCount = otherPaths.length;
 
-    if (fallbackImagesToFiles) {
+    if (imagePaths.length && fallbackImagesToFiles) {
       notifyUnsupportedImageFallback();
       otherPaths.push(...imagePaths);
       imagePaths.length = 0;
@@ -432,8 +431,8 @@ export function useAttachmentHandling({
         toastRef.current.error(t('input.attachments.sessionNotReadyForImage'));
         return;
       }
-      const pendingFileReferencePaths: string[] = [];
       let oversizedCount = 0;
+      importScope.pending++;
       try {
         const prepared = await fileService.prepareUserImageAttachments({
           sessionId: attachmentSessionId,
@@ -443,20 +442,25 @@ export function useAttachmentHandling({
         for (const attachment of prepared.attachments) {
           addPreparedImageAttachment(attachment);
         }
+        if (scheduled && prepared.errors.length) toastRef.current.error(t('input.scheduledImageFailed'));
         for (const err of prepared.errors) {
+          if (scheduled) continue;
           if (err.code === 'too_large') {
             oversizedCount += 1;
           } else if (isDebugMode()) {
             console.warn('[SimpleChatInput] Failed to prepare image attachment, treating as file:', err);
           }
-          pendingFileReferencePaths.push(err.path);
+          otherPaths.push(err.path);
         }
       } catch (err) {
         if (!isImportScopeCurrent(importScope)) return;
-        if (isDebugMode()) {
-          console.warn('[SimpleChatInput] Failed to prepare image attachments, treating as regular files:', err);
+        if (scheduled) toastRef.current.error(t('input.scheduledImageFailed'));
+        else {
+          if (isDebugMode()) console.warn('[SimpleChatInput] Failed to prepare image attachments:', err);
+          otherPaths.push(...imagePaths);
         }
-        pendingFileReferencePaths.push(...imagePaths);
+      } finally {
+        importScope.pending--;
       }
 
       if (oversizedCount > 0) {
@@ -466,11 +470,10 @@ export function useAttachmentHandling({
             : t('input.attachments.oversizedImagesAddedAsReference', { count: oversizedCount }),
         );
       }
-      otherPaths.push(...pendingFileReferencePaths);
-      imagePaths.length = 0;
     }
 
     if (otherPaths.length > 0) {
+      importScope.pending++;
       try {
         const result = await fileService.copyPaths({
           sourcePaths: otherPaths,
@@ -525,9 +528,11 @@ export function useAttachmentHandling({
         if (!isImportScopeCurrent(importScope)) return;
         console.error('[SimpleChatInput] Tauri file copy error:', err);
         toastRef.current.error(err instanceof Error ? err.message : t('input.attachments.fileCopyFailed'));
+      } finally {
+        importScope.pending--;
       }
     }
-  }, [fileService, workspacePath, addPreparedImageAttachment, undoStack, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, provider, currentModelId, isExternalRuntime, attachmentSessionId, toastRef, insertReferenceText, t]);
+  }, [fileService, workspacePath, addPreparedImageAttachment, undoStack, isImportScopeCurrent, notifyUnsupportedImageFallback, onWorkspaceRefresh, scheduled, fallbackImagesToFiles, attachmentSessionId, toastRef, insertReferenceText, t]);
 
   const handleUploadButtonClick = useCallback(async () => {
     setShowPlusMenu(false);
@@ -593,6 +598,7 @@ export function useAttachmentHandling({
   return {
     images,
     setImages,
+    hasPendingImports,
     invalidateImports,
     removeImage,
     processDroppedFiles,

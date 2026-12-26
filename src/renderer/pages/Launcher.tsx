@@ -54,7 +54,7 @@ import {
   getAgentById,
 } from '@/config/services/agentConfigService';
 import { persistInputOptionChange } from '@/api/persistInputOption';
-import { createAndStartCronTask } from '@/api/cronTaskClient';
+import { createAndStartCronTask, type ReadCronDraft } from '@/api/cronTaskClient';
 import type {
   RuntimePermissionMode,
 } from '../../shared/types/runtime';
@@ -900,6 +900,7 @@ export default function Launcher({
       images?: ImageAttachment[],
       cron?: import('@/types/tab').InitialMessageCron,
       context?: import('../../shared/agentMentions').QueryMentionContext,
+      readDraft?: ReadCronDraft,
     ) => {
       if (!selectedWorkspace) {
         toastRef.current.error(t('toasts.selectWorkspaceFirst'));
@@ -1019,6 +1020,9 @@ export default function Launcher({
             workspacePath: selectedWorkspace.path,
             sessionId: standaloneSessionId,
             prompt: text,
+            images,
+            readDraft,
+            onCancelFailure: taskId => toastRef.current.error(t('chat:input.scheduledCancelFailed', { taskId })),
             intervalMinutes: cron.intervalMinutes,
             endConditions: cron.endConditions,
             runMode: 'new_session',
@@ -1047,6 +1051,7 @@ export default function Launcher({
           toastRef.current.success(t('toasts.standaloneCronCreated'));
           return true;
         } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return false;
           console.error(
             '[Launcher] Failed to create standalone cron task:',
             err,

@@ -803,9 +803,24 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // the Launcher's read-only inventory); no per-invocation file copy is needed.
   const handleSkillSelect = useCallback((_cmd: SlashCommand) => {}, []);
 
+  const visibleGoal = !isLauncherMode ? sessionGoal : null;
+  const goalDraftFromCronConfig = cronModeEnabled
+    && !cronTask
+    && cronConfig?.taskKind === 'goal';
+  const showDraftGoalBar = (goalDraftActive || goalDraftFromCronConfig) && !visibleGoal;
+  const showDraftCronBar = cronModeEnabled
+    && !cronTask
+    && cronConfig?.taskKind === 'cron'
+    && !visibleGoal
+    && !showDraftGoalBar;
+
+  const fallbackImagesToFiles = !showDraftCronBar && !isExternalRuntime
+    && !modelSupportsModality(provider, currentModelId, 'image');
+
   const {
     images,
     setImages,
+    hasPendingImports,
     invalidateImports,
     removeImage,
     processDroppedFiles,
@@ -816,9 +831,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   } = useAttachmentHandling({
     fileService,
     workspacePath,
-    provider,
-    currentModelId,
-    isExternalRuntime,
+    scheduled: showDraftCronBar,
+    fallbackImagesToFiles,
     attachmentSessionId,
     inputValueRef,
     textareaRef,
@@ -943,6 +957,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     },
     getQueryContext: () => ({ ...(sessionQuotes.length?{sessionQuotes}:{}), agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
     getImages: () => [...images],
+    hasPendingImports,
     clearWorkspaceBoundDraft: () => {
       draftGeneration.current++;
       invalidateImports();
@@ -967,7 +982,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       return { strippedReferences: strippedCount + sessionQuotes.length, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, invalidateImports, clearUploadUndo, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
+  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, hasPendingImports, invalidateImports, clearUploadUndo, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1082,7 +1097,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     const text = inputValue.trim();
     if (!text && images.length === 0 && !sessionQuotes.length) return;
     if(sessionQuotes.length&&!historyQuoteMode){toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
-    if (images.length > 0 && runtimeSupportsImageInput === false) {
+    if (showDraftCronBar && hasPendingImports()) {
+      toastRef.current.warning(t('input.scheduledImportPending'));
+      return;
+    }
+    if (!showDraftCronBar && images.length > 0 && runtimeSupportsImageInput === false) {
       toastRef.current.warning(t('input.runtimeImageUnsupported'));
       return;
     }
@@ -1123,11 +1142,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     // The user may switch to a text-only model after attaching an image.
     // Sidecar owns conversion; this surface only reports when the effective
     // image-understanding fallback is unavailable.
-    if (
-      images.length > 0 &&
-      !isExternalRuntime &&
-      !modelSupportsModality(provider, currentModelId, 'image')
-    ) {
+    if (images.length > 0 && fallbackImagesToFiles) {
       notifyUnsupportedImageFallback();
     }
 
@@ -1174,7 +1189,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [onSend, clearUploadUndo, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [onSend, clearUploadUndo, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, fallbackImagesToFiles, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, showDraftCronBar, hasPendingImports, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path
@@ -1348,16 +1363,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
   }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, sessionQuotes.length, handleSend, handleSkillSelect, handleSlashSelect]);
 
-  const visibleGoal = !isLauncherMode ? sessionGoal : null;
-  const goalDraftFromCronConfig = cronModeEnabled
-    && !cronTask
-    && cronConfig?.taskKind === 'goal';
-  const showDraftGoalBar = (goalDraftActive || goalDraftFromCronConfig) && !visibleGoal;
-  const showDraftCronBar = cronModeEnabled
-    && !cronTask
-    && cronConfig?.taskKind === 'cron'
-    && !visibleGoal
-    && !showDraftGoalBar;
   useBlockBulkClose(!!inputValue.trim() || !!images.length || !!sessionQuotes.length || showDraftGoalBar || showDraftCronBar);
   const activeCronTask = !isLauncherMode && cronTask?.status === 'running' && cronTask.runMode !== 'new_session'
     ? cronTask
@@ -1501,6 +1506,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 textarea?.focus({preventScroll:true});textarea?.setSelectionRange(start,end);
             }}/>
           </div>}
+          {showDraftCronBar && images.length > 0 && workspacePath && (
+            <p className="break-all px-4 pt-2 text-xs text-[var(--ink-muted)]">
+              {t('input.scheduledImages', { workspace: workspacePath })}
+            </p>
+          )}
           {/* Image attachments preview */}
           {images.length > 0 && (
             <div className="flex gap-2 px-4 pt-3 pb-1 overflow-x-auto">

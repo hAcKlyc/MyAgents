@@ -97,6 +97,7 @@ interface BrandSectionProps {
     images?: ImageAttachment[],
     cron?: import('@/types/tab').InitialMessageCron,
     context?: import('../../../shared/agentMentions').QueryMentionContext,
+    readDraft?: import('@/api/cronTaskClient').ReadCronDraft,
   ) => boolean | void | Promise<boolean | void>;
   onStartRecording: () => void | Promise<void>;
   onOpenRecord: (recordId: string) => void;
@@ -277,6 +278,9 @@ export default memo(function BrandSection({
   // Keeps "user closed launcher mid-edit → no orphan cron" the default.
   const [showCronSettings, setShowCronSettings] = useState(false);
   const [stagedCron, setStagedCron] = useState<CronSettingsResult | null>(null);
+  // Only an explicit cancel or replacement withdraws a submitted schedule.
+  // Losing the view after that action must not erase the withdrawal.
+  const pendingSchedule = useRef<AbortController | null>(null);
   const [cronOpenPreset, setCronOpenPreset] =
     useState<CronInitialConfig | null>(null);
   // Bumped after each successful thoughtCreate so the Recent Thoughts strip
@@ -445,6 +449,7 @@ export default memo(function BrandSection({
   // to another destination. Two workspaces can share a directory.
   const clearWorkspaceDraft = useEffectEvent(() => {
     const result = inputRef.current?.clearWorkspaceBoundDraft();
+    pendingSchedule.current = null;
     if (stagedCron) setStagedCron(null);
     if (result?.strippedReferences || result?.clearedImages || stagedCron) {
       toast.info(t('toasts.workspaceAttachmentsCleared'));
@@ -493,9 +498,16 @@ export default memo(function BrandSection({
             executionTarget: stagedCron.executionTarget,
           }
         : undefined;
-      const result = onSend(text, images, cron, context);
-      if (cron?.taskKind !== 'cron' || cron.executionTarget !== 'new_task') return result;
+      if (cron?.taskKind !== 'cron' || cron.executionTarget !== 'new_task') return onSend(text, images, cron, context);
+      const attempt = new AbortController();
+      pendingSchedule.current = attempt;
+      const result = onSend(text, images, cron, context, () => {
+        if (attempt.signal.aborted) return 'canceled';
+        if (!inputRef.current || pendingSchedule.current !== attempt) return 'detached';
+        return 'active';
+      });
       return Promise.resolve(result).then(accepted => {
+        if (pendingSchedule.current === attempt) pendingSchedule.current = null;
         if (accepted === true) setStagedCron(current => current === stagedCron ? null : current);
         return accepted;
       });
@@ -529,11 +541,12 @@ export default memo(function BrandSection({
 
   const handleConfirmCronSettings = useCallback(
     (config: CronSettingsResult) => {
-      // A scheduled task stores only its prompt. Never silently drop a quote.
+      // Scheduled tasks cannot replay a conversation quote.
       if (config.taskKind === 'cron' && inputRef.current?.getQueryContext().sessionQuotes?.length) {
         toastRef.current.warning(tRef.current('toasts.quoteWithSchedule'));
         return;
       }
+      pendingSchedule.current?.abort();
       setStagedCron(config);
       setShowCronSettings(false);
       setCronOpenPreset(null);
@@ -547,6 +560,7 @@ export default memo(function BrandSection({
   );
 
   const handleCancelCronDraft = useCallback(() => {
+    pendingSchedule.current?.abort();
     setStagedCron(null);
   }, []);
 

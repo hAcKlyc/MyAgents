@@ -29,6 +29,7 @@ const simpleInputHandle = vi.hoisted(() => ({
   getQueryContext: vi.fn(() => ({})),
   getCurrentValue: vi.fn(() => ''),
   getImages: vi.fn(() => []),
+  hasPendingImports: vi.fn(() => false),
 }));
 
 const nativeFileDrop = vi.hoisted(() => ({
@@ -267,6 +268,22 @@ describe('BrandSection', () => {
     expect(input).toHaveAttribute('data-scheduled', 'true');
     fireEvent.click(screen.getByText('submit draft'));
     await waitFor(() => expect(input).toHaveAttribute('data-scheduled', 'false'));
+  });
+
+  it.each(['replace', 'replace and unmount', 'unmount'])('distinguishes standalone draft replacement from leaving the page (%s)', mode => {
+    const onSend = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
+    const { unmount } = renderBrandSection({ onSend });
+    const stage = () => {
+      fireEvent.click(screen.getByText('open goal'));
+      fireEvent.click(screen.getByText('stage schedule'));
+    };
+    stage();
+    fireEvent.click(screen.getByText('submit draft'));
+    const readDraft = onSend.mock.calls[0][4];
+    expect(readDraft()).toBe('active');
+    if (mode !== 'unmount') stage();
+    if (mode !== 'replace') unmount();
+    expect(readDraft()).toBe(mode === 'unmount' ? 'detached' : 'canceled');
   });
 
   it('prevents replacing a quoted draft with a prompt-only schedule', () => {

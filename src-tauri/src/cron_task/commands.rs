@@ -50,6 +50,8 @@ pub async fn cmd_create_cron_task(config: CronTaskConfig) -> Result<CronTask, St
 pub async fn cmd_create_and_start_cron_task(
     app_handle: tauri::AppHandle,
     config: CronTaskConfig,
+    image_refs: Option<Vec<String>>,
+    image_request_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if config
         .managed_kind
@@ -61,7 +63,25 @@ pub async fn cmd_create_and_start_cron_task(
     if matches!(&config.schedule, Some(CronSchedule::Loop)) {
         return Err(LOOP_CRON_TASK_ERROR.to_string());
     }
-    let input = task_input_from_cron_config(config)?;
+    let images = image_refs.unwrap_or_default();
+    let creation = if images.is_empty() {
+        None
+    } else {
+        use sha2::{Digest, Sha256};
+        let id = image_request_id.ok_or("Missing image request ID")?;
+        let request = serde_json::to_vec(&(&config, &images)).map_err(|e| e.to_string())?;
+        Some(crate::task::automation::Creation {
+            key_digest: image_creation_key(&id)?,
+            request_digest: format!("{:x}", Sha256::digest(request)),
+            target_at: None,
+        })
+    };
+    let mut input = task_input_from_cron_config(config)?;
+    input.options.image_refs = images;
+    input.options.creation = creation;
+    if input.options.creation.is_some() && input.task_md_content.trim().is_empty() {
+        input.task_md_content = "请查看任务图片。".into();
+    }
     let application = crate::task_application::TaskApplication::from_globals()
         .map_err(|error| error.to_string())?;
     let (task, error) = application
@@ -139,9 +159,25 @@ pub async fn cmd_get_cron_task(task_id: String) -> Result<CronTask, String> {
     get_ordinary_cron_task(manager, &task_id).await
 }
 
-/// Get all cron tasks
+fn image_creation_key(id: &str) -> Result<String, String> {
+    let uuid = uuid::Uuid::parse_str(id).map_err(|_| "Invalid image request ID")?;
+    Ok(format!("desktop-image:{uuid}"))
+}
+
+/// A dropped desktop receipt can be resolved against TaskStore without resubmission.
 #[tauri::command]
-pub async fn cmd_get_cron_tasks() -> Result<Vec<CronTask>, String> {
+pub async fn cmd_get_cron_tasks(image_request_id: Option<String>) -> Result<Vec<CronTask>, String> {
+    if let Some(id) = image_request_id {
+        let store = crate::task::get_task_store().ok_or("Task store not initialized")?;
+        return Ok(store
+            .find_creation(&image_creation_key(&id)?, Some("personal"))
+            .await
+            .filter(|task| !task.deleted)
+            .map(|task| task_to_cron(&task))
+            .filter(|task| !is_managed_cron_task(task))
+            .into_iter()
+            .collect());
+    }
     let manager = get_cron_task_manager();
     Ok(manager
         .get_all_tasks()

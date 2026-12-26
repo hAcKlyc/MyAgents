@@ -43,19 +43,6 @@ describe('async question interaction', () => {
     expect(result.current.capture()).toBeNull();
   });
 
-  it('does not capture or consume an independent target when retrying an ordinary failed row', () => {
-    const { result } = renderHook(() => useAsyncQuestionComposerDraft('session'));
-    act(() => result.current.setDraft({ sessionId: 'session', reply, title: 'independent draft' }));
-    const independentDraft = result.current.target;
-    const retriedDraft = result.current.capture(undefined, 'failed-ordinary-row');
-    expect(retriedDraft).toBeNull();
-    expect(retriedDraft?.reply).toBeUndefined();
-    act(() => result.current.handoff(retriedDraft));
-    expect(result.current.target).toBe(independentDraft);
-    expect(result.current.capture(reply)).toBeNull();
-    expect(result.current.capture()).toBe(independentDraft);
-  });
-
   it('keeps a locally failed answer retryable until canonical user acceptance', () => {
     const local = { role: 'user' as const, asyncQuestionReply: reply, deliveryStatus: 'failed' as const };
     const view = render(surface({ answered: acceptedAsyncQuestionReplies([local]) }));

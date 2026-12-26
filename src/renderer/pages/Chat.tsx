@@ -15,7 +15,7 @@ import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '..
 import { useChatDraftScope } from "@/hooks/useChatDraftScope";
 import type { Message } from "@/types/chat";
 import TaskDiscussionRecovery from "@/components/TaskDiscussionRecovery";
-import { desktopContextOf, restoreDesktopQueryText, type QueryMentionContext } from "../../shared/agentMentions";
+import { activeAgentSnapshots, desktopContextOf, restoreDesktopQueryText, type QueryMentionContext } from "../../shared/agentMentions";
 import { quoteIdentity } from '../../shared/sessionQuotes';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import {
@@ -92,6 +92,7 @@ import { FileActionProvider } from '@/context/FileActionContext';
 import SimpleChatInput, {
   type ImageAttachment,
   type SimpleChatInputHandle,
+  type SimpleChatInputProps,
 } from '@/components/SimpleChatInput';
 import type { SlashCommand as InputSlashCommand } from '@/components/SlashCommandMenu';
 import AgentStatusPanel from '@/components/agent-status/AgentStatusPanel';
@@ -1669,6 +1670,19 @@ export default function Chat({
   // Ref for SimpleChatInput to call processDroppedFiles
   const chatInputRef = useRef<SimpleChatInputHandle>(null);
   useChatDraftScope(sessionId, discussionId, chatInputRef, isInitialSessionLoading);
+  const {
+    target: questionTarget,
+    capture: captureQuestionDraft,
+    setDraft: setQuestionDraft,
+    handoff: handoffQuestionDraft,
+  } = useAsyncQuestionComposerDraft(sessionId);
+  const composerOccupied = useCallback(() => {
+    const input = chatInputRef.current;
+    const context = input?.getQueryContext();
+    return !!(input?.getCurrentValue() || input?.getImages().length || input?.hasPendingImports() ||
+      context?.sessionQuotes?.length || context?.agentMentions?.length || context?.primaryContext ||
+      context?.requiredSystemSkill || captureQuestionDraft() || goalDraftConfigRef.current);
+  }, [captureQuestionDraft]);
 
   // Ref for DirectoryPanel to trigger refresh
   const directoryPanelRef = useRef<DirectoryPanelHandle>(null);
@@ -2371,6 +2385,10 @@ export default function Chat({
   const currentLaunchMessageRef = useRef(initialMessage);
   const [pendingRecovery, setPendingRecovery] = useState<{ message: InitialMessage; restore: () => void }>();
   if (pendingRecovery && pendingRecovery.message !== initialMessage) setPendingRecovery(undefined);
+  const [queueRecovery, setQueueRecovery] = useState<{ sessionId: string | null; restore: () => void }>();
+  if (queueRecovery && queueRecovery.sessionId !== sessionId) setQueueRecovery(undefined);
+  const recovery = pendingRecovery ?? queueRecovery;
+  useBlockBulkClose(!!queueRecovery);
   useLayoutEffect(() => {
     currentLaunchMessageRef.current = initialMessage;
     if (!initialMessage) {
@@ -2614,7 +2632,7 @@ export default function Chat({
           // The hook now owns the draft, including a durable task whose
           // scheduler failed to start. Restaging it would clear that identity.
           restoreSchedule = false;
-          const started = await startScheduledTask(launchMessage.text, launchSchedule);
+          const started = await startScheduledTask(launchMessage.text, launchSchedule, launchMessage.images);
           if (!ownsLaunch()) return;
           if (!started) throw new Error('Scheduled start canceled');
         }
@@ -2665,7 +2683,6 @@ export default function Chat({
         const restore = () => {
           if (!ownsLaunch()) return;
           const input = chatInputRef.current;
-          const context = input?.getQueryContext();
           const cron = cronStateRef.current;
           // Restaging would replace the task that now controls this session.
           if (launchSchedule && restoreSchedule && (cron.task?.status === 'running' || cron.isStarting)) {
@@ -2673,9 +2690,7 @@ export default function Chat({
             toastRef.current.warning(tRef.current('shell.toasts.composerLockedByCron'));
             return;
           }
-          if (input?.getCurrentValue() || input?.getImages().length || context?.sessionQuotes?.length ||
-              context?.primaryContext || context?.requiredSystemSkill || goalDraftConfigRef.current ||
-              (restoreSchedule && cron.isEnabled && !cron.task)) {
+          if (composerOccupied() || (restoreSchedule && cron.isEnabled && !cron.task)) {
             if (withdrawSchedule?.()) restoreSchedule = true;
             setPendingRecovery({ message: launchMessage, restore });
             toastRef.current.warning(tRef.current('shell.toasts.launchDraftPending'));
@@ -2743,9 +2758,9 @@ export default function Chat({
   // Cron task management hook
   const {
     state: cronState,
+    draftState: cronDraftState,
     enableCronMode,
     disableCronMode,
-    updateConfig: _updateCronConfig,
     updateRunningConfig,
     setExecutionState: setCronExecutionState,
     startTask: startCronTask,
@@ -2755,6 +2770,8 @@ export default function Chat({
     workspacePath: agentDir,
     sessionId: sessionId ?? '',
     materializeOwner: materializeScheduledOwner,
+    onCancelFailure: taskId => toastRef.current.error(t('input.scheduledCancelFailed', { taskId })),
+    onStartFailure: message => toastRef.current.error(t('task:dispatch.toast.startFailed', { message })),
     onComplete: (task, reason) => {
       console.log('[Chat] Cron task completed:', task.id, reason);
     },
@@ -2800,8 +2817,8 @@ export default function Chat({
   const surfaces = useSessionSurfaces(sessionId, agentStatuses, cronState.task);
   channelSurfaceRef.current = surfaces.channel;
   const startScheduledTask = useCallback(
-    async (prompt: string, config: SessionGoalDraftConfig | NonNullable<CronTaskState['config']>) => {
-      if (config.taskKind === 'cron') return startCronTask(prompt);
+    async (prompt: string, config: SessionGoalDraftConfig | NonNullable<CronTaskState['config']>, images?: ImageAttachment[]) => {
+      if (config.taskKind === 'cron') return startCronTask(prompt, images);
       const goal = await startGoal({ ...config, taskKind: 'goal' }, prompt);
       if (!goal) return false;
       if (config === goalDraftConfigRef.current) setGoalDraftConfig(null);
@@ -4898,35 +4915,24 @@ export default function Chat({
     [guardCronConfigMutation, isExternalRuntime, persistTabConfigChange],
   );
 
-  const {
-    target: questionTarget,
-    capture: captureQuestionDraft,
-    setDraft: setQuestionDraft,
-    handoff: handoffQuestionDraft,
-  } = useAsyncQuestionComposerDraft(sessionId);
-
   // PERFORMANCE: text is now passed from SimpleChatInput (which manages its own state)
   // This avoids re-rendering Chat on every keystroke.
   // Returns false to signal SimpleChatInput NOT to clear the input (e.g., on rejection).
   const handleSendMessage = useCallback(
     async (
       text: string,
-      images?: ImageAttachment[],
-      _permissionMode?: PermissionMode,
-      context?: QueryMentionContext,
-      onSubmitted?: () => void,
-      explicitReply?: AsyncQuestionReply,
-      retryFailedMessageId?: string,
+      { images, context, reply, draftTitle, schedule, onSubmitted, retryFailedMessageId }: {
+        images?: ImageAttachment[];
+        context?: QueryMentionContext;
+        reply?: AsyncQuestionReply;
+        draftTitle?: string;
+        schedule?: SessionGoalDraftConfig | CronTaskState['config'];
+        onSubmitted?: () => void;
+        retryFailedMessageId?: string;
+      } = {},
     ): Promise<boolean | void> => {
       readIntent.current++;
       setReading(undefined);
-      const draft = captureQuestionDraft(explicitReply, retryFailedMessageId);
-      const reply = explicitReply ?? draft?.reply;
-      const cron = cronStateRef.current;
-      // A failed row owns its original input. Resending it must never
-      // consume the Goal or schedule staged in a different draft.
-      const schedule = reply || retryFailedMessageId ? null
-        : goalDraftConfigRef.current ?? (cron.isEnabled && !cron.task ? cron.config : null);
       if (schedule?.taskKind === 'cron' && context?.sessionQuotes?.length) {
         toastRef.current.warning(t('launcher:toasts.quoteWithSchedule'));
         return false;
@@ -5008,6 +5014,7 @@ export default function Chat({
           if (schedule.taskKind === 'cron' && schedule.executionTarget === 'new_task') {
             // ── New standalone task: create independently, show card in chat ──
             try {
+              const ownerSessionId = sessionIdRef.current;
               const sessionId = `cron-standalone-${crypto.randomUUID()}`;
               const cronExecution = projectTaskExecutionOverrides({
                 providers,
@@ -5024,6 +5031,13 @@ export default function Chat({
                 workspacePath: agentDir,
                 sessionId,
                 prompt: text,
+                images,
+                readDraft: () => {
+                  const state = cronDraftState(schedule);
+                  if (state !== 'active') return state;
+                  return chatInputRef.current && sessionIdRef.current === ownerSessionId ? 'active' : 'detached';
+                },
+                onCancelFailure: taskId => toastRef.current.error(t('input.scheduledCancelFailed', { taskId })),
                 intervalMinutes: schedule.intervalMinutes,
                 endConditions: schedule.endConditions,
                 runMode: 'new_session',
@@ -5038,12 +5052,13 @@ export default function Chat({
                 delivery: schedule.delivery,
               });
               setCronCardTask(created.task);
-              disableCronMode();
+              if (cronStateRef.current.config === schedule) disableCronMode();
               setIsLoading(false);
               if (created.error) toastRef.current?.error(created.error);
               else toastRef.current?.success(t('shell.toasts.cronTaskCreated'));
             } catch (err) {
               setIsLoading(false);
+              if (err instanceof DOMException && err.name === 'AbortError') return false;
               toastRef.current?.error(
                 t('shell.toasts.createFailedWithError', {
                   error: err instanceof Error ? err.message : String(err),
@@ -5053,7 +5068,7 @@ export default function Chat({
             }
             return;
           }
-          if (!await startScheduledTask(text, schedule)) return false;
+          if (!await startScheduledTask(text, schedule, images)) return false;
           if (schedule.taskKind === 'cron') return;
         }
 
@@ -5061,7 +5076,7 @@ export default function Chat({
         // real admission receipt for action results and startup recovery.
         // Use effective model/permission (runtime-aware) — not the builtin values
         const admitted = await sendMessage(
-          draft?.title ? `${draft.title}\n\n${text}` : text,
+          draftTitle ? `${draftTitle}\n\n${text}` : text,
           images,
           effectivePermissionMode,
           effectiveModel,
@@ -5076,7 +5091,7 @@ export default function Chat({
           context?.primaryContext,
           retryFailedMessageId,
           undefined,
-          () => handoffQuestionDraft(draft, onSubmitted),
+          onSubmitted,
           context?.sessionQuotes,
         );
         if (!admitted && !isAiBusy) setIsLoading(false);
@@ -5103,10 +5118,9 @@ export default function Chat({
       sendBlocked,
       isLoading,
       queuedMessages.length,
+      cronDraftState,
       startScheduledTask,
       sendMessage,
-      captureQuestionDraft,
-      handoffQuestionDraft,
       effectivePermissionMode,
       effectiveModel,
       reasoningEffort,
@@ -5122,6 +5136,20 @@ export default function Chat({
       showSnapshotProviderIncompleteToast,
       t,
     ],
+  );
+
+  // Only an explicit composer submission owns its staged task and question.
+  const handleComposerSend = useCallback<SimpleChatInputProps['onSend']>(
+    (text, images, _permissionMode, context, onSubmitted) => {
+      const draft = captureQuestionDraft();
+      const cron = cronStateRef.current;
+      return handleSendMessage(text, {
+        images, context, reply: draft?.reply, draftTitle: draft?.title,
+        schedule: draft ? null : goalDraftConfigRef.current ?? (cron.isEnabled && !cron.task ? cron.config : null),
+        onSubmitted: () => handoffQuestionDraft(draft, onSubmitted),
+      });
+    },
+    [captureQuestionDraft, handoffQuestionDraft, handleSendMessage],
   );
 
   useEffect(() => {
@@ -5173,7 +5201,7 @@ export default function Chat({
     answered: acceptedAsyncQuestionReplies(historyMessages),
     queued: queuedMessages.flatMap(message => message.asyncQuestionReply ? [message.asyncQuestionReply] : []),
     disabled: sendBlocked || !isConnected || sessionState === 'stopping',
-    onReply: async (reply, text) => (await handleSendMessageRef.current(text, undefined, undefined, undefined, undefined, reply)) === true,
+    onReply: async (reply, text) => (await handleSendMessageRef.current(text, { reply })) === true,
     onCompose: (reply, title) => {
       setQuestionDraft({ sessionId, reply, title });
       inputRef.current?.focus();
@@ -5189,62 +5217,55 @@ export default function Chat({
     void handleSendMessageRef.current('/init');
   }, []);
 
-  // Cancel a queued message and restore its text (and images if any) to the input box
+  // One deferred restore per composer. Keep subsequent messages in the
+  // authoritative queue until the previous cancellation has been dealt with.
+  const cancellingQueued = useRef(false);
   const handleCancelQueued = useCallback(
     async (queueId: string) => {
-      // Snapshot the queued message info before it's removed (for image restore)
-      const queuedMsg = queuedMessages.find((q) => q.queueId === queueId);
-      const cancelledSessionId = sessionId;
-      const sourceContents = queuedMsg?.asyncQuestionReply
+      if (cancellingQueued.current || recovery) {
+        toastRef.current.warning(t('shell.toasts.finishQueueRecovery'));
+        return;
+      }
+      const queued = queuedMessages.find(q => q.queueId === queueId);
+      if (!queued) return;
+      const sourceContents = queued.asyncQuestionReply
         ? messagesRef.current.filter(message => message.role === 'assistant').map(message => message.content)
         : [];
-      const cancelledText = await cancelQueuedMessage(queueId);
-      if (cancelledText !== null && (cancelledText || queuedMsg?.images?.length || queuedMsg?.sessionQuotes?.length) && sessionIdRef.current === cancelledSessionId) {
-        const restored = queuedMsg?.asyncQuestionReply
-          ? restoreAsyncQuestionAnswerDraft(
-              queuedMsg.asyncQuestionReply,
-              cancelledText,
-              sourceContents,
-            )
+      cancellingQueued.current = true;
+      try {
+        const text = await cancelQueuedMessage(queueId);
+        if (sessionIdRef.current !== sessionId || text === null ||
+            (!text && !queued.images?.length && !queued.sessionQuotes?.length)) return;
+        const answer = queued.asyncQuestionReply
+          ? restoreAsyncQuestionAnswerDraft(queued.asyncQuestionReply, text, sourceContents)
           : null;
-        setQuestionDraft(
-          restored
-            ? {
-                sessionId: cancelledSessionId,
-                reply: restored.reply,
-                title: restored.title,
-              }
-            : null,
-        );
-        chatInputRef.current?.setValue(restored?.text ?? cancelledText, { sessionQuotes:queuedMsg?.sessionQuotes, agentMentions: queuedMsg?.agentMentions, primaryContext: queuedMsg?.primaryContext });
-        // Restore images if the queued message had them
-        // Note: We only have preview data URLs (not File blobs) to avoid memory leaks,
-        // so we reconstruct ImageAttachment with a minimal placeholder File.
-        if (queuedMsg?.images && queuedMsg.images.length > 0) {
-          const restoredImages: ImageAttachment[] = queuedMsg.images.map(
-            (img) => ({
-              id: img.id,
-              file: new File([], img.name, {
-                type: img.mimeType || 'application/octet-stream',
-              }), // Placeholder — original blob is gone
-              preview: img.preview,
-              source: img.source,
-              name: img.name,
-              mimeType: img.mimeType,
-              sizeBytes: img.sizeBytes,
-              relativePath: img.relativePath,
-            }),
-          );
-          chatInputRef.current?.setImages(restoredImages);
-        }
+        const restore = () => {
+          if (sessionIdRef.current !== sessionId) return;
+          const cron = cronStateRef.current;
+          if (!chatInputRef.current || composerOccupied() || (cron.isEnabled && !cron.task)) {
+            setQueueRecovery({ sessionId, restore });
+            toastRef.current.warning(t('shell.toasts.queueDraftPending'));
+            return;
+          }
+          setQuestionDraft(answer ? { sessionId, reply: answer.reply, title: answer.title } : null);
+          chatInputRef.current?.setValue(answer?.text ?? text, {
+            sessionQuotes: queued.sessionQuotes,
+            agentMentions: queued.agentMentions,
+            primaryContext: queued.primaryContext,
+          });
+          chatInputRef.current?.setImages((queued.images ?? []).map(img => ({
+            ...img,
+            // Retain the preview or attachment reference without keeping the original File.
+            file: new File([], img.name, { type: img.mimeType || 'application/octet-stream' }),
+          })));
+          setQueueRecovery(undefined);
+        };
+        restore();
+      } finally {
+        cancellingQueued.current = false;
       }
     },
-    [
-      cancelQueuedMessage,
-      queuedMessages,
-      setQuestionDraft,
-      sessionId,
-    ],
+    [cancelQueuedMessage, queuedMessages, setQuestionDraft, sessionId, composerOccupied, recovery, t],
   );
 
   // Force-execute a queued message (interrupt current AI response)
@@ -6066,6 +6087,26 @@ export default function Chat({
       images: chatInputRef.current?.getImages() ?? [],
     });
     const composerSnapshot = readDraft();
+    const questionSnapshot = captureQuestionDraft();
+    const context = restoreQueryContext(snapshot.find(m => m.id === messageId)?.desktopQuery);
+    const temporary = {
+      value: content,
+      context: {
+        ...context,
+        sessionQuotes: context?.sessionQuotes?.length ? context.sessionQuotes : undefined,
+        agentMentions: activeAgentSnapshots(content, context?.agentMentions ?? []),
+      },
+      images: restoreMessageImages(attachments),
+    };
+    const restoreComposer = () => {
+      if (currentRuntime === 'builtin' || captureQuestionDraft() !== questionSnapshot ||
+          chatInputRef.current?.hasPendingImports()) return;
+      const current = readDraft();
+      // A fast rejection may arrive before React has committed the temporary value.
+      if (!sameRewindDraft(temporary, current) && !sameRewindDraft(composerSnapshot, current)) return;
+      chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
+      chatInputRef.current?.setImages(composerSnapshot.images);
+    };
     const rewindSessionId = sessionIdRef.current;
     const isCodexRewind = currentRuntime === 'codex';
     const hasRecoverableNativeRewind =
@@ -6083,10 +6124,11 @@ export default function Chat({
         const idx = prev.findIndex((m) => m.id === messageId);
         return idx >= 0 ? prev.slice(0, idx) : prev;
       });
-      if (currentRuntime === 'builtin' && !sameRewindDraft(composerSnapshot, readDraft())) return;
-      const restoredQuery = snapshot.find(m => m.id === messageId)?.desktopQuery;
-      chatInputRef.current?.setValue(content, restoreQueryContext(restoredQuery));
-      chatInputRef.current?.setImages(restoreMessageImages(attachments));
+      if (chatInputRef.current?.hasPendingImports()) return;
+      if (currentRuntime === 'builtin' &&
+          (!sameRewindDraft(composerSnapshot, readDraft()) || captureQuestionDraft() !== questionSnapshot)) return;
+      chatInputRef.current?.setValue(temporary.value, temporary.context);
+      chatInputRef.current?.setImages(temporary.images);
     };
     if (currentRuntime !== 'builtin') applyRewind();
 
@@ -6109,11 +6151,8 @@ export default function Chat({
           result: r?.errorCode ?? (r?.success === false ? 'failed' : 'success'),
         });
         if (r && !r.success) {
-          if (currentRuntime !== 'builtin') {
-            setMessages(snapshot);
-            chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
-            chatInputRef.current?.setImages(composerSnapshot.images);
-          }
+          if (currentRuntime !== 'builtin') setMessages(snapshot);
+          restoreComposer();
           if (r.errorCode === 'rewind_unavailable') {
             toastRef.current.error(t('shell.toasts.conversationError.rewind_unavailable'));
             return;
@@ -6179,10 +6218,7 @@ export default function Chat({
         if (currentRuntime !== 'builtin' && recovery.restoreMessageSnapshot) {
           setMessages(snapshot);
         }
-        if (currentRuntime !== 'builtin' && recovery.restoreComposerSnapshot) {
-          chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
-          chatInputRef.current?.setImages(composerSnapshot.images);
-        }
+        if (recovery.restoreComposerSnapshot) restoreComposer();
         if (transportOutcome === 'committed') {
           toastRef.current.warning(t('shell.toasts.codexRewindReconciled'));
         } else if (errorCode) {
@@ -6207,6 +6243,7 @@ export default function Chat({
     agentError,
     setAgentError,
     rewindTarget,
+    captureQuestionDraft,
     sendBlocked,
     apiPost,
     setMessages,
@@ -6282,7 +6319,12 @@ export default function Chat({
     const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
     // This action resends the failed row, not the current composer draft.
     // Equal text typed later is still a different draft and must be preserved.
-    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, restoreQueryContext(userMsg.desktopQuery), undefined, userMsg.asyncQuestionReply, userMsg.id);
+    await handleSendMessageRef.current(text, {
+      images: restoreMessageImages(userMsg.attachments),
+      context: restoreQueryContext(userMsg.desktopQuery),
+      reply: userMsg.asyncQuestionReply,
+      retryFailedMessageId: userMsg.id,
+    });
   }, []);
   const retryFailedInput = useCallback((message: Message) => {
     if (message.deliveryUnconfirmed) setUnconfirmedRetry(message);
@@ -6880,10 +6922,10 @@ export default function Chat({
                 onDiagnose={handleDiagnoseRuntimeDiagnostics}
               />
 
-              {pendingRecovery && (
+              {recovery && (
                 <div role="status" className="flex items-center justify-between gap-2 px-3 py-2 text-sm text-[var(--ink)]">
-                  <span>{t('shell.toasts.launchDraftPending')}</span>
-                  <button type="button" className="shrink-0 underline" onClick={pendingRecovery.restore}>
+                  <span>{t(pendingRecovery ? 'shell.toasts.launchDraftPending' : 'shell.toasts.queueDraftPending')}</span>
+                  <button type="button" className="shrink-0 underline" onClick={recovery.restore}>
                     {t('discussionRecovery.restore')}
                   </button>
                 </div>
@@ -7145,7 +7187,7 @@ export default function Chat({
                   )}
             <SimpleChatInput
               ref={chatInputRef}
-              onSend={handleSendMessage}
+              onSend={handleComposerSend}
               onStop={handleStop}
               active={isActive}
               sendBlocked={sendBlocked}

@@ -15,7 +15,7 @@ use crate::app_dirs::myagents_data_dir;
 
 use super::path_safety::{sanitize_filename, validate_external_read_path};
 
-const MAX_USER_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+pub(crate) const MAX_USER_IMAGE_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
 
 const ALLOWED_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 
@@ -190,7 +190,7 @@ async fn prepare_one_user_image_attachment(
     })
 }
 
-fn validate_session_segment(segment: &str) -> Result<(), String> {
+pub(crate) fn validate_session_segment(segment: &str) -> Result<(), String> {
     if segment.is_empty()
         || segment == "."
         || segment == ".."
