@@ -1,0 +1,27 @@
+# OS metadata
+.DS_Store
+Thumbs.db
+
+# Local runtime & transient caches
+.playwright-mcp/
+.task/
+myagents_files/
+.claude-auto-memory/
+
+# Task workbench (temp drafts, checkpoints and artifacts)
+workspace/
+
+# Generated images (ignore loose files, keep organized folder)
+*.png
+*.jpeg
+*.jpg
+!generated-images/
+
+# Archives
+*.zip
+
+# Credentials & local tool tokens (never commit secrets)
+.env
+.env.local
+.config/
+.team-base.json

@@ -1976,6 +1976,22 @@ mod bundled_workspace_template_tests {
     }
 
     #[test]
+    fn committed_timo_template_is_complete_and_resolves_from_resource_root() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri must live under the repository root");
+
+        let resolved = resolve_bundled_workspace_template_at(repo_root, "timo")
+            .expect("committed timo template must resolve");
+
+        assert!(resolved.join("CLAUDE.md").is_file());
+        assert!(resolved.join("HEARTBEAT.md").is_file());
+        assert!(resolved.join(".claude/rules/01-IDENTITY.md").is_file());
+        assert!(resolved.join(".claude/rules/06-MEMORY.md").is_file());
+        assert!(resolved.ends_with(Path::new(BUNDLED_WORKSPACE_TEMPLATES_DIR).join("timo")));
+    }
+
+    #[test]
     fn bundled_template_resolver_rejects_traversal_and_incomplete_sources() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()

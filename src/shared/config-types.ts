@@ -653,6 +653,7 @@ export interface WorkspaceTemplate {
 }
 
 export const DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID = 'mino';
+export const TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID = 'timo';
 export const DEFAULT_SYSTEM_PRESET_WORKSPACE_ID: SystemPresetWorkspaceId =
   'mino';
 
@@ -750,6 +751,38 @@ export const PRESET_TEMPLATES: WorkspaceTemplate[] = [
     description:
       '能记忆、会进化的 AI Agent。从 minimal 开始，长成你想要的样子。',
     icon: 'lightning',
+    isBuiltin: true,
+    agentDefaults: {
+      enabled: true,
+      heartbeat: {
+        enabled: true,
+        intervalMinutes: 240,
+        ackMaxChars: 300,
+        activeHours: {
+          start: '09:00',
+          end: '21:00',
+          timezone: 'Asia/Shanghai',
+        },
+      },
+      memoryAutoUpdate: {
+        enabled: true,
+        intervalHours: 24,
+        queryThreshold: 3,
+        updateWindowStart: '21:00',
+        updateWindowEnd: '09:00',
+        updateWindowTimezone: undefined,
+      },
+      memoryEvolution: {
+        enabled: true,
+      },
+    },
+  },
+  {
+    id: TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+    name: 'Timo',
+    description:
+      '面向团队协作、可持续演进的 AI 伙伴。用 6 份正交设定起步，在真实业务中越用越懂你们。',
+    icon: 'compass',
     isBuiltin: true,
     agentDefaults: {
       enabled: true,

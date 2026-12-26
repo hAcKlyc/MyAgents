@@ -43,7 +43,11 @@ import { useToast } from '@/components/Toast';
 import { MenuItem } from '@/components/ui/MenuItem';
 import { Popover } from '@/components/ui/Popover';
 import type { Project, WorkspaceTemplate } from '@/config/types';
-import { DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID, PRESET_TEMPLATES } from '@/config/types';
+import {
+  DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID,
+  PRESET_TEMPLATES,
+  TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+} from '@/config/types';
 import { ProjectAlreadyExistsError } from '@/config/services/projectService';
 import { addUserTemplate, loadUserTemplates, removeUserTemplate, updateUserTemplate } from '@/config/services/templateService';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -548,6 +552,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         <div key={pageKey} className="new-agent-panel-page flex min-h-0 flex-1 flex-col" data-enter={pageEnter ?? undefined}>
           {page.view === 'list' ? (
             <ListPage
+              purpose={purpose}
               userTemplates={userTemplates}
               busy={busy}
               onClose={onClose}
@@ -718,7 +723,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
                 <span className="min-w-0 flex-1 text-xs text-[var(--ink-subtle)]">
                   {page.draft.kind === 'template' && template
                     ? template.isBuiltin
-                      ? t('newAgentPanel.mino.hint')
+                      ? builtinHint(template, t)
                       : t('newAgentPanel.template.hint')
                     : null}
                 </span>
@@ -764,16 +769,31 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
 type TFn = TFunction<'launcher'>;
 
 function builtinTitle(tpl: WorkspaceTemplate, t: TFn): string {
-  return tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID ? t('newAgentPanel.mino.title') : tpl.name;
+  if (tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.mino.title');
+  if (tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.timo.title');
+  return tpl.name;
 }
 
 function builtinDescription(tpl: WorkspaceTemplate, t: TFn): string {
-  return tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID ? t('newAgentPanel.mino.description') : tpl.description;
+  if (tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.mino.description');
+  if (tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.timo.description');
+  return tpl.description;
+}
+
+function builtinHint(tpl: WorkspaceTemplate, t: TFn): string {
+  if (tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.timo.hint');
+  return t('newAgentPanel.mino.hint');
+}
+
+function visiblePresetTemplates(purpose?: Project['purpose']): WorkspaceTemplate[] {
+  if (purpose !== 'team-ai') return PRESET_TEMPLATES;
+  return PRESET_TEMPLATES.filter((tpl) => tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID);
 }
 
 // ---------- list page ----------
 
 function ListPage({
+  purpose,
   userTemplates,
   busy,
   onClose,
@@ -781,6 +801,7 @@ function ListPage({
   onOpenTemplate,
   onAddTemplate,
 }: {
+  purpose?: Project['purpose'];
   userTemplates: WorkspaceTemplate[];
   busy: Busy;
   onClose: () => void;
@@ -790,6 +811,10 @@ function ListPage({
 }) {
   const { t } = useTranslation('launcher');
   const disabled = busy !== null;
+  const recommendedId = purpose === 'team-ai'
+    ? TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID
+    : DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID;
+  const presetTemplates = visiblePresetTemplates(purpose);
   return (
     <>
       <div className="flex shrink-0 items-center justify-between py-4 pl-6 pr-4">
@@ -817,14 +842,14 @@ function ListPage({
           title={t('newAgentPanel.local.title')}
           description={t('newAgentPanel.local.description')}
         />
-        {PRESET_TEMPLATES.map((tpl) => (
+        {presetTemplates.map((tpl) => (
           <PanelRow
             key={tpl.id}
             disabled={disabled}
             onClick={() => onOpenTemplate(tpl)}
             icon={<TemplateGlyph icon={tpl.icon} />}
             title={builtinTitle(tpl, t)}
-            badge={tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID ? t('newAgentPanel.recommended') : undefined}
+            badge={tpl.id === recommendedId ? t('newAgentPanel.recommended') : undefined}
             description={builtinDescription(tpl, t)}
           />
         ))}
@@ -1017,7 +1042,12 @@ function DetailIntro({
     ];
   } else if (template?.isBuiltin) {
     const isMino = template.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID;
-    intro = isMino ? t('newAgentPanel.mino.intro') : template.description;
+    const isTimo = template.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID;
+    intro = isMino
+      ? t('newAgentPanel.mino.intro')
+      : isTimo
+        ? t('newAgentPanel.timo.intro')
+        : template.description;
     capabilities = isMino
       ? [
         {
@@ -1034,7 +1064,23 @@ function DetailIntro({
         },
         channels,
       ]
-      : [channels];
+      : isTimo
+        ? [
+          {
+            key: 'evolve',
+            icon: <BrainIcon className={iconClass} />,
+            title: t('newAgentPanel.timo.capEvolveTitle'),
+            description: t('newAgentPanel.timo.capEvolveDescription'),
+          },
+          {
+            key: 'methods',
+            icon: <WrenchIcon className={iconClass} />,
+            title: t('newAgentPanel.timo.capMethodsTitle'),
+            description: t('newAgentPanel.timo.capMethodsDescription'),
+          },
+          channels,
+        ]
+        : [channels];
   } else {
     intro = template?.description
       ? template.description
