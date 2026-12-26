@@ -1049,7 +1049,7 @@
       "modeDescriptions": {
         "standard": "围绕同一项目，按任务开启独立对话",
         "personal-proactive": "记住你的偏好，主动跟进你关心的事",
-        "team-ai": "在 Team AI 中管理团队会话"
+        "team-ai": "同时服务多人，自主运行并维护团队共享知识"
       },
       "leaveTeamTitle": "移出 Team AI",
       "leaveTeamMessage": "团队主对话保留为历史，不会绑定成员私聊。请检查共享清单 HEARTBEAT.md，按新模式重新设置任务回报。",

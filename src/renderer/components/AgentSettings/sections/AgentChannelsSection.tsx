@@ -52,7 +52,7 @@ function TeamChannelSummary({ channel, name, loaded, onOpen, onRetry }: {
 
   return (
     <span className="-ml-1 flex flex-wrap items-center gap-y-1 text-xs text-[var(--ink-muted)]">
-      {(['group', 'private', 'custom', 'pending'] as const).map(kind => {
+      {(['private', 'group', 'custom', 'pending'] as const).map((kind, index) => {
         const count = channel.peers.filter(peer => matchesPeer(peer, kind)).length;
         if (!count && (kind === 'custom' || kind === 'pending')) return null;
         const pending = kind === 'pending';
@@ -60,7 +60,7 @@ function TeamChannelSummary({ channel, name, loaded, onOpen, onRetry }: {
         const label = t('teamAi.filters.view', { channel: name, category: text });
         return (
           <Fragment key={kind}>
-            {(kind === 'private' || kind === 'custom') && <span aria-hidden="true" className="@max-[30rem]/channels:hidden">·</span>}
+            {index > 0 && !pending && <span aria-hidden="true" className="@max-[30rem]/channels:hidden">·</span>}
             <button
               type="button" aria-label={label} title={label}
               onClick={() => onOpen({ channelId: channel.channelId, kind })}

@@ -1049,7 +1049,7 @@
       "modeDescriptions": {
         "standard": "Start a separate chat for each project task.",
         "personal-proactive": "Remembers your preferences and follows up proactively.",
-        "team-ai": "Manage team chats in Team AI."
+        "team-ai": "Works autonomously for multiple people at once and keeps team knowledge up to date."
       },
       "leaveTeamTitle": "Remove from Team AI",
       "leaveTeamMessage": "The team main chat stays in history, separate from private chats. Review the shared HEARTBEAT.md and reconfigure task reports for the new mode.",

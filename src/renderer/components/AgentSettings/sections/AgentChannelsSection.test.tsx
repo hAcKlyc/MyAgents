@@ -195,7 +195,8 @@ describe('AgentChannelsSection overview', () => {
     expect(entry.nextElementSibling).toHaveTextContent('添加渠道');
     fireEvent.click(entry);
     expect(open).toHaveBeenCalledWith();
-    expect(await screen.findByText('群聊 1')).toBeInTheDocument();
+    expect((await screen.findByText('私聊 0')).parentElement).toHaveTextContent(/^私聊 0·群聊 1·专属配置 1/u);
+    expect(screen.getByText('私聊 1').parentElement).toHaveTextContent(/^私聊 1·群聊 0$/u);
     expect(screen.queryByText('private-name')).toBeNull();
     expect(teamChannels).toHaveBeenCalledWith(agent.id);
     for (const [text, channelId, kind] of [
