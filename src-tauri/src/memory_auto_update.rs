@@ -46,51 +46,12 @@ async fn normalize_managed_task_session_shape(
     if !managed_task_session_shape_drifted(task) {
         return Ok(task.clone());
     }
-    stop_managed_task(
-        store,
-        task,
-        "memory auto-update dispatcher Session binding normalized",
-    )
-    .await?;
     store
         .update(crate::task::TaskUpdateInput {
-            require_activation: false,
-            permission_check: None,
-            first_after_interval: None,
-            fixed_session: None,
-            budget_patch: None,
             id: task.id.clone(),
-            name: None,
-            executor: None,
-            description: None,
-            workspace_id: None,
-            workspace_path: None,
-            execution_mode: None,
             run_mode: Some(MANAGED_AUTO_UPDATE_RUN_MODE),
-            end_conditions: None,
-            interval_minutes: None,
-            cron_expression: None,
-            cron_timezone: None,
-            start_at: None,
-            recurring_window: None,
-            dispatch_at: None,
-            trigger: None,
-            clear_trigger: false,
-            model: None,
-            provider_id: None,
-            clear_provider_override: false,
-            permission_mode: None,
             preselected_session_id: Some(String::new()),
-            runtime: None,
-            runtime_config: None,
-            clear_runtime_override: false,
-            mcp_enabled_servers: None,
-            clear_mcp_override: false,
-            tags: None,
-            notification: None,
-            notification_patch: None,
-            prompt: None,
-            expected_prompt: None,
+            ..Default::default()
         })
         .await
 }
@@ -358,13 +319,6 @@ pub async fn configure_memory_auto_update_task(
         }
     }
 
-    // Session ownership is an invariant of the dispatcher row, independent
-    // of whether the Agent is currently enabled. Normalize before the config
-    // gate so disabled, archived, and orphaned historical rows also converge.
-    if let Some(existing) = keep.take() {
-        keep = Some(normalize_managed_task_session_shape(store, &existing).await?);
-    }
-
     let Some(mut config) = request
         .memory_auto_update
         .clone()
@@ -372,6 +326,8 @@ pub async fn configure_memory_auto_update_task(
     else {
         if let Some(task) = keep {
             stop_managed_task(store, &task, "memory auto-update disabled").await?;
+            // Disabled and orphaned dispatchers must also release legacy bindings.
+            normalize_managed_task_session_shape(store, &task).await?;
             return Ok(ConfigureMemoryAutoUpdateTaskResult {
                 enabled: false,
                 task_id: Some(task.id),
@@ -384,89 +340,8 @@ pub async fn configure_memory_auto_update_task(
     };
 
     apply_heartbeat_timezone_fallback(&mut config, request.heartbeat.as_ref());
-    let desired_window = recurring_window(&config);
     let task = if let Some(existing) = keep {
-        let start_at = if existing.recurring_window.as_ref() == Some(&desired_window)
-            && existing
-                .start_at
-                .as_deref()
-                .is_some_and(|value| DateTime::parse_from_rfc3339(value).is_ok())
-        {
-            existing.start_at.clone().unwrap_or_default()
-        } else {
-            next_scan_start_at(&config).to_rfc3339()
-        };
-        let drifted = existing.name != MANAGED_AUTO_UPDATE_NAME
-            || existing.execution_mode != crate::task::TaskExecutionMode::Recurring
-            || existing.interval_minutes != Some(SCAN_CADENCE_MINUTES)
-            || existing.cron_expression.is_some()
-            || existing.start_at.as_deref() != Some(start_at.as_str())
-            || existing.recurring_window.as_ref() != Some(&desired_window)
-            || existing
-                .notification
-                .as_ref()
-                .is_some_and(|value| value.desktop)
-            || existing.managed_kind.as_deref()
-                != Some(crate::task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH);
-
-        if drifted {
-            stop_managed_task(
-                store,
-                &existing,
-                "memory auto-update settings changed; re-arming",
-            )
-            .await?;
-            store
-                .update(crate::task::TaskUpdateInput {
-                    require_activation: false,
-                    permission_check: None,
-                    first_after_interval: None,
-                    fixed_session: None,
-                    budget_patch: None,
-                    id: existing.id,
-                    name: Some(MANAGED_AUTO_UPDATE_NAME.to_string()),
-                    executor: None,
-                    description: Some("System-managed memory auto-update dispatcher.".to_string()),
-                    workspace_id: None,
-                    workspace_path: None,
-                    execution_mode: Some(crate::task::TaskExecutionMode::Recurring),
-                    run_mode: Some(MANAGED_AUTO_UPDATE_RUN_MODE),
-                    end_conditions: Some(crate::task::TaskEndConditions::default()),
-                    interval_minutes: Some(SCAN_CADENCE_MINUTES),
-                    cron_expression: Some(String::new()),
-                    cron_timezone: Some(String::new()),
-                    start_at: Some(start_at),
-                    recurring_window: Some(desired_window),
-                    dispatch_at: None,
-                    trigger: None,
-                    clear_trigger: true,
-                    model: None,
-                    provider_id: None,
-                    clear_provider_override: true,
-                    permission_mode: Some(String::new()),
-                    preselected_session_id: Some(String::new()),
-                    runtime: None,
-                    runtime_config: None,
-                    clear_runtime_override: true,
-                    mcp_enabled_servers: None,
-                    clear_mcp_override: true,
-                    tags: Some(vec!["system".to_string(), "memory".to_string()]),
-                    notification: Some(crate::task::NotificationConfig {
-                        desktop: false,
-                        bot_channel_id: None,
-                        bot_thread: None,
-                        events: Some(vec![]),
-                        version: None,
-            ..Default::default()
-        }),
-                    notification_patch: None,
-                    prompt: Some(MANAGED_AUTO_UPDATE_PROMPT.to_string()),
-                    expected_prompt: None,
-                })
-                .await?
-        } else {
-            existing
-        }
+        reconcile_existing_dispatcher(store, &existing.id, &config).await?
     } else {
         store
             .create_system_managed_direct(crate::task::TaskCreateDirectInput {
@@ -484,7 +359,7 @@ pub async fn configure_memory_auto_update_task(
                 cron_expression: None,
                 cron_timezone: None,
                 start_at: Some(next_scan_start_at(&config).to_rfc3339()),
-                recurring_window: Some(desired_window),
+                recurring_window: Some(recurring_window(&config)),
                 dispatch_at: None,
                 trigger: None,
                 model: None,
@@ -519,6 +394,71 @@ pub async fn configure_memory_auto_update_task(
     Ok(ConfigureMemoryAutoUpdateTaskResult {
         enabled: true,
         task_id: Some(task.id),
+    })
+}
+
+async fn reconcile_existing_dispatcher(
+    store: &std::sync::Arc<crate::task::TaskStore>,
+    id: &str,
+    config: &MemoryAutoUpdateConfig,
+) -> Result<crate::task::Task, String> {
+    store
+        .reconcile_managed_task(id, |current| dispatcher_update(current, config))
+        .await
+}
+
+fn dispatcher_update(
+    existing: &crate::task::Task,
+    config: &MemoryAutoUpdateConfig,
+) -> Option<crate::task::TaskUpdateInput> {
+    let desired_window = recurring_window(config);
+    let start_at = existing
+        .managed_start_at_patch(&desired_window, || next_scan_start_at(config).to_rfc3339());
+    let drifted = existing.name != MANAGED_AUTO_UPDATE_NAME
+        || existing.execution_mode != crate::task::TaskExecutionMode::Recurring
+        || existing.interval_minutes != Some(SCAN_CADENCE_MINUTES)
+        || existing.cron_expression.is_some()
+        || managed_task_session_shape_drifted(existing)
+        || start_at.is_some()
+        || existing.recurring_window.as_ref() != Some(&desired_window)
+        || existing
+            .notification
+            .as_ref()
+            .is_some_and(|value| value.desktop)
+        || existing.managed_kind.as_deref()
+            != Some(crate::task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH);
+
+    if !drifted {
+        return None;
+    }
+
+    Some(crate::task::TaskUpdateInput {
+        id: existing.id.clone(),
+        name: Some(MANAGED_AUTO_UPDATE_NAME.to_string()),
+        description: Some("System-managed memory auto-update dispatcher.".to_string()),
+        execution_mode: Some(crate::task::TaskExecutionMode::Recurring),
+        run_mode: Some(MANAGED_AUTO_UPDATE_RUN_MODE),
+        end_conditions: Some(crate::task::TaskEndConditions::default()),
+        interval_minutes: Some(SCAN_CADENCE_MINUTES),
+        cron_expression: Some(String::new()),
+        cron_timezone: Some(String::new()),
+        start_at,
+        recurring_window: Some(desired_window),
+        clear_trigger: true,
+        clear_provider_override: true,
+        permission_mode: Some(String::new()),
+        preselected_session_id: Some(String::new()),
+        clear_runtime_override: true,
+        clear_mcp_override: true,
+        tags: Some(vec!["system".to_string(), "memory".to_string()]),
+        notification: Some(crate::task::NotificationConfig {
+            desktop: false,
+            events: Some(vec![]),
+            version: None,
+            ..Default::default()
+        }),
+        prompt: Some(MANAGED_AUTO_UPDATE_PROMPT.to_string()),
+        ..Default::default()
     })
 }
 
@@ -1584,6 +1524,98 @@ mod tests {
 
         legacy.preselected_session_id = Some("legacy-session".to_string());
         assert!(managed_task_session_shape_drifted(&legacy));
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_refreshes_dispatcher_window_without_stopping() {
+        crate::task::ensure_test_docs_root();
+        for fired in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut row = managed_memory_task("agent", "/repo");
+            row.id = uuid::Uuid::new_v4().to_string();
+            row.interval_minutes = Some(SCAN_CADENCE_MINUTES);
+            row.run_mode = Some(crate::task::TaskRunMode::SingleSession);
+            row.preselected_session_id = Some("legacy".into());
+            row.start_at = (!fired).then(|| "2099-01-01T00:00:00Z".to_owned());
+            // Older rows only have lastExecutedAt. Use the recovered anchor under the control lock.
+            row.last_executed_at = fired.then(|| Utc::now().timestamp_millis() - 60_000);
+            let mut config = base_config();
+            row.recurring_window = Some(recurring_window(&config));
+            config.update_window_start = "01:00".to_owned();
+            std::fs::write(
+                dir.path().join("tasks.jsonl"),
+                serde_json::to_string(&row).unwrap(),
+            )
+            .unwrap();
+            let store = std::sync::Arc::new(crate::task::TaskStore::new(dir.path().to_owned()));
+            let result = reconcile_existing_dispatcher(&store, &row.id, &config).await;
+            let persisted = crate::task::TaskStore::new(dir.path().to_owned())
+                .get(&row.id)
+                .await
+                .unwrap();
+            assert_eq!(persisted.status, crate::task::TaskStatus::Running);
+            assert!(persisted.status_history.is_empty());
+            let saved = result.unwrap();
+            assert!(!managed_task_session_shape_drifted(&persisted));
+            assert_eq!(persisted.recurring_window, Some(recurring_window(&config)));
+            assert_eq!(persisted.last_scheduled_at, row.last_executed_at);
+            if fired {
+                assert!(persisted.start_at.is_none());
+            } else {
+                assert_ne!(persisted.start_at, row.start_at);
+                assert!(DateTime::parse_from_rfc3339(persisted.start_at.as_ref().unwrap()).is_ok());
+            }
+            assert!(dispatcher_update(&saved, &config).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_preserves_live_execution_and_rolls_back_failed_write() {
+        crate::task::ensure_test_docs_root();
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = managed_memory_task("agent", "/repo");
+        row.id = uuid::Uuid::new_v4().to_string();
+        row.interval_minutes = Some(SCAN_CADENCE_MINUTES);
+        row.start_at = Some("2099-01-01T00:00:00Z".into());
+        let config = base_config();
+        row.recurring_window = Some(recurring_window(&config));
+        row.run_mode = Some(crate::task::TaskRunMode::SingleSession);
+        let path = crate::task::task_docs_dir(&row.id).unwrap().join("task.md");
+        crate::task::write_atomic_text(&path, "previous instructions").unwrap();
+        let original = serde_json::to_string(&row).unwrap();
+        let index = dir.path().join("tasks.jsonl");
+        std::fs::write(&index, &original).unwrap();
+        let store = std::sync::Arc::new(crate::task::TaskStore::new(dir.path().to_owned()));
+        let scheduler = crate::task_scheduler::get_task_scheduler();
+        let queue = scheduler.claim_execution_for_test(&row.id).await.unwrap();
+        let busy = reconcile_existing_dispatcher(&store, &row.id, &config).await;
+        assert!(busy.is_err());
+        assert!(scheduler.is_executing(&row.id).await);
+        scheduler.release_execution_for_test(&row.id, &queue).await;
+
+        // Fail the row write after task.md was staged. Both must stay unchanged.
+        let obstacle = dir.path().join("tasks.jsonl.tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        let error = reconcile_existing_dispatcher(&store, &row.id, &config)
+            .await
+            .unwrap_err();
+        assert!(error.contains("open tasks tmp"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous instructions"
+        );
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), original);
+        assert_eq!(
+            serde_json::to_string(&store.get(&row.id).await.unwrap()).unwrap(),
+            original
+        );
+        std::fs::remove_dir(obstacle).unwrap();
+        let saved = reconcile_existing_dispatcher(&store, &row.id, &config)
+            .await
+            .unwrap();
+        assert_eq!(saved.start_at, row.start_at);
+        assert_eq!(saved.status, crate::task::TaskStatus::Running);
+        assert!(!managed_task_session_shape_drifted(&saved));
     }
 
     #[tokio::test]

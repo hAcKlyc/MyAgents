@@ -716,6 +716,27 @@ pub struct Task {
 }
 
 impl Task {
+    fn interval_has_fired(&self) -> bool {
+        self.interval_minutes.is_some() && self.last_scheduled_at.is_some()
+    }
+
+    /// startAt is only a first-fire instruction. Omit it on unrelated edits,
+    /// and let lastScheduledAt anchor every subsequent interval.
+    pub(crate) fn managed_start_at_patch(
+        &self,
+        window: &RecurringWindow,
+        first_start: impl FnOnce() -> String,
+    ) -> Option<String> {
+        if self.interval_has_fired() {
+            return None;
+        }
+        let valid = self
+            .start_at
+            .as_deref()
+            .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok());
+        (!valid || self.recurring_window.as_ref() != Some(window)).then(first_start)
+    }
+
     /// A verified primary DM and a delegated reply can share a creation
     /// key. The stored task's scope still governs access to the result.
     pub(crate) fn visible_in_scope(&self, scope: Option<&str>) -> bool {
@@ -1437,7 +1458,7 @@ pub struct TaskPermissionCheck {
     previous_runtime: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskUpdateInput {
     #[serde(skip)]
@@ -3560,6 +3581,35 @@ impl TaskStore {
             .await
     }
 
+    /// Re-read and diff under the same control lock as scheduled admission.
+    /// The normal armed edit path validates before persisting and wakes the
+    /// timer after commit. Never stop a plan to apply a settings change.
+    pub(crate) async fn reconcile_managed_task(
+        &self,
+        id: &str,
+        build_patch: impl FnOnce(&Task) -> Option<TaskUpdateInput>,
+    ) -> Result<Task, String> {
+        let control = crate::task_scheduler::acquire_task_control(id).await;
+        let current = self
+            .get(id)
+            .await
+            .filter(|task| !task.deleted && is_managed_task(task))
+            .ok_or_else(|| format!("live managed task not found: {id}"))?;
+        let Some(input) = build_patch(&current) else {
+            return Ok(current);
+        };
+        if input.id != id {
+            return Err("managed task update must target the locked task".into());
+        }
+        self.update_with_task_control_and_session_probe(
+            input,
+            &control,
+            true,
+            session_metadata_matches_workspace,
+        )
+        .await
+    }
+
     pub(crate) async fn update_from_editor(&self, input: TaskUpdateInput) -> Result<Task, String> {
         let control = crate::task_scheduler::acquire_task_control(&input.id).await;
         self.update_with_task_control_and_session_probe(
@@ -3783,8 +3833,7 @@ impl TaskStore {
         }
         if (input.first_after_interval.is_some()
             || input.start_at.as_deref().is_some_and(|s| !s.is_empty()))
-            && existing.interval_minutes.is_some()
-            && existing.last_scheduled_at.is_some()
+            && existing.interval_has_fired()
         {
             return Err("TASK_SCHEDULE_INVALID: the first interval has already fired".into());
         }
@@ -6457,6 +6506,62 @@ mod tests {
             .unwrap_err()
             .contains("TASK_BUDGET_INVALID"));
         assert_eq!(store.get(&id).await.unwrap().interval_minutes, Some(15));
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_cannot_bypass_ordinary_task_timing_guards() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(30);
+        let id = store.create_direct(input).await.unwrap().id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let before = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                successful_settlement(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut patch = empty_update_input(&id);
+        patch.start_at = Some("2099-01-01T00:00:00Z".to_string());
+        assert!(store
+            .reconcile_managed_task(&id, |_| panic!("ordinary task"))
+            .await
+            .is_err());
+        for edit in [
+            patch,
+            TaskUpdateInput {
+                id: id.clone(),
+                first_after_interval: Some(true),
+                ..Default::default()
+            },
+        ] {
+            let error = store.update_from_editor(edit).await.unwrap_err();
+            assert!(
+                error.contains("the first interval has already fired"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(store.get(&id).await.unwrap()).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
     }
 
     #[tokio::test]
