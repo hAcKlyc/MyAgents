@@ -172,6 +172,7 @@
     "updateInstallBlocked": "Background services are still exiting. The update is saved; try again shortly or after restarting Windows.",
     "updateInstallFailed": "Update installation failed. Try again or check manually in Settings.",
     "backgroundCompletion": "AI will continue in the background",
+    "backgroundHandoffFailed": "We couldn’t confirm that the AI can continue in the background. This tab is still open. Please try again.",
     "maxTabsReached": "Tab limit reached. Please close some tabs and try again.",
     "codexSessionCreateFailed": "Failed to create Codex session",
     "launchFailed": "Launch failed: {{message}}",

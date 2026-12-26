@@ -105,6 +105,7 @@ const mocks = vi.hoisted(() => {
     hasSessionSidecar: vi.fn(async () => true),
     getSessionGeneration: vi.fn(async (_id: string) => 1 as number | null),
     startBackgroundCompletion: vi.fn(async () => ({ started: false, sessionId: 'session' })),
+    startBackgroundCompletionStrict: vi.fn(async () => ({ started: false, sessionId: 'session' })),
     querySessionHasPersistentOwners: vi.fn(async () => false),
     canRestoreSession: vi.fn(async (..._args: unknown[]) => true),
     recordGet: vi.fn(async (recordId: string) => ({
@@ -233,7 +234,7 @@ vi.mock('@/api/tauriClient', () => ({
   getSessionGeneration: mocks.getSessionGeneration,
   stopSseProxy: vi.fn(async () => undefined),
   startBackgroundCompletion: mocks.startBackgroundCompletion,
-  startBackgroundCompletionForDeletion: mocks.startBackgroundCompletion,
+  startBackgroundCompletionStrict: mocks.startBackgroundCompletionStrict,
   cancelBackgroundCompletion: mocks.cancelBackgroundCompletion,
   updateGlobalServerUrl: vi.fn(),
   canRestoreSessions: (targets: [string, string][]) => Promise.all(targets.map(args => mocks.canRestoreSession(...args))),
@@ -1044,6 +1045,35 @@ describe('App helper launch', () => {
       onStartRecording: (selection: { microphone: boolean; system: boolean }) => Promise<void>;
     };
   }
+
+  it('retains a generating Chat and its owner on failed handoff, then closes only after verified takeover', async () => {
+    mocks.tauriEnvironment = true;
+    render(<App />);
+    const session = { id: 'busy-close', agentDir: mocks.project.path, title: 'Busy' };
+    await act(async () => { await latestSidebarProps().onOpenSession(session, mocks.project); });
+    const tabId = latestTabbarProps().activeTabId!;
+    const provider = mocks.tabProviderProps.at(-1)!;
+    act(() => (provider.onGeneratingChange as (generating: boolean, waiting: boolean) => void)(true, false));
+    mocks.startBackgroundCompletionStrict.mockRejectedValueOnce(new Error('session activity unavailable'));
+    await act(async () => latestTabbarProps().onCloseTab(tabId));
+    expect(latestTabbarProps().activeTabId).toBe(tabId);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(0);
+    expect(mocks.releaseTabSession).not.toHaveBeenCalled();
+    expect(mocks.toast.error).toHaveBeenCalledWith(expect.stringContaining('已保留'));
+    expect(mocks.toast.info).not.toHaveBeenCalledWith('AI 继续在后台完成任务');
+
+    const pending = Promise.withResolvers<{ started: boolean; sessionId: string }>();
+    mocks.startBackgroundCompletionStrict.mockReturnValueOnce(pending.promise);
+    await act(async () => latestTabbarProps().onCloseTab(tabId));
+    expect(latestTabbarProps().activeTabId).toBe(tabId);
+    expect(mocks.releaseTabSession).not.toHaveBeenCalled();
+    expect(mocks.toast.info).not.toHaveBeenCalledWith('AI 继续在后台完成任务');
+    await act(async () => pending.resolve({ started: true, sessionId: session.id }));
+    expect(mocks.toast.info).toHaveBeenCalledWith('AI 继续在后台完成任务');
+    expect(mocks.releaseTabSession).toHaveBeenCalledExactlyOnceWith(session.id, tabId);
+    expect(latestTabbarProps().recentlyClosedCount).toBe(1);
+    expect(latestTabbarProps().tabs.some(tab => tab.id === tabId)).toBe(false);
+  });
 
   it('reopens the reordered right side with a fresh chat owner and consumes manual reopens', async () => {
     render(<App />);

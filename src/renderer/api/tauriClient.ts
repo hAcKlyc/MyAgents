@@ -1379,7 +1379,8 @@ export interface BackgroundCompletionResult {
  *
  * @param sessionId - Session identifier
  * @returns { started: true } if AI is running and background completion started,
- *          { started: false } if AI is authoritatively idle
+ *          { started: false } if idle or unavailable. For a reversible close
+ *          or deletion use startBackgroundCompletionStrict instead.
  */
 export async function startBackgroundCompletion(
     sessionId: string
@@ -1389,9 +1390,7 @@ export async function startBackgroundCompletion(
     }
 
     try {
-        const result = await invoke<BackgroundCompletionResult>('cmd_start_background_completion', {
-            sessionId,
-        });
+        const result = await startBackgroundCompletionStrict(sessionId);
         console.debug(`[tauriClient] startBackgroundCompletion: session=${sessionId}, started=${result.started}`);
         return result;
     } catch (error) {
@@ -1401,15 +1400,14 @@ export async function startBackgroundCompletion(
 }
 
 /**
- * Destructive handoff variant. Unlike the convenience wrapper above, this
- * preserves transport and activity-check failures so deletion can keep the
- * mounted Tab instead of mistaking uncertainty for idle.
+ * Preserve transport and activity-check failures so close and deletion
+ * can keep the mounted Tab instead of mistaking uncertainty for idle.
  */
-export async function startBackgroundCompletionForDeletion(
+export async function startBackgroundCompletionStrict(
     sessionId: string
 ): Promise<BackgroundCompletionResult> {
     if (!isTauri()) {
-        throw new Error('Session deletion activity authority is unavailable outside Tauri');
+        throw new Error('Session activity authority is unavailable outside Tauri');
     }
     return await invoke<BackgroundCompletionResult>('cmd_start_background_completion', {
         sessionId,

@@ -277,6 +277,8 @@ Rust 按 `(sidecar key, generation)` 代理控制请求与 SSE；每次进程替
 
 ### 6.4 完成通知
 
+用户关闭对话标签页时，先提交文件编辑，再由 Rust 检查实际活动并按需接管。检查或接管失败时保留标签页、SSE 和 Tab owner，提示用户稍后重试。只有接管成功且原标签页确实关闭，才提示 AI 会在后台继续。空闲会话直接关闭，清理时仅释放该标签页的持有权。
+
 普通 Session 系统通知由 Rust `notification.rs` 统一管理：Tab SSE 代理与无 Tab 的 `BackgroundCompletion` 仅向当前进程代次申请一次性资格，再由通知模块综合来源、窗口焦点、偏好、角标与跳转链接决定是否发出（无持久重放队列）。Task、Goal、IM、Memory 与 Heartbeat 使用各自领域通知；主对话 Heartbeat 的静默终态持久化在历史中，但对话气泡、搜索、预览与未读统一跳过它。
 
 ### 6.5 主窗口 WebContent 替换

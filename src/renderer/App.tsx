@@ -47,7 +47,7 @@ import {
   getSessionGeneration,
   stopSseProxy,
   startBackgroundCompletion,
-  startBackgroundCompletionForDeletion,
+  startBackgroundCompletionStrict,
   canRestoreSessions,
   getUserSchedulerLifecycleSnapshot,
   querySessionHasPersistentOwners,
@@ -918,16 +918,21 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
   const chatTabLifecycle = useMemo(
     () =>
       createChatTabLifecycle({
+        isGenerating: tabId => tabWorkspaceController.getSnapshot().tabs.some(
+          tab => tab.id === tabId && tab.view === 'chat' && !!tab.isGenerating,
+        ),
         flushFileEdits: async tabId => fileEditSubmittersRef.current.get(tabId)?.() ?? true,
-        startBackgroundCompletion,
+        startBackgroundCompletion: isTauriEnvironment() ? startBackgroundCompletionStrict : startBackgroundCompletion,
         stopSseProxy,
         releaseTabSession,
         stopLegacyTabSidecar: stopTabSidecar,
         notifyBackgroundContinuation: () =>
           toastRef.current.info(t('appChrome.backgroundCompletion')),
+        notifyHandoffFailed: () =>
+          toastRef.current.error(t('appChrome.backgroundHandoffFailed')),
         log: (message, error) => console.error(message, error),
       }),
-    [t],
+    [t, tabWorkspaceController],
   );
   const { adapter: recordTabLifecycle, dialog: recordCloseDialog } =
     useRecordTabLifecycle({
@@ -3150,8 +3155,9 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         const retained = tabWorkspaceController.getSnapshot().tabs.some(tab =>
           tab.view === 'chat' && tab.id === owner.tabId && tab.sessionId === owner.sessionId);
         if (!retained) {
+          await startBackgroundCompletion(owner.sessionId);
           await detachChatTabResources({ id: owner.tabId, sessionId: owner.sessionId }, {
-            startBackgroundCompletion, stopSseProxy, releaseTabSession,
+            stopSseProxy, releaseTabSession,
             stopLegacyTabSidecar: stopTabSidecar,
             log: (message, error) => console.error(message, error),
           });
@@ -4769,7 +4775,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             tabWorkspaceController.replaceMany(plans);
           },
           hasPersistentOwners: querySessionHasPersistentOwners,
-          handoffMountedSessionActivity: startBackgroundCompletionForDeletion,
+          handoffMountedSessionActivity: startBackgroundCompletionStrict,
           stopSseProxy,
           deletePersistedSession: (targetSessionId, releasableTabIds) =>
             taskCenterActions.deleteSession(targetSessionId, releasableTabIds),

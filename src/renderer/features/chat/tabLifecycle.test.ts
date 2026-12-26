@@ -13,88 +13,89 @@ const tab = (overrides: Partial<ChatTab> = {}): ChatTab => ({
   ...overrides,
 });
 
+function setup() {
+  const dependencies = {
+    isGenerating: vi.fn(() => false),
+    flushFileEdits: vi.fn(async () => true),
+    startBackgroundCompletion: vi.fn(async () => ({ started: false })),
+    stopSseProxy: vi.fn(async () => {}),
+    releaseTabSession: vi.fn(async () => {}),
+    stopLegacyTabSidecar: vi.fn(async () => {}),
+    notifyBackgroundContinuation: vi.fn(),
+    notifyHandoffFailed: vi.fn(),
+    log: vi.fn(),
+  };
+  return { ...dependencies, lifecycle: createChatTabLifecycle(dependencies) };
+}
+
 describe('Chat tab close lifecycle', () => {
-  it('requires pending file edits to settle before Tab detachment', async () => {
-    const flush = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
-    const lifecycle = createChatTabLifecycle({ flushFileEdits: flush,
-      startBackgroundCompletion: vi.fn(), stopSseProxy: vi.fn(), releaseTabSession: vi.fn(),
-      stopLegacyTabSidecar: vi.fn(), notifyBackgroundContinuation: vi.fn(), log: vi.fn() });
-    expect(await lifecycle.prepareClose?.(tab(), 'user')).toBe('blocked');
-    expect(await lifecycle.prepareClose?.(tab(), 'user')).toBe('allow');
-    expect(flush).toHaveBeenCalledWith('tab-1');
+  it('saves pending edits before attempting handoff and blocks close on failure', async () => {
+    const sut = setup();
+    sut.flushFileEdits.mockResolvedValueOnce(false);
+    expect(await sut.lifecycle.prepareClose?.(tab(), 'user')).toBe('blocked');
+    expect(sut.startBackgroundCompletion).not.toHaveBeenCalled();
+    expect(await sut.lifecycle.prepareClose?.(tab(), 'user')).toBe('allow');
+    expect(sut.flushFileEdits).toHaveBeenCalledWith('tab-1');
+    expect(sut.startBackgroundCompletion).toHaveBeenCalledExactlyOnceWith('session-1');
   });
-  it('runs background handoff, SSE stop and exact owner release in order', async () => {
-    const calls: string[] = [];
-    const lifecycle = createChatTabLifecycle({
-      startBackgroundCompletion: vi.fn(async () => {
-        calls.push('background');
-        return { started: true };
-      }),
-      stopSseProxy: vi.fn(async () => {
-        calls.push('sse');
-      }),
-      releaseTabSession: vi.fn(async (sessionId, tabId) => {
-        calls.push(`release:${sessionId}:${tabId}`);
-      }),
-      stopLegacyTabSidecar: vi.fn(async () => {
-        calls.push('legacy');
-      }),
-      notifyBackgroundContinuation: vi.fn(() => calls.push('notice')),
-      log: vi.fn(),
+
+  it.each(['edit', 'generation'])('keeps the tab if a new %s needs protection during handoff', async kind => {
+    const sut = setup();
+    sut.startBackgroundCompletion.mockImplementationOnce(async () => {
+      if (kind === 'edit') sut.flushFileEdits.mockResolvedValue(false);
+      else sut.isGenerating.mockReturnValue(true);
+      return { started: false };
     });
-    await lifecycle.afterDetach?.(tab({ isGenerating: true }), 'user');
-    expect(calls).toEqual(['notice', 'background', 'sse', 'release:session-1:tab-1']);
+    expect(await sut.lifecycle.prepareClose?.(tab({ isGenerating: false }), 'user')).toBe('blocked');
+    expect(sut.notifyBackgroundContinuation).not.toHaveBeenCalled();
+    expect(sut.releaseTabSession).not.toHaveBeenCalled();
+  });
+
+  it('blocks close when activity cannot be checked, even if the UI appeared idle', async () => {
+    const sut = setup();
+    sut.startBackgroundCompletion.mockRejectedValueOnce(new Error('timeout'));
+    expect(await sut.lifecycle.prepareClose?.(tab({ isGenerating: false }), 'user')).toBe('blocked');
+    expect(sut.notifyHandoffFailed).toHaveBeenCalledOnce();
+    expect(sut.notifyBackgroundContinuation).not.toHaveBeenCalled();
+    expect(sut.stopSseProxy).not.toHaveBeenCalled();
+    expect(sut.releaseTabSession).not.toHaveBeenCalled();
   });
 
   it.each([
-    { isGenerating: true, started: false, notices: 1 },
-    { isGenerating: false, started: true, notices: 0 },
-  ])(
-    'uses captured generation state for the continuation notice ($isGenerating, $started)',
-    async ({ isGenerating, started, notices }) => {
-      const notifyBackgroundContinuation = vi.fn();
-      const lifecycle = createChatTabLifecycle({
-        startBackgroundCompletion: vi.fn(async () => ({ started })),
-        stopSseProxy: vi.fn(async () => {}),
-        releaseTabSession: vi.fn(async () => {}),
-        stopLegacyTabSidecar: vi.fn(async () => {}),
-        notifyBackgroundContinuation,
-        log: vi.fn(),
-      });
-
-      await lifecycle.afterDetach?.(tab({ isGenerating }), 'user');
-
-      expect(notifyBackgroundContinuation).toHaveBeenCalledTimes(notices);
-    },
-  );
+    { isGenerating: true, started: false },
+    { isGenerating: false, started: true },
+  ])('uses the confirmed handoff result when the visible state has changed ($started)', async ({ isGenerating, started }) => {
+    const sut = setup();
+    const target = tab({ isGenerating });
+    sut.startBackgroundCompletion.mockResolvedValueOnce({ started });
+    const admission = await sut.lifecycle.prepareClose?.(target, 'user');
+    expect(sut.startBackgroundCompletion).toHaveBeenCalledWith('session-1');
+    expect(sut.notifyBackgroundContinuation).not.toHaveBeenCalled();
+    expect(sut.stopSseProxy).not.toHaveBeenCalled();
+    if (typeof admission === 'object') admission.onDetached();
+    else expect(admission).toBe('allow');
+    await sut.lifecycle.afterDetach?.(target, 'user');
+    expect(sut.startBackgroundCompletion).toHaveBeenCalledOnce();
+    expect(sut.notifyBackgroundContinuation).toHaveBeenCalledTimes(started ? 1 : 0);
+    expect(sut.stopSseProxy).toHaveBeenCalledBefore(sut.releaseTabSession);
+    expect(sut.releaseTabSession).toHaveBeenCalledExactlyOnceWith('session-1', 'tab-1');
+    expect(sut.stopLegacyTabSidecar).not.toHaveBeenCalled();
+  });
 
   it('uses legacy fallback only when exact release fails', async () => {
-    const legacy = vi.fn(async () => {});
-    const lifecycle = createChatTabLifecycle({
-      startBackgroundCompletion: vi.fn(async () => ({ started: false })),
-      stopSseProxy: vi.fn(async () => {}),
-      releaseTabSession: vi.fn(async () => {
-        throw new Error('release failed');
-      }),
-      stopLegacyTabSidecar: legacy,
-      notifyBackgroundContinuation: vi.fn(),
-      log: vi.fn(),
-    });
-    await lifecycle.afterDetach?.(tab(), 'user');
-    expect(legacy).toHaveBeenCalledWith('tab-1');
+    const sut = setup();
+    sut.releaseTabSession.mockRejectedValueOnce(new Error('release failed'));
+    await sut.lifecycle.afterDetach?.(tab(), 'user');
+    expect(sut.stopLegacyTabSidecar).toHaveBeenCalledWith('tab-1');
   });
 
   it('keeps the legacy no-session agent path after stopping SSE', async () => {
-    const calls: string[] = [];
-    const lifecycle = createChatTabLifecycle({
-      startBackgroundCompletion: vi.fn(async () => ({ started: false })),
-      stopSseProxy: vi.fn(async () => calls.push('sse')),
-      releaseTabSession: vi.fn(async () => calls.push('release')),
-      stopLegacyTabSidecar: vi.fn(async () => calls.push('legacy')),
-      notifyBackgroundContinuation: vi.fn(),
-      log: vi.fn(),
-    });
-    await lifecycle.afterDetach?.(tab({ sessionId: null }), 'user');
-    expect(calls).toEqual(['sse', 'legacy']);
+    const sut = setup();
+    const target = tab({ sessionId: null });
+    expect(await sut.lifecycle.prepareClose?.(target, 'user')).toBe('allow');
+    await sut.lifecycle.afterDetach?.(target, 'user');
+    expect(sut.startBackgroundCompletion).not.toHaveBeenCalled();
+    expect(sut.stopSseProxy).toHaveBeenCalledBefore(sut.stopLegacyTabSidecar);
+    expect(sut.releaseTabSession).not.toHaveBeenCalled();
   });
 });
