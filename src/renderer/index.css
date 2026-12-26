@@ -562,6 +562,24 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
+/* Inset only the feedback. The disclosure and main chat hit areas meet edge to edge. */
+.global-sidebar-agent-disclosure:hover::before {
+  content: '';
+  position: absolute;
+  inset: var(--space-1);
+  border-radius: min(var(--radius-md), var(--space-2));
+  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+  pointer-events: none;
+}
+
+.global-sidebar-agent-disclosure:active::before {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+.global-sidebar-agent-disclosure:is(:hover, :focus-visible) [data-global-sidebar-disclosure-chevron] {
+  color: var(--ink);
+}
+
 /* Clear the 30px avatar under the 14px Team AI mark. The gap shows the actual
    row surface, including selection, instead of painting a ring over it. */
 .global-sidebar-team-avatar {

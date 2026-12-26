@@ -2439,34 +2439,34 @@ function WorkspaceRow({
       {hasUnread && <span className="absolute left-1 top-1.5 pointer-events-none"><TabActivityIndicator hasUnread /></span>}
       {personal ? (
         <>
-          <Tip label={t('tabs.teamAi')} position={actionTipPosition} disabled={!isTeam || menuOpen} className="h-full shrink-0">
-            <button
-              type="button"
-              aria-label={tLauncher('workspaceCard.toggleSessions', { name: displayName })}
-              aria-description={isTeam ? t('tabs.teamAi') : undefined}
-              aria-expanded={expanded}
-              onClick={onToggle}
-              className="group/disclosure relative flex h-full w-12 shrink-0 items-center justify-center rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
-            >
-              <SidebarDisclosureSlot expanded={expanded} group="workspace" large>
-                <WorkspaceIcon icon={project.icon} size={30} className={isTeam ? 'global-sidebar-team-avatar' : undefined} />
-                {isTeam && (
-                  <TeamAiIcon
-                    className="pointer-events-none absolute -right-px -bottom-px size-3.5 text-[color-mix(in_srgb,var(--accent-warm)_80%,var(--ink))]"
-                    strokeWidth={2.8}
-                  />
-                )}
-              </SidebarDisclosureSlot>
-            </button>
-          </Tip>
+          {/* Keep both hit areas fixed on press so their shared edge stays clickable. */}
+          <button
+            type="button"
+            aria-label={tLauncher('workspaceCard.toggleSessions', { name: displayName })}
+            aria-description={isTeam ? t('tabs.teamAi') : undefined}
+            aria-expanded={expanded}
+            onClick={onToggle}
+            className="global-sidebar-agent-disclosure group/disclosure relative flex h-full w-12 shrink-0 transform-none! items-center justify-center focus-visible:rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+          >
+            <SidebarDisclosureSlot expanded={expanded} group="workspace" large>
+              <WorkspaceIcon icon={project.icon} size={30} className={isTeam ? 'global-sidebar-team-avatar' : undefined} />
+              {isTeam && (
+                <TeamAiIcon
+                  className="pointer-events-none absolute -right-px -bottom-px size-3.5 text-[color-mix(in_srgb,var(--accent-warm)_80%,var(--ink))]"
+                  strokeWidth={2.8}
+                />
+              )}
+            </SidebarDisclosureSlot>
+          </button>
           <button
             type="button"
             onClick={onOpenPrimary}
             aria-label={tLauncher('workspaceCard.openPrimary', { name: displayName })}
-            className="flex h-full min-w-0 flex-1 flex-col justify-center gap-0.5 rounded-md pr-2 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+            className="flex h-full min-w-0 flex-1 transform-none! flex-col justify-center gap-0.5 pr-2 text-left active:opacity-80 focus-visible:rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
           >
             <span className="flex w-full min-w-0 items-center gap-1.5">
-              <span className="global-sidebar-label min-w-0 truncate text-sm font-medium text-[var(--ink)]" data-global-sidebar-workspace-title>{displayName}</span>
+              {/* Let the button own the hit boundary even when WebKit rounds the translated label. */}
+              <span className="global-sidebar-label pointer-events-none min-w-0 truncate text-sm font-medium text-[var(--ink)]" data-global-sidebar-workspace-title>{displayName}</span>
               <span className="flex shrink-0 items-center gap-1.5" data-global-sidebar-workspace-activity>
                 {summary}
               </span>

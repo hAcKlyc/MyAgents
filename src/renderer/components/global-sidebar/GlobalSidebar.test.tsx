@@ -12,7 +12,7 @@ vi.mock('@/components/WorkspaceConfigPanel', async () => {
 });
 
 const mocks = vi.hoisted(() => ({
-  config: { defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; primarySessionId?: string}> },
+  config: { defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; teamPrimary?: boolean; primarySessionId?: string}> },
   projects: [] as Array<Record<string, unknown>>,
   taskData: {
     sessions: [] as Array<Record<string, unknown>>,
@@ -950,6 +950,47 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.getAllByRole('img', { name: String(i18n.t('launcher:rightRail.pinned')) })).toHaveLength(2);
   });
 
+  it('separates the full Team AI disclosure from opening the main chat without a type tooltip', () => {
+    mocks.forcedRail = false;
+    mocks.projects.push({ id: 'Team', agentId: 'Team', name: 'Team', path: '/work/Team', purpose: 'team-ai' });
+    mocks.config.agents = [{ id: 'Team', enabled: false, teamPrimary: true, primarySessionId: 'Team-session' }];
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', expandedWorkspaceKeys: [], hasSeededDefaultExpansion: true,
+    }));
+    const onOpenPrimarySession = vi.fn();
+    renderSidebar({ onOpenPrimarySession });
+    const teamRow = screen.getByText('Team').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
+    const teamToggle = within(teamRow).getByRole('button', { expanded: false });
+    const title = within(teamRow).getByText('Team');
+    const primary = title.closest('button')!;
+    expect(title).toHaveClass('pointer-events-none');
+    expect(teamToggle).toHaveClass('h-full', 'w-12', 'transform-none!');
+    expect(primary).toHaveClass('h-full', 'transform-none!');
+    expect(teamToggle.nextElementSibling).toBe(primary);
+    expect(teamToggle).toHaveAttribute('aria-description', 'Team AI');
+    fireEvent.mouseEnter(teamToggle);
+    expect(screen.queryByRole('tooltip', { name: 'Team AI' })).toBeNull();
+    fireEvent.mouseLeave(teamToggle);
+    const avatarLayer = teamToggle.querySelector('[data-global-sidebar-disclosure-slot]')!.firstElementChild!;
+    expect(avatarLayer).toHaveClass('group-hover/workspace:invisible', 'group-focus-visible/disclosure:invisible');
+    expect(avatarLayer.querySelector('.global-sidebar-team-avatar')).toBeInTheDocument();
+    const mark = avatarLayer.querySelector('.app-icon-team-ai');
+    expect(mark).toHaveAttribute('aria-hidden', 'true');
+    expect(mark).toHaveClass('pointer-events-none');
+
+    fireEvent.click(teamToggle);
+    act(() => vi.advanceTimersByTime(16));
+    expect(teamToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(onOpenPrimarySession).not.toHaveBeenCalled();
+    fireEvent.click(primary);
+    expect(onOpenPrimarySession).toHaveBeenCalledWith(mocks.projects[0]);
+    expect(teamToggle).toHaveAttribute('aria-expanded', 'true');
+    fireEvent.click(teamToggle);
+    act(() => vi.advanceTimersByTime(16));
+    expect(teamToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(onOpenPrimarySession).toHaveBeenCalledOnce();
+  });
+
   it('demands collapsed workspaces with a main chat and sorts their cards using unfiltered primary metadata', () => {
     mocks.forcedRail = false;
     const names = ['Team', 'Standard', 'Latest', 'Earlier', 'Empty'];
@@ -972,18 +1013,6 @@ describe('GlobalSidebar rail flyout', () => {
     const { rerender } = renderSidebar({ onOpenPrimarySession, onOpenWorkspace });
     const titles = () => [...document.querySelectorAll('[data-global-sidebar-workspace-title]')].map(node => node.textContent);
     expect(titles().slice(0, 4)).toEqual(['Latest', 'Earlier', 'Team', 'Empty']);
-    const teamRow = screen.getByText('Team').closest<HTMLElement>('[data-global-sidebar-workspace-row]')!;
-    const teamToggle = within(teamRow).getByRole('button', { expanded: false });
-    expect(teamToggle).toHaveAttribute('aria-description', 'Team AI');
-    fireEvent.mouseEnter(teamToggle.parentElement!);
-    expect(screen.getByRole('tooltip', { name: 'Team AI' })).toBeInTheDocument();
-    fireEvent.mouseLeave(teamToggle.parentElement!);
-    const avatarLayer = teamToggle.querySelector('[data-global-sidebar-disclosure-slot]')!.firstElementChild!;
-    expect(avatarLayer).toHaveClass('group-hover/workspace:invisible', 'group-focus-visible/disclosure:invisible');
-    expect(avatarLayer.querySelector('.global-sidebar-team-avatar')).toBeInTheDocument();
-    const mark = avatarLayer.querySelector('.app-icon-team-ai');
-    expect(mark).toHaveAttribute('aria-hidden', 'true');
-    expect(mark).toHaveClass('pointer-events-none');
     expect(document.querySelectorAll('[data-global-sidebar-workspace-row] .app-icon-team-ai')).toHaveLength(1);
     const groupOrder = [...screen.getByRole('tree').querySelectorAll('h3, [data-global-sidebar-workspace-title]')]
       .map(node => node.textContent);
