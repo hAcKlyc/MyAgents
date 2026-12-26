@@ -53,6 +53,8 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 - **启用和重派**。`enable_with_origin` 接受 `Todo / Stopped`，已启用时返回 `changed=false`。`rerun` 可重新派发符合条件的 `Blocked / Stopped / Done / Archived` 任务，保留累计消耗与未修改的限制，可在同一次操作中调整时间和预算。激活前校验到期时间和剩余额度。`stop --if-waiting` 在控制锁内只取消仍在等待或明确未接纳且可撤销的调度轮次，不能中断已接纳的工作。
 - **桌面派发**。任务中心的立即执行和重新派发经 `cmd_task_run` 进入 `TaskApplication`，由宿主标记为 `user/ui`。Global Sidecar 没有发起会话，不能代替桌面用户走会话委派。CLI 的 `run` 和 `rerun` 保留原有的来源校验，经 Management API 进入同一任务层。单次触发 `run-now` 的语义见下节。
 - **固定锁序**：同一 `taskId` 的运行、终态提交、定时器替换、删除、停止与副作用共用按 `taskId` 串行的控制锁，全链路遵守 `Task control → Session lifecycle → TaskStore` 锁序（已持锁路径走显式 `held-guard` 入口，防死锁），杜绝旧 stop 或迟到结果污染新一轮。
+- **执行表锁**。会话预留时先取得 Session 生命周期锁，再写入执行表。终态提交在执行表锁内校验 `queueId`、读取接纳状态并取走回执，释放执行表锁后才等待 Session 生命周期锁。任务控制锁一直保留到结算和副作用完成。
+- **重新派发**。在任务控制锁内确认没有活跃执行，并从其他状态切入 `Running` 后，先移除可能仍在等待旧轮次返回的定时器，再启动新定时器。重复启用已运行的计划沿用原定时器。
 - **精确 Stop**：先撤销本次 `queueId` 权限，再带精确 `queueId` 请求 `SessionEngine` 停止；仅在收到业务确认后才清理执行记录并释放 `SidecarOwner::Task(taskId)`，否则保留 `stop_failed` 与 Session 保护（只允许重试 stop，禁止 rerun / edit / delete）。对 `blocked | stopped | done | archived` 发 stop 仅重试残余执行并保留原终态；worker 异常退出由 RAII guard 转为可见 `stop_failed`。
 - **隐藏 Memory 自动维护批处理**：复用同一 `queueId` 与 `SidecarOwner::Task(taskId)` 机制，逐个将候选存量 Session 发布到瞬时执行表并向 `/api/memory/update` 传入 MyAgents Session ID（不混用外部 Runtime thread ID），收到精确等于 `MEMORY_UPDATE_OK` 且晚于本次 marker 的助手回复才算成功，冷却与重置则以已持久化的 `<MEMORY_UPDATE>` marker 为准。候选限定为最近 7 天有真人输入的会话，且在 Sidecar 接收与晋级两处复检 `SessionStore.lastActiveAt`，要求常规业务活动结束满 30 分钟（维护轮次自身不推进该时间；手动触发不受冷却限制）。
 
@@ -63,6 +65,7 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 - **跨休眠恢复**。定时派发收到 SessionEngine 的 `startupFailure` 时，只有本地启动期限超时、原进程已退出、明确未派发且宿主确认休眠跨过启动请求，才在原 `queueId` 和产品 Session 内恢复一次。宿主复用系统休眠与唤醒通知，macOS 还对比连续时间与系统清醒时间来识别 DarkWake。等待电源状态稳定时释放控制锁，恢复前重新检查任务、截止时间、额度与接纳状态。手动执行、已接纳、接纳不明、停止和旧回执均不触发恢复。两次尝试共用一次结算，运行记录的可选 `sleepRecovery` 保存首次超时信息，常规结果字段记录最终结果。
 - **Scheduled tick** 推进一次性终态、连续失败计数与结束条件，更新 `lastScheduledAt`（recurring 下次触发锚点）与 `lastExecutedAt`。
 - **`task run-now` / `cron run-now`** 对 `Running / Stopped` 跳过检测，手动触发一次 AI。它不启用计划或移动 `lastScheduledAt`，仍受执行预算约束。手动执行耗尽次数时，启用中的任务可结束，已停止的计划保持停止。
+- **启动恢复**。尚无定时结算记录，或 `dispatchAt` 晚于上次定时结算时，单次定时任务保留原计划。调度器在重新派发前处理已接纳的中断轮次并核对剩余预算。保留空的 `lastScheduledAt` 可让间隔计划按原定 `startAt` 首次触发。仅对缺少执行摘要的旧版系统记忆任务从最近执行时间恢复调度时间。旧 Cron 记录由迁移入口导入，重复导入相同进度不恢复切换计划后主动清空的定时点。
 - 普通 Task 单轮不设固定墙钟超时（依赖 Runtime 无响应检测、用户 Stop 与队列取消）；隐藏维护任务与 Goal 保留各自预算。
 - 每次执行前重读 `task.md`，不按 `dispatchOrigin` 分流不同执行器。终态返回后，先在 `TaskStore` 单次原子写提交 `executionCount`、执行时间、`lastExecution`、失败计数、终态与合并通知意图，再执行桌面通知、IM 投递、`cron_runs/<taskId>.jsonl` 审计日志写入与 owner 释放——后续副作用失败不得回改已提交的 Task 结果。
 
@@ -84,6 +87,7 @@ timer / check-now -> Detector -> quiet: 仅更新 checkpoint / health
 - **协议边界**：Detector v1 仅允许 `quiet | activate`；非零退出、超时、输出超限、非 UTF-8、schema 非法或写盘失败均属框架错误，不交 AI 判断。`test` 真实运行脚本但不提交平台状态、不唤起 AI（不回滚脚本自身副作用）；`check-now` 真实提交状态，命中时先原子落盘 pending 并绑定 `queueId`、在后台触发投递后即返回（存在未完成 pending 时拒绝新的 `check-now` 与 `run-now`）。
 - **状态持久与崩溃恢复**：`trigger-state.json` 由 `TaskStore` 独占，记录有界 checkpoint、健康统计、最近 128 个已完成 event ID 与单个 pending event（含触发来源）。`activate` 先将 checkpoint 与 pending 同一次原子落盘再绑定 `queueId`；AI 终态先在 Task 行原子写入 `executionCount`、终态与 `lastActivationEventId` 回执再清 outbox，防止崩溃重复唤醒。`Running` Task 按原来源恢复 pending，`Stopped / Blocked` 仅恢复 `check-now` 产生的单次人工触发且不启用定时器。
 - **失败退避与切换**：`checkCount` 计真实检查次数，`executionCount` 仅计已接收并结束的 AI 轮次。recurring 的可重试失败按有界退避，连续第 1–4 次保持 `Running`，第 5 次转 `Blocked`，任一 scheduled 成功清零；once/scheduled 失败、终止不明或结构化永久配置错误立即转 `Blocked`。Stop 保留 checkpoint 并取消未投递 pending；reset 仅清平台 checkpoint；`command ↔ always` 切换须保证旧 `trigger-state.json` 幂等清理，防止旧状态复活。
+- **待投递事件**。运行中的计划遇到接纳前可重试失败时，调度器保留事件、`queueId` 和触发来源，距最近一次失败满 5 分钟再试。唤醒和重启沿用剩余等待时间，截止时间和停止优先。重试不重新检测。手动检查产生的失败不推进定时锚点，也不累计定时失败次数。
 
 ## 3. Session、配置与本地评论
 

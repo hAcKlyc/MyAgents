@@ -941,10 +941,11 @@ impl<'a> TaskApplication<'a> {
         running: &Task,
         control: &TaskControlGuard,
     ) -> Result<(), TaskApplicationError> {
-        if let Err(error) = crate::task_scheduler::get_task_scheduler()
-            .start_with_control_held(&running.id, control)
-            .await
-        {
+        // Both activation paths checked for a live claim under this same control
+        // guard. A previous timer may still be awaiting its worker's final Stop.
+        let scheduler = crate::task_scheduler::get_task_scheduler();
+        scheduler.retire_timer_with_control_held(&running.id, control).await;
+        if let Err(error) = scheduler.start_with_control_held(&running.id, control).await {
             let rollback = self
                 .tasks
                 .update_status_with_task_control_held(

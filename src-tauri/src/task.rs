@@ -2526,7 +2526,13 @@ impl TaskStore {
             if task.promote_published_legacy_source() {
                 changed = true;
             }
-            if task.last_scheduled_at.is_none() && task.last_executed_at.is_some() {
+            // Legacy memory dispatchers ran only on a timer and predate the
+            // execution summary. For ordinary Tasks a missing anchor can be intentional.
+            if is_managed_task(task)
+                && task.last_execution.is_none()
+                && task.last_scheduled_at.is_none()
+                && task.last_executed_at.is_some()
+            {
                 task.last_scheduled_at = task.last_executed_at;
                 changed = true;
             }
@@ -2548,15 +2554,16 @@ impl TaskStore {
                 changed = true;
                 continue;
             }
-            // Running is the durable "scheduler enabled" state for time-based
-            // Tasks, not proof that a turn was in flight. Preserve recurring
-            // Tasks and one-shots that have not fired; TaskScheduler rebuilds
-            // their only in-memory handle after startup migration.
+            // A manual run consumes budget without firing the timer. A successful
+            // reschedule leaves a new target after the previous scheduled turn.
+            // The scheduler settles interrupted admissions before arming timers.
             let recover_scheduler = from == TaskStatus::Running
                 && (task.effective_trigger().is_command()
                     || task.execution_mode == TaskExecutionMode::Recurring
                     || (task.execution_mode == TaskExecutionMode::Scheduled
-                        && task.execution_count == 0));
+                        && task.dispatch_at.is_some_and(|target| {
+                            task.last_scheduled_at.is_none_or(|last| target > last)
+                        })));
             if recover_scheduler {
                 continue;
             }
@@ -4765,14 +4772,12 @@ impl TaskStore {
             .clone();
         let mut updated = existing.clone();
         updated.execution_count = updated.execution_count.max(execution_count);
-        updated.last_executed_at = match (updated.last_executed_at, last_executed_at) {
-            (Some(current), Some(legacy)) => Some(current.max(legacy)),
-            (current, legacy) => current.or(legacy),
-        };
-        updated.last_scheduled_at = match (updated.last_scheduled_at, last_executed_at) {
-            (Some(current), Some(legacy)) => Some(current.max(legacy)),
-            (current, legacy) => current.or(legacy),
-        };
+        // Startup can replay the same legacy row. Only new progress may
+        // advance the timer: editing a schedule can deliberately clear it.
+        if last_executed_at > existing.last_executed_at {
+            updated.last_executed_at = last_executed_at;
+            updated.last_scheduled_at = existing.last_scheduled_at.max(last_executed_at);
+        }
         let mut changed = updated.execution_count != existing.execution_count
             || updated.last_executed_at != existing.last_executed_at
             || updated.last_scheduled_at != existing.last_scheduled_at;
@@ -6392,12 +6397,20 @@ mod tests {
             .await
             .unwrap_err()
             .contains("LIMIT_REQUIRED"));
-        let mut row = store.get(&id).await.unwrap();
-        row.end_conditions = Some(TaskEndConditions {
+        let mut patch = empty_update_input(&id);
+        patch.end_conditions = Some(TaskEndConditions {
             max_executions: Some(2),
             ..Default::default()
         });
-        store.inner.write().await.insert(id.clone(), row);
+        store.update_from_editor(patch).await.unwrap();
+        store
+            .append_session_and_claim_pending_comments(
+                &id,
+                "test-session",
+                TaskExecutionTrigger::Scheduled,
+            )
+            .await
+            .unwrap();
         let (first, changed) = store
             .request_turn_with_control_held(&id, "a", action.clone())
             .await
@@ -6443,6 +6456,79 @@ mod tests {
             .await
             .unwrap_err()
             .contains("RESCHEDULE_LIMIT"));
+
+        drop(store);
+        let restarted = TaskStore::new(dir.path().join("data"));
+        let waiting = restarted.get(&id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::Running);
+        assert_eq!(waiting.execution_count, 1);
+        assert_eq!(waiting.dispatch_at, target);
+        assert_eq!(
+            crate::task_scheduler::next_execution_at(&waiting)
+                .unwrap()
+                .map(|next| next.timestamp_millis()),
+            target
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_first_interval_after_manual_execution() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(60);
+        let first = Utc::now() + chrono::Duration::hours(4);
+        input.start_at = Some(first.to_rfc3339());
+        let id = store.create_direct(input).await.unwrap().id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        store
+            .append_session_and_claim_pending_comments(
+                &id,
+                "test-session",
+                TaskExecutionTrigger::Manual,
+            )
+            .await
+            .unwrap();
+        let before = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Manual,
+                TaskStatus::Running,
+                successful_settlement(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::task_scheduler::next_execution_at(&before).unwrap(),
+            Some(first)
+        );
+        drop(store);
+
+        let restarted = TaskStore::new(dir.path().join("data"));
+        let after = restarted.get(&id).await.unwrap();
+        assert_eq!(after.execution_count, 1);
+        assert_eq!(after.last_executed_at, before.last_executed_at);
+        assert_eq!(after.last_scheduled_at, None);
+        assert_eq!(
+            crate::task_scheduler::next_execution_at(&after).unwrap(),
+            Some(first)
+        );
+        let mut patch = empty_update_input(&id);
+        patch.start_at = Some((first + chrono::Duration::hours(1)).to_rfc3339());
+        restarted.update_from_editor(patch).await.unwrap();
     }
 
     #[test]
@@ -7200,6 +7286,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(imported.execution_count, 5);
+        assert_eq!(imported.last_scheduled_at, Some(100));
 
         let current = store
             .settle_execution_if_status(
@@ -7220,6 +7307,36 @@ mod tests {
 
         assert_eq!(after_restart.execution_count, current.execution_count);
         assert_eq!(after_restart.last_executed_at, current.last_executed_at);
+        assert_eq!(after_restart.last_scheduled_at, current.last_scheduled_at);
+    }
+
+    #[tokio::test]
+    async fn reimport_does_not_restore_the_old_timer_after_switching_to_an_interval() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.cron_expression = Some("0 9 * * *".into());
+        let id = Uuid::new_v4().to_string();
+        store
+            .create_migrated_with_id(id.clone(), input, TaskStatus::Stopped, "migrated".into())
+            .await.unwrap();
+        let imported = store.import_legacy_execution_state(&id, 1, Some(100), Some("old"))
+            .await.unwrap();
+        assert!(imported.last_scheduled_at.is_some());
+        let mut patch = empty_update_input(&id);
+        patch.interval_minutes = Some(60);
+        patch.start_at = Some((Utc::now() + chrono::Duration::hours(4)).to_rfc3339());
+        let changed = store.update(patch).await.unwrap();
+        assert_eq!(changed.last_scheduled_at, None);
+        drop(store);
+        let reopened = TaskStore::new(dir.path().join("data"));
+        let current = reopened.import_legacy_execution_state(&id, 1, Some(100), Some("old"))
+            .await.unwrap();
+        assert_eq!(current.last_scheduled_at, None);
+        assert_eq!(current.start_at, changed.start_at);
+        assert_eq!(current.last_executed_at, Some(100));
     }
 
     #[tokio::test]
@@ -7320,6 +7437,11 @@ mod tests {
 
         assert_eq!(manual.last_scheduled_at, scheduled.last_scheduled_at);
         assert!(manual.last_executed_at >= scheduled.last_executed_at);
+        drop(store);
+        let restarted = TaskStore::new(dir.path().join("data"));
+        let after = restarted.get(&task.id).await.unwrap();
+        assert_eq!(after.last_scheduled_at, scheduled.last_scheduled_at);
+        assert_eq!(after.last_executed_at, manual.last_executed_at);
     }
 
     #[tokio::test]
