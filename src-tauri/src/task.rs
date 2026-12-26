@@ -10571,6 +10571,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notification_scan_only_claims_due_live_deliveries_and_rechecks_attempts() {
+        use notification::*;
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut task = store.create_direct(sample_direct_input(dir.path())).await.unwrap();
+        let idle = fs::metadata(&store.jsonl_path).unwrap().modified().unwrap();
+        assert!(store.due_notifications(now_ms()).await.is_empty());
+        assert_eq!(fs::metadata(&store.jsonl_path).unwrap().modified().unwrap(), idle);
+        task.notification = Some(NotificationConfig {
+            im: Some(NotificationTarget::RecentPrivate {
+                target: RecentPrivate::Agent { agent_id: "fixture".into() },
+            }),
+            ..Default::default()
+        });
+        record_event(&mut task, None, Some(("result", Some("session"))));
+        let mut template = task.notification_deliveries.pop().unwrap();
+        let now = now_ms();
+        for (id, state, age, attempt, retry) in [
+            ("due", DeliveryState::Waiting, 0, false, Some(now)),
+            ("offline", DeliveryState::Waiting, 0, false, Some(now + 60_000)),
+            ("prepared", DeliveryState::Prepared, 0, false, None),
+            ("claimed", DeliveryState::Waiting, 30_000, true, None),
+            ("interrupted", DeliveryState::Prepared, 30_001, true, None),
+            ("admitting", DeliveryState::Sending, 360_000, true, None),
+            ("unknown", DeliveryState::Sending, 360_001, true, None),
+            ("missing-attempt", DeliveryState::Preparing, 360_001, false, None),
+            ("sent", DeliveryState::Sent, 400_000, false, None),
+        ] {
+            template.id = id.into();
+            template.state = state;
+            template.updated_at = now - age;
+            template.attempt_id = attempt.then(|| id.into());
+            template.retry_at = retry;
+            template.prepared_text = (state == DeliveryState::Prepared).then(|| "prepared".into());
+            task.notification_deliveries.push(template.clone());
+        }
+        let mut deleted = task.clone();
+        deleted.id = "deleted".into();
+        deleted.deleted = true;
+        {
+            let mut inner = store.inner.write().await;
+            inner.insert(deleted.id.clone(), deleted);
+            inner.insert(task.id.clone(), task);
+        }
+        let due = store.due_notifications(now).await;
+        assert_eq!(
+            due.iter().map(|d| d.delivery_id.as_str()).collect::<Vec<_>>(),
+            ["due", "prepared", "interrupted", "unknown", "missing-attempt"]
+        );
+        let first = store.claim_notification(&due[0]).await.unwrap();
+        assert!(first.attempt_id.is_some());
+        assert!(store.claim_notification(&due[0]).await.is_err());
+        let second = store.claim_notification(&due[1]).await.unwrap();
+        assert!(second.attempt_id.is_some());
+        let retry = store.claim_notification(&due[2]).await.unwrap();
+        assert_eq!(retry.state, DeliveryState::Prepared);
+        assert!(retry.retry_at.unwrap() > now && retry.attempt_id.is_none());
+        for item in &due[3..] {
+            let receipt = store.claim_notification(item).await.unwrap();
+            assert_eq!(receipt.state, DeliveryState::Unknown);
+            assert!(receipt.attempt_id.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn notification_bounds_delete_and_quiet_paths_preserve_business_state() {
         use notification::*;
         ensure_test_docs_root();

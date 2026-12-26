@@ -61,89 +61,118 @@ pub fn start(app: tauri::AppHandle) {
             let Some(store) = get_task_store() else {
                 continue;
             };
-            // No FIFO dependency on unresolved earlier deliveries.
-            let tasks = store
-                .list(TaskListFilter {
-                    include_managed: Some(true),
-                    ..Default::default()
-                })
-                .await;
-            for task in tasks {
-                if task.deleted {
-                    continue;
-                }
-                for record in &task.notification_deliveries {
-                    if matches!(
-                        record.state,
-                        DeliveryState::Preparing | DeliveryState::Sending
-                    ) && now_ms() - record.updated_at > 360_000
-                    {
-                        let _ = finish(store, &task, record, DeliveryState::Unknown, Some("Session admission was not confirmed; inspect the destination before resending".into())).await;
-                        continue;
-                    }
-                    if matches!(
-                        record.state,
-                        DeliveryState::Waiting | DeliveryState::Prepared
-                    ) && record.attempt_id.is_some()
-                        && now_ms() - record.updated_at > 30_000
-                    {
-                        let _ = finish(
-                            store,
-                            &task,
-                            record,
-                            DeliveryState::Waiting,
-                            Some(
-                                "Notification processing interrupted before admission; will retry"
-                                    .into(),
-                            ),
-                        )
-                        .await;
-                        continue;
-                    }
-                    if !matches!(
-                        record.state,
-                        DeliveryState::Waiting | DeliveryState::Prepared
-                    ) || record.attempt_id.is_some()
-                        || record.retry_at.is_some_and(|at| at > now_ms())
-                    {
-                        continue;
-                    }
-                    if let Err(error) = process(&app, store, &task, record).await {
-                        crate::ulog_warn!(
-                            "[task-notification] task={} delivery={} {}",
-                            task.id,
-                            record.id,
-                            error
-                        );
-                    }
+            for due in store.due_notifications(now_ms()).await {
+                if let Err(error) = process(&app, store, &due).await {
+                    crate::ulog_warn!(
+                        "[task-notification] task={} delivery={} {}",
+                        due.task_id,
+                        due.delivery_id,
+                        error
+                    );
                 }
             }
         }
     });
 }
 
+/// Keep only the identifiers needed to recheck a candidate under the write lock.
+/// No Task bodies, results or prepared messages survive the scan.
+pub(super) struct DueNotification {
+    task_updated_at: i64,
+    task_id: String,
+    pub(super) delivery_id: String,
+    attempt_id: Option<String>,
+}
+
+impl NotificationDelivery {
+    fn due(&self, now: i64) -> bool {
+        match self.state {
+            DeliveryState::Preparing | DeliveryState::Sending => {
+                now.saturating_sub(self.updated_at) > 360_000
+            }
+            DeliveryState::Waiting | DeliveryState::Prepared if self.attempt_id.is_some() => {
+                now.saturating_sub(self.updated_at) > 30_000
+            }
+            DeliveryState::Waiting | DeliveryState::Prepared => self.retry_at.is_none_or(|at| at <= now),
+            _ => false,
+        }
+    }
+
+    fn finish_attempt(&mut self, state: DeliveryState, error: Option<String>) {
+        self.state = if state == DeliveryState::Waiting && self.prepared_text.is_some() {
+            DeliveryState::Prepared
+        } else {
+            state
+        };
+        self.error = error;
+        self.attempt_id = None;
+        self.retry_at = (state == DeliveryState::Waiting).then(|| now_ms() + 30_000);
+    }
+}
+
+impl TaskStore {
+    pub(super) async fn due_notifications(&self, now: i64) -> Vec<DueNotification> {
+        let inner = self.inner.read().await;
+        let mut due = Vec::new();
+        for task in inner.values().filter(|task| !task.deleted) {
+            for record in task.notification_deliveries.iter().filter(|d| d.due(now)) {
+                due.push(DueNotification {
+                    task_updated_at: task.updated_at,
+                    task_id: task.id.clone(),
+                    delivery_id: record.id.clone(),
+                    attempt_id: record.attempt_id.clone(),
+                });
+            }
+        }
+        drop(inner);
+        // Preserve list() order and per-task delivery order, sorting only due work.
+        due.sort_by_key(|item| std::cmp::Reverse(item.task_updated_at));
+        due
+    }
+
+    pub(super) async fn claim_notification(
+        &self,
+        due: &DueNotification,
+    ) -> Result<NotificationDelivery, String> {
+        self.mutate_notification(&due.task_id, &due.delivery_id, due.attempt_id.as_deref(), |d| {
+            if d.attempt_id != due.attempt_id || !d.due(now_ms()) {
+                return Err("Notification already advanced".into());
+            }
+            if matches!(d.state, DeliveryState::Preparing | DeliveryState::Sending) {
+                d.finish_attempt(
+                    DeliveryState::Unknown,
+                    Some("Session admission was not confirmed; inspect the destination before resending".into()),
+                );
+            } else if d.attempt_id.is_some() {
+                d.finish_attempt(
+                    DeliveryState::Waiting,
+                    Some("Notification processing interrupted before admission; will retry".into()),
+                );
+            } else {
+                d.state = DeliveryState::Waiting;
+                d.prepared_text = None;
+                d.attempt_id = Some(Uuid::new_v4().to_string());
+            }
+            Ok(())
+        }).await
+    }
+}
+
 async fn finish(
     store: &TaskStore,
-    task: &Task,
+    task_id: &str,
     d: &NotificationDelivery,
     state: DeliveryState,
     error: Option<String>,
 ) -> Result<(), String> {
     store
-        .mutate_notification(&task.id, &d.id, d.attempt_id.as_deref(), |current| {
+        .mutate_notification(task_id, &d.id, d.attempt_id.as_deref(), |current| {
             if current.state != d.state
                 && !(d.state == DeliveryState::Waiting && current.state == DeliveryState::Preparing)
             {
                 return Err("Notification already advanced".into());
             }
-            current.state = if state == DeliveryState::Waiting && current.prepared_text.is_some() {
-                DeliveryState::Prepared
-            } else {
-                state
-            };
-            current.error = error;
-            current.attempt_id = None;
-            current.retry_at = (state == DeliveryState::Waiting).then(|| now_ms() + 30_000);
+            current.finish_attempt(state, error);
             Ok(())
         })
         .await
@@ -153,31 +182,23 @@ async fn finish(
 async fn process(
     app: &tauri::AppHandle,
     store: &TaskStore,
-    task: &Task,
-    record: &NotificationDelivery,
+    due: &DueNotification,
 ) -> Result<(), String> {
-    let mut d = store
-        .mutate_notification(&task.id, &record.id, None, |d| {
-            if d.attempt_id.is_some()
-                || !matches!(d.state, DeliveryState::Waiting | DeliveryState::Prepared)
-            {
-                return Err("Notification already claimed".into());
-            }
-            d.state = DeliveryState::Waiting;
-            d.prepared_text = None;
-            d.attempt_id = Some(Uuid::new_v4().to_string());
-            Ok(())
-        })
-        .await?;
+    let task_id = &due.task_id;
+    let mut d = store.claim_notification(due).await?;
+    if d.attempt_id.is_none() {
+        // Recovery was persisted. No external admission on this tick.
+        return Ok(());
+    }
     let outcome = if let Some(project_id) = d.primary_workspace_id.as_deref() {
-        deliver_primary(app, store, &task.id, &d, project_id).await
+        deliver_primary(app, store, task_id, &d, project_id).await
     } else {
-        return process_im(app, store, task, &mut d).await;
+        return process_im(app, store, task_id, &mut d).await;
     };
-    settle_admission(store, task, &d, outcome).await
+    settle_admission(store, task_id, &d, outcome).await
 }
 
-async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &mut NotificationDelivery) -> Result<(), String> {
+async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task_id: &str, d: &mut NotificationDelivery) -> Result<(), String> {
     let agents = app.try_state::<ManagedAgents>();
     let bots = app.try_state::<ManagedImBots>();
     if d.target.is_none() {
@@ -192,7 +213,7 @@ async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &
             Ok(None) => {
                 return finish(
                     store,
-                    task,
+                    task_id,
                     d,
                     DeliveryState::Waiting,
                     Some("Waiting for a private conversation in the selected scope".into()),
@@ -205,12 +226,12 @@ async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &
                 } else {
                     DeliveryState::Failed
                 };
-                return finish(store, task, d, state, Some(error)).await;
+                return finish(store, task_id, d, state, Some(error)).await;
             }
         };
         let channel = match task_notification::channel(&target.channel_id) {
             Ok(channel) => channel,
-            Err(error) => return finish(store, task, d, DeliveryState::Failed, Some(error)).await,
+            Err(error) => return finish(store, task_id, d, DeliveryState::Failed, Some(error)).await,
         };
         let expected_owner = match d.policy.im.as_ref() {
             Some(NotificationTarget::RecentPrivate {
@@ -221,7 +242,7 @@ async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &
         if channel.agent_id != expected_owner {
             return finish(
                 store,
-                task,
+                task_id,
                 d,
                 DeliveryState::Failed,
                 Some("Channel ownership changed".into()),
@@ -229,7 +250,7 @@ async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &
             .await;
         }
         *d = store
-            .mutate_notification(&task.id, &d.id, d.attempt_id.as_deref(), |d| {
+            .mutate_notification(task_id, &d.id, d.attempt_id.as_deref(), |d| {
                 d.target = Some(target);
                 d.agent_id = channel.agent_id;
                 Ok(())
@@ -239,12 +260,12 @@ async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &
     let address = d.target.as_ref().ok_or("Missing target")?;
     let channel = match task_notification::channel(&address.channel_id) {
         Ok(channel) => channel,
-        Err(error) => return finish(store, task, d, DeliveryState::Failed, Some(error)).await,
+        Err(error) => return finish(store, task_id, d, DeliveryState::Failed, Some(error)).await,
     };
     if channel.agent_id != d.agent_id {
         return finish(
             store,
-            task,
+            task_id,
             d,
             DeliveryState::Failed,
             Some("Channel ownership changed".into()),
@@ -253,47 +274,47 @@ async fn process_im(app: &tauri::AppHandle, store: &TaskStore, task: &Task, d: &
     }
     let owner = match channel_owner(agents.as_deref(), bots.as_deref(), &address.channel_id).await {
         Ok(owner) => owner,
-        Err(error) => return finish(store, task, d, DeliveryState::Waiting, Some(error)).await,
+        Err(error) => return finish(store, task_id, d, DeliveryState::Waiting, Some(error)).await,
     };
     if let Some(agent_id) = d.agent_id.as_deref() {
         if primary_session::primary_peer_session(agent_id, &address.channel_id, &address.session_key).is_some() {
             // Publishing synchronizes the router, which may take the same peer
             // fence used for handoff below. It must happen before that fence.
             if let Err(error) = primary_session::ensure_primary_session(app, agent_id).await {
-                return finish(store, task, d, DeliveryState::Waiting, Some(error)).await;
+                return finish(store, task_id, d, DeliveryState::Waiting, Some(error)).await;
             }
         }
     }
     let manager = app.state::<ManagedSidecarManager>();
-    let outcome = owner.deliver_notification(app, manager.inner(), store, &task.id, d).await;
-    settle_admission(store, task, d, outcome).await
+    let outcome = owner.deliver_notification(app, manager.inner(), store, task_id, d).await;
+    settle_admission(store, task_id, d, outcome).await
 }
 
-async fn settle_admission(store: &TaskStore, task: &Task, d: &NotificationDelivery, outcome: Result<Option<DeliverOutcome>, String>) -> Result<(), String> {
+async fn settle_admission(store: &TaskStore, task_id: &str, d: &NotificationDelivery, outcome: Result<Option<DeliverOutcome>, String>) -> Result<(), String> {
     match outcome {
         Ok(None | Some(DeliverOutcome::Delivered { .. })) => Ok(()),
-        Ok(Some(DeliverOutcome::Unconfirmed { reason })) => finish(store, task, d, DeliveryState::Unknown, Some(reason)).await,
+        Ok(Some(DeliverOutcome::Unconfirmed { reason })) => finish(store, task_id, d, DeliveryState::Unknown, Some(reason)).await,
         Ok(Some(DeliverOutcome::Rejected { reason })) if reason == "PRIMARY_CHANGED" => {
-            finish(store, task, d, DeliveryState::Waiting, Some(reason)).await
+            finish(store, task_id, d, DeliveryState::Waiting, Some(reason)).await
         }
         Ok(Some(DeliverOutcome::DeliveryFailed { reason } | DeliverOutcome::Rejected { reason }))
             if d.primary_workspace_id.is_some() && matches!(reason.as_str(), "TARGET_PREPARATION_FAILED" | "TARGET_GENERATION_CHANGED") => {
-                finish(store, task, d, DeliveryState::Waiting, Some(reason)).await
+                finish(store, task_id, d, DeliveryState::Waiting, Some(reason)).await
             }
         Ok(Some(DeliverOutcome::SessionNotFound)) if d.primary_workspace_id.is_some() => {
-            finish(store, task, d, DeliveryState::Waiting, Some("Primary chat changed during startup".into())).await
+            finish(store, task_id, d, DeliveryState::Waiting, Some("Primary chat changed during startup".into())).await
         }
         Ok(Some(outcome)) => {
             finish(
                 store,
-                task,
+                task_id,
                 d,
                 DeliveryState::Failed,
                 Some(format!("Notification admission failed: {outcome:?}")),
             )
             .await
         }
-        Err(error) => finish(store, task, d, DeliveryState::Waiting, Some(error)).await,
+        Err(error) => finish(store, task_id, d, DeliveryState::Waiting, Some(error)).await,
     }
 }
 

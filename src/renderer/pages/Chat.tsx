@@ -7164,10 +7164,12 @@ export default function Chat({
                 )}
 
             {/* Text selection floating menu for quoting AI text */}
-            <SelectionCommentMenu
-              onQuote={handleQuoteSelection}
-              onElaborate={handleElaborateSelection}
-            />
+            {isActive && (
+              <SelectionCommentMenu
+                onQuote={handleQuoteSelection}
+                onElaborate={handleElaborateSelection}
+              />
+            )}
 
             {/* Floating input with integrated cron task components.
               PRD 0.2.17 — AgentStatusPanel (Todo + SubAgent 聚合) 现在作为 slot

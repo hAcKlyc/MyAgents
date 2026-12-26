@@ -1,20 +1,20 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { getSessions, type SessionMetadata } from '@/api/sessionClient';
 import { listenWithCleanup } from '@/utils/tauriListen';
-import type { TeamChannel, TeamSessionState } from '@/../shared/teamAi';
+import type { TeamChannel, TeamSessionState, TeamSessionTarget } from '@/../shared/teamAi';
 import { teamChannels, teamStates } from './client';
 import { observationTargets, unobserved } from './model';
 
 // A request may still be in flight when Settings takes over from the page
 // or hands it back. Wait for it, then read afresh after any intervening write.
 const channelReads = new Map<string, ReturnType<typeof teamChannels>>();
-function readChannels(agentId: string) {
-  const previous = channelReads.get(agentId);
-  const start = () => teamChannels(agentId);
+const stateReads = new Map<string, Promise<void>>();
+function serializeRead<T>(reads: Map<string, Promise<T>>, agentId: string, start: () => Promise<T>) {
+  const previous = reads.get(agentId);
   const read = (previous ? previous.then(start, start) : start()).finally(() => {
-    if (channelReads.get(agentId) === read) channelReads.delete(agentId);
+    if (reads.get(agentId) === read) reads.delete(agentId);
   });
-  channelReads.set(agentId, read);
+  reads.set(agentId, read);
   return read;
 }
 
@@ -28,6 +28,8 @@ export function useTeamAiData(agentId: string | undefined, path: string | null |
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const writeRevision = useRef(0);
+  const active = useRef(isActive);
+  useLayoutEffect(() => { active.current = isActive; }, [isActive]);
   // A successful Channel command is authoritative even if its follow-up read
   // fails. Keep that acknowledged result; reads begun before it cannot undo it.
   const reflectGroupReview = useCallback((channelId: string, groupId: string, decision: 'approve' | 'reject') => {
@@ -48,7 +50,34 @@ export function useTeamAiData(agentId: string | undefined, path: string | null |
     let disposed = false;
     let running: Promise<void> | null = null;
     let queued: Promise<void> | null = null;
-    let observation = 0;
+    // Keep probes independent of membership and of actions awaiting refresh().
+    // Only the latest target list needs a trailing request.
+    let pending: TeamSessionTarget[] | null = null;
+    const observe = (targets: TeamSessionTarget[]) => {
+      if (!agentId || disposed || !active.current) return;
+      const runningBatch = pending;
+      pending = targets;
+      if (runningBatch) return;
+      void serializeRead(stateReads, agentId, async () => {
+        while (pending && !disposed && active.current) {
+          const batch: TeamSessionTarget[] = pending;
+          const next = batch.length
+            ? await teamStates(agentId, batch).then(result => result.states, () => unobserved(batch))
+            : [];
+          if (disposed || !active.current) break;
+          if (batch === pending) {
+            setStates(next);
+            break;
+          }
+          // Probes can outlast the poll interval. Keep results for unchanged
+          // targets visible while a fresh batch is pending.
+          const latest = pending;
+          setStates(next.filter(state => latest.some(target => target.channelId === state.channelId &&
+            target.sessionKey === state.sessionKey && target.sessionId === state.sessionId)));
+        }
+        pending = null;
+      });
+    };
     setChannels([]); setSessions([]); setStates([]); setLoaded(false); setError(null);
     const read = (): Promise<void> => {
       if (disposed || !agentId || (path !== null && !path)) return Promise.resolve();
@@ -60,7 +89,7 @@ export function useTeamAiData(agentId: string | undefined, path: string | null |
         const revision = writeRevision.current;
         // Membership does not wait for Session metadata (nor for state probes).
         const [membership, metadata] = await Promise.allSettled([
-          readChannels(agentId).then(result => {
+          serializeRead(channelReads, agentId, () => teamChannels(agentId)).then(result => {
             if (!disposed && revision === writeRevision.current) { setChannels(result.channels); setLoaded(true); }
             return result.channels;
           }),
@@ -72,13 +101,7 @@ export function useTeamAiData(agentId: string | undefined, path: string | null |
           ? [result.reason instanceof Error ? result.reason.message : String(result.reason)] : []);
         setError(failures.length ? failures.join('\n') : null);
         if (path !== null && membership.status === 'fulfilled' && metadata.status === 'fulfilled') {
-          const targets = observationTargets(membership.value, metadata.value);
-          const version = ++observation;
-          void teamStates(agentId, targets).then(result => {
-            if (!disposed && version === observation) setStates(result.states);
-          }).catch(() => {
-            if (!disposed && version === observation) setStates(unobserved(targets));
-          });
+          observe(observationTargets(membership.value, metadata.value));
         }
       })().finally(() => { running = null; });
       return running;

@@ -203,7 +203,7 @@ vi.mock("@/components/SelectionCommentMenu", () => ({
     mocks.quote = onQuote;
     mocks.elaborate = onElaborate;
     mocks.questions = useContext(AsyncQuestionContext);
-    return null;
+    return <span data-testid="selection-listener" />;
   },
 }));
 vi.mock("@/components/TerminalReasonBanner", () => ({ default: () => null }));
@@ -1766,6 +1766,18 @@ describe("Chat execution selection (#685)", () => {
     expect(await screen.findByText("Earlier chat")).toBeVisible();
     expect(screen.getByDisplayValue(initialMessage.text)).toBeVisible();
     expect(mocks.send).toHaveBeenCalledOnce();
+  });
+
+  it("mounts one selection listener for the active Chat and removes it on deactivation", () => {
+    const tabs = (active: string) => <>{["a", "b", "c"].map(id => (
+      <div key={id} data-testid={id}><Harness sessionId={id} active={active === id} /></div>
+    ))}</>;
+    const view = render(tabs("a"));
+    expect(screen.getByTestId("a")).toContainElement(screen.getByTestId("selection-listener"));
+    view.rerender(tabs("b"));
+    expect(screen.getByTestId("b")).toContainElement(screen.getByTestId("selection-listener"));
+    view.rerender(tabs("none"));
+    expect(screen.queryByTestId("selection-listener")).toBeNull();
   });
 
   it("keeps history quotes and remote mentions when appending selected text to a draft", async () => {

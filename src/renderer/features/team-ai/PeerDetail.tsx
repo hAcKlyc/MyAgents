@@ -114,7 +114,7 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
         {[
           [String(stats.recentSessions), t('teamAi.stats.recentSessions')],
           [String(stats.turns), t('teamAi.stats.turns')],
-          [stats.lastActiveMs ? formatPastRelativeTime(stats.lastActiveMs) : '—', t('teamAi.stats.lastActive')],
+          [row.lastActiveMs ? formatPastRelativeTime(row.lastActiveMs) : '—', t('teamAi.stats.lastActive')],
         ].map(([value, label]) => (
           <div key={label} className="flex flex-col-reverse gap-0.5">
             <dt className="text-xs text-[var(--ink-muted)]">{label}</dt>
