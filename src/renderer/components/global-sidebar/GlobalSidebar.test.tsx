@@ -725,6 +725,7 @@ describe('GlobalSidebar rail flyout', () => {
       [newChatButton, '新对话'],
       [moreButton, '更多'],
     ] as const) {
+      expect(button).toHaveClass('global-sidebar-inline-action', 'global-sidebar-action-button');
       expect(button).not.toHaveAttribute('title');
       fireEvent.mouseEnter(button.parentElement!);
       const tip = screen.getByRole('tooltip', { name: label });
@@ -971,7 +972,14 @@ describe('GlobalSidebar rail flyout', () => {
     fireEvent.mouseEnter(teamToggle);
     expect(screen.queryByRole('tooltip', { name: 'Team AI' })).toBeNull();
     fireEvent.mouseLeave(teamToggle);
-    const avatarLayer = teamToggle.querySelector('[data-global-sidebar-disclosure-slot]')!.firstElementChild!;
+    const slot = teamToggle.querySelector('[data-global-sidebar-disclosure-slot]')!;
+    const actions = teamRow.querySelectorAll('[data-global-sidebar-workspace-actions] button');
+    expect(actions).toHaveLength(2);
+    for (const surface of [slot, ...actions]) {
+      expect(surface).toHaveClass('global-sidebar-action-button', 'global-sidebar-inline-action');
+    }
+    expect(primary).not.toHaveClass('global-sidebar-inline-action');
+    const avatarLayer = slot.firstElementChild!;
     expect(avatarLayer).toHaveClass('group-hover/workspace:invisible', 'group-focus-visible/disclosure:invisible');
     expect(avatarLayer.querySelector('.global-sidebar-team-avatar')).toBeInTheDocument();
     const mark = avatarLayer.querySelector('.app-icon-team-ai');
@@ -1474,7 +1482,7 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.queryByRole('tooltip', { name: '小助理' })).not.toBeInTheDocument();
   });
 
-  it('keeps the hover Task-create tooltip trigger inside an absolute row overlay', () => {
+  it('keeps task creation separate from task navigation and removes its focus target in rail mode', () => {
     mocks.forcedRail = false;
     window.localStorage.setItem(
       GLOBAL_SIDEBAR_PREFERENCE_KEY,
@@ -1487,15 +1495,56 @@ describe('GlobalSidebar rail flyout', () => {
         sessionView: 'all',
       }),
     );
-    renderSidebar();
-
+    const onOpenTaskCenter = vi.fn();
+    const onCreateTask = vi.fn();
+    renderSidebar({ onOpenTaskCenter, onCreateTask });
     const createButton = screen.getByRole('button', { name: '创建任务' });
+    expect(createButton).toHaveClass('global-sidebar-inline-action', 'global-sidebar-action-button');
     const tooltipAnchor = createButton.parentElement;
     const rowOverlay = tooltipAnchor?.parentElement;
     expect(tooltipAnchor).toHaveClass('relative', 'inline-flex');
     expect(tooltipAnchor).not.toHaveClass('absolute');
-    expect(rowOverlay).toHaveClass('absolute', 'right-1', 'top-1');
+    expect(rowOverlay).toHaveClass('absolute', 'right-1', 'inset-y-0', 'pointer-events-none');
     expect(rowOverlay?.parentElement).toHaveClass('group/task-create', 'relative');
+    fireEvent.click(createButton);
+    expect(onCreateTask).toHaveBeenCalledOnce();
+    expect(onOpenTaskCenter).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.collapse')) }));
+    expect(screen.queryByLabelText('创建任务')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '自动化任务' }));
+    expect(onOpenTaskCenter).toHaveBeenCalledOnce();
+    expect(onCreateTask).toHaveBeenCalledOnce();
+  });
+
+  it('keeps task attention visible on the forced rail without a create shortcut', () => {
+    const attention = vi.spyOn(taskAttention, 'useTaskAttention').mockReturnValue({ count: 2, scheduled: new Set() });
+    try {
+      renderSidebar();
+      expect(screen.queryByLabelText('创建任务')).toBeNull();
+      expect(screen.getByLabelText('2 个任务待恢复')).not.toHaveClass('group-hover/task-create:opacity-0');
+    } finally {
+      attention.mockRestore();
+    }
+  });
+
+  it.each([false, true])('shows the custom overflow task shortcut only while expanded (rail=%s)', async rail => {
+    vi.useRealTimers();
+    mocks.forcedRail = rail;
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', hasSeededDefaultExpansion: true, navOrder: ['more', 'tasks'],
+    }));
+    const onCreateTask = vi.fn();
+    renderSidebar({ onCreateTask });
+    fireEvent.click(screen.getByRole('button', { name: '更多' }));
+    expect(await screen.findByRole('menuitem', { name: '自动化任务' })).toBeInTheDocument();
+    const create = screen.queryByRole('menuitem', { name: '创建任务' });
+    if (rail) {
+      expect(create).toBeNull();
+    } else {
+      expect(create).toHaveClass('global-sidebar-inline-action');
+      fireEvent.click(create!);
+      expect(onCreateTask).toHaveBeenCalledOnce();
+    }
   });
 
   it('keeps the workspace surface open when Session navigation is rejected', async () => {
@@ -2156,9 +2205,12 @@ describe('GlobalSidebar rail flyout', () => {
     expect(slot?.lastElementChild).toHaveClass('group-hover/disclosure:visible');
     fireEvent.click(archived);
     const archivedRow = screen.getByText('Archived project').parentElement!;
-    fireEvent.click(within(archivedRow).getByRole('button', {
+    expect(archivedRow).not.toHaveClass('hover:bg-[var(--hover-bg)]');
+    const more = within(archivedRow).getByRole('button', {
       name: String(i18n.t('launcher:workspaceCard.more')),
-    }));
+    });
+    expect(more).toHaveClass('global-sidebar-action-button', 'global-sidebar-inline-action');
+    fireEvent.click(more);
     fireEvent.click(screen.getByRole('button', {
       name: String(i18n.t('launcher:workspaceCard.openFolder')),
     }));
@@ -2265,12 +2317,11 @@ describe('GlobalSidebar rail flyout', () => {
     expect(screen.getByText('Telegram').parentElement).toHaveClass('global-sidebar-channel', 'text-xs');
     expect(firstSession).toHaveClass('w-full');
     expect(firstSessionRow?.querySelector('[data-global-sidebar-session-date]')).toHaveClass('ml-auto');
-    expect(firstSessionRow?.querySelector('[data-global-sidebar-session-action-overlay]')).toHaveClass('absolute', 'justify-end');
-    expect(firstSessionRow?.querySelector('[data-global-sidebar-session-action-overlay]')).toHaveClass('pointer-events-none');
     const sessionDate = firstSessionRow?.querySelector('[data-global-sidebar-session-date]');
     expect(sessionDate).toHaveClass('text-xs');
-    const sessionMore = firstSessionRow?.querySelector('[data-global-sidebar-session-action-overlay] button');
-    expect(sessionMore).toHaveClass('h-7.5', 'w-[var(--global-sidebar-action-size)]');
+    const sessionMore = firstSessionRow?.querySelector('button[data-global-sidebar-session-action-overlay]');
+    expect(sessionMore).toHaveClass('absolute', 'pointer-events-none', 'global-sidebar-inline-action');
+    expect(sessionMore?.parentElement).toBe(firstSessionRow);
     expect(sessionDate).not.toHaveClass('opacity-0');
     fireEvent.click(sessionMore!);
     expect(sessionDate).toHaveClass('opacity-0');

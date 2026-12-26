@@ -140,6 +140,7 @@ const HistorySearchOverlayContent = lazy(loadHistorySearchOverlayContent);
 const WorkspaceConfigPanel = lazy(() => import('@/components/WorkspaceConfigPanel'));
 
 const SESSION_PAGE_SIZE = 5;
+const INLINE_ACTION = 'global-sidebar-action-button global-sidebar-inline-action flex transform-none! items-center justify-center';
 const AUTO_RAIL_QUERY = '(max-width: 1080px)';
 const EMPTY_TAGS: SessionTag[] = [];
 const SIDEBAR_TRANSITION_MS = 200;
@@ -310,14 +311,14 @@ function SidebarDisclosureSlot({
   return (
     <span
       aria-hidden="true"
-      className={`relative flex shrink-0 items-center justify-center ${large ? 'h-8 w-8' : 'h-4 w-4'}`}
+      className={`relative ${large ? INLINE_ACTION : 'flex h-4 w-4 shrink-0 items-center justify-center'}`}
       data-global-sidebar-disclosure-slot
     >
       <span className={`flex items-center justify-center ${conceal}`}>
         {children}
       </span>
       <ChevronRightIcon
-        className={`absolute invisible h-4 w-4 text-[var(--ink-muted)] transition-transform duration-200 ease-out motion-reduce:transition-none ${reveal} ${expanded ? 'rotate-90' : ''}`}
+        className={`absolute invisible h-4 w-4 transition-transform duration-200 ease-out motion-reduce:transition-none ${large ? '' : 'text-[var(--ink-muted)]'} ${reveal} ${expanded ? 'rotate-90' : ''}`}
         data-global-sidebar-disclosure-chevron
       />
     </span>
@@ -431,7 +432,7 @@ function SidebarMore({ expanded, items, ids, onCustomize, onCreateTask, attentio
               {item.icon}<span className="global-sidebar-label">{item.label}</span>
               {id === 'tasks' && attention > 0 && <span className="ml-auto text-xs text-[var(--accent)]">{attention}</span>}
             </button>
-            {id === 'tasks' && <button role="menuitem" aria-label={t('globalSidebar.createTask')} onClick={() => { close(); onCreateTask(); }} className="rounded-md p-2 hover:bg-[var(--hover-bg)]"><PlusIcon className="size-4" /></button>}
+            {id === 'tasks' && expanded && <button type="button" role="menuitem" aria-label={t('globalSidebar.createTask')} onClick={() => { close(); onCreateTask(); }} className={INLINE_ACTION}><PlusIcon className="size-4" /></button>}
           </div>;
         })}
         {ids.length > 0 && <div className="mx-2 my-1 border-t border-[var(--line-subtle)]" />}
@@ -1510,30 +1511,37 @@ export default memo(function GlobalSidebar({
           />
           {order.slice(0, divider).map(id => {
             const item = items[id];
-            return <div key={id} className="group/task-create relative">
-              <SidebarNavButton expanded={expanded} active={item.active} disabled={item.disabled} icon={item.icon} label={item.label} onClick={item.open} />
-              {id === 'tasks' && attention > 0 && <span aria-label={t('globalSidebar.needsAttention', { count: attention })} className={'pointer-events-none absolute right-1 text-xs text-[var(--accent)] group-hover/task-create:opacity-0 group-focus-within/task-create:opacity-0 ' + (expanded ? 'top-1.5 pr-1' : 'top-0')}>{attention}</span>}
-              {id === 'tasks' && (
-              <span className={expanded ? "absolute right-1 top-1" : "absolute -right-1 top-0 scale-75"}>
-                <Tip
-                  label={t('globalSidebar.createTask')}
-                  position="right"
-                >
-                  <button
-                    type="button"
-                    onClick={event => {
-                      event.stopPropagation();
-                      onCreateTask();
-                    }}
-                    aria-label={t('globalSidebar.createTask')}
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] opacity-0 transition-[opacity,color,background-color] hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] group-hover/task-create:opacity-100 group-focus-within/task-create:opacity-100"
+            const showCreate = id === 'tasks' && expanded;
+            return (
+              <div key={id} className={showCreate ? 'group/task-create global-sidebar-task-row relative' : 'relative'}>
+                <SidebarNavButton expanded={expanded} active={item.active} disabled={item.disabled} icon={item.icon} label={item.label} onClick={item.open} />
+                {id === 'tasks' && attention > 0 && (
+                  <span
+                    aria-label={t('globalSidebar.needsAttention', { count: attention })}
+                    className={`pointer-events-none absolute right-1 text-xs text-[var(--accent)] ${expanded ? 'top-1.5 pr-1 group-hover/task-create:opacity-0 group-focus-within/task-create:opacity-0' : 'top-0'}`}
                   >
-                    <PlusIcon className="h-3.5 w-3.5" />
-                  </button>
-                </Tip>
-              </span>
-            )}
-          </div>;
+                    {attention}
+                  </span>
+                )}
+                {showCreate && (
+                  <span className="pointer-events-none absolute inset-y-0 right-1 flex items-center">
+                    <Tip label={t('globalSidebar.createTask')} position="right">
+                      <button
+                        type="button"
+                        onClick={event => {
+                          event.stopPropagation();
+                          onCreateTask();
+                        }}
+                        aria-label={t('globalSidebar.createTask')}
+                        className={`${INLINE_ACTION} opacity-0 group-hover/task-create:pointer-events-auto group-hover/task-create:opacity-100 group-focus-within/task-create:pointer-events-auto group-focus-within/task-create:opacity-100`}
+                      >
+                        <PlusIcon className="h-3.5 w-3.5" />
+                      </button>
+                    </Tip>
+                  </span>
+                )}
+              </div>
+            );
           })}
           <SidebarMore key={activeView} expanded={expanded} items={items} ids={overflow}
             onCreateTask={onCreateTask} onCustomize={items.more.open} attention={overflow.includes('tasks') ? attention : 0} />
@@ -2069,7 +2077,7 @@ function WorkspaceTree({
             ref={viewMenuRef}
             type="button"
             onClick={() => setViewMenu(!viewMenuOpen)}
-            className="global-sidebar-action-button flex items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+            className={INLINE_ACTION}
             aria-label={t('globalSidebar.workspaceViewOptions')}
           >
             <MoreIcon className="h-4 w-4" />
@@ -2119,7 +2127,7 @@ function WorkspaceTree({
           <button
             type="button"
             onClick={(event) => onCreateAgent(event.currentTarget)}
-            className="global-sidebar-action-button flex items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+            className={INLINE_ACTION}
             aria-label={tLauncher('newAgentPanel.title')}
           >
             <PlusIcon className="h-3.5 w-3.5" />
@@ -2401,6 +2409,7 @@ function WorkspaceRow({
   const isTeam = project.purpose === 'team-ai';
   const displayName = project.displayName || project.name;
   const activityTime = primaryActivity(primary);
+  const actionClass = `${INLINE_ACTION} ${menuOpen ? 'pointer-events-auto' : 'pointer-events-none group-hover/workspace:pointer-events-auto group-focus-within/workspace:pointer-events-auto'}`;
   const summary = (
     <>
       {waitingForUser && <span role="img" aria-label={t('globalSidebar.waitingForUser')} className="text-[var(--warning)]"><AlertIcon className="size-3.5" /></span>}
@@ -2520,7 +2529,7 @@ function WorkspaceRow({
             ref={menuRef}
             type="button"
             onClick={() => setMenu(!menuOpen)}
-            className={`global-sidebar-action-button flex items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] ${menuOpen ? 'pointer-events-auto' : 'pointer-events-none group-hover/workspace:pointer-events-auto group-focus-within/workspace:pointer-events-auto'}`}
+            className={actionClass}
             aria-label={tLauncher('workspaceCard.more')}
           >
             <MoreIcon className="h-3.5 w-3.5" />
@@ -2530,7 +2539,7 @@ function WorkspaceRow({
           <button
             type="button"
             onClick={onOpenWorkspace}
-            className={`global-sidebar-action-button flex items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] ${menuOpen ? 'pointer-events-auto' : 'pointer-events-none group-hover/workspace:pointer-events-auto group-focus-within/workspace:pointer-events-auto'}`}
+            className={actionClass}
             aria-label={t('globalSidebar.newChatHere')}
           >
             <ComposeIcon className="h-3.5 w-3.5" />
@@ -2628,7 +2637,7 @@ function SessionRow({
     <div
       role="treeitem"
       aria-current={active ? 'page' : undefined}
-      className={`global-sidebar-row global-sidebar-resource-row group/session relative flex h-7.5 select-none items-center pr-1 transition-colors ${
+      className={`global-sidebar-row global-sidebar-resource-row group/session relative flex h-7.5 select-none items-center transition-colors ${
         active ? 'text-[var(--ink)]' : 'text-[var(--ink-secondary)]'
       }`}
       data-menu-open={menuOpen || undefined}
@@ -2647,7 +2656,7 @@ function SessionRow({
       <button
         type="button"
         onClick={onOpen}
-        className="flex h-full w-full min-w-0 items-center gap-1.5 rounded-md pl-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
+        className="flex h-full w-full min-w-0 transform-none! items-center gap-1.5 pl-3 pr-1 text-left focus-visible:rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--accent)]"
       >
         {unread && <span className="global-sidebar-session-unread"><TabActivityIndicator hasUnread /></span>}
         {primary && <MessageIcon className="size-3.5 shrink-0 text-[var(--ink-muted)]" />}
@@ -2688,24 +2697,18 @@ function SessionRow({
           ) : formatTime(session.lastActiveAt, new Date(), locale)}
         </span>
       </button>
-      <div
-        className={`absolute inset-y-0 flex w-9 items-center justify-end transition-opacity ${
-          menuOpen
-            ? 'pointer-events-auto opacity-100'
-            : 'pointer-events-none opacity-0 group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100'
-        }`}
+      <button
+        ref={menuRef}
+        type="button"
+        onClick={() => setMenu(!menuOpen)}
+        aria-label={tLauncher('rightRail.more')}
+        className={`${INLINE_ACTION} absolute inset-y-0 ${menuOpen
+          ? 'pointer-events-auto opacity-100'
+          : 'pointer-events-none opacity-0 group-hover/session:pointer-events-auto group-hover/session:opacity-100 group-focus-within/session:pointer-events-auto group-focus-within/session:opacity-100'}`}
         data-global-sidebar-session-action-overlay
       >
-        <button
-            ref={menuRef}
-            type="button"
-            onClick={() => setMenu(!menuOpen)}
-            className="flex h-7.5 w-[var(--global-sidebar-action-size)] shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-            aria-label={tLauncher('rightRail.more')}
-          >
-            <MoreIcon className="h-3.5 w-3.5" />
-        </button>
-      </div>
+        <MoreIcon className="h-3.5 w-3.5" />
+      </button>
       <SessionContextMenu
         open={menuOpen}
         onClose={() => {
@@ -2748,7 +2751,7 @@ function ArchivedWorkspaceRow({ project, onUnarchive, onAgentSettings, onOpenFol
   }, [onMenuOpenChange]);
   useNestedInteractionCleanup(onMenuOpenChange);
   return (
-    <div className="group/archive flex h-8 items-center gap-2 rounded-lg px-3 text-sm text-[var(--ink-muted)] hover:bg-[var(--hover-bg)]">
+    <div className="group/archive flex h-8 items-center gap-2 pl-3 pr-2 text-sm text-[var(--ink-muted)]">
       <WorkspaceIcon icon={project.icon} size={16} />
       <span className="global-sidebar-label min-w-0 flex-1 truncate">{project.displayName || project.name}</span>
       <Tip label={tLauncher('workspaceCard.more')} align="end" disabled={menuOpen}>
@@ -2756,7 +2759,7 @@ function ArchivedWorkspaceRow({ project, onUnarchive, onAgentSettings, onOpenFol
           ref={menuRef}
           type="button"
           onClick={() => setMenu(!menuOpen)}
-          className={`flex h-7 w-7 items-center justify-center rounded-md hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] ${menuOpen ? '' : 'opacity-0 group-hover/archive:opacity-100 group-focus-within/archive:opacity-100'}`}
+          className={`${INLINE_ACTION} ${menuOpen ? '' : 'pointer-events-none opacity-0 group-hover/archive:pointer-events-auto group-hover/archive:opacity-100 group-focus-within/archive:pointer-events-auto group-focus-within/archive:opacity-100'}`}
           aria-label={tLauncher('workspaceCard.more')}
         >
           <MoreIcon className="h-3.5 w-3.5" />

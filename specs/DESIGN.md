@@ -95,6 +95,8 @@
 
 优先使用原生语义控件，不嵌套按钮。整行可点击时支持聚焦与 Enter / Space 激活。次级按钮独立操作，不触发行操作。按控件语义支持方向键导航与退出。纯图标按钮提供可访问名称。
 
+**悬停反馈要对应实际操作范围。** 整行执行同一操作时，使用整行反馈。行内有独立操作时，按钮单独响应悬停、按下和键盘聚焦，即使所在行已选中也要清晰可辨。正文不可点击时，不给整行添加可点击的底色。相邻操作之间不能有透明层拦截点击。按钮可以扩大点击范围，但进入扩展区域也应触发同样的反馈。具体尺寸见[侧栏行内动作](design/app_shell.md#6-行内动作与上下文菜单)。
+
 文本快捷键与全局键盘监听先用 [isImeComposingEvent](../src/renderer/utils/imeKeyboard.ts) 判断组词状态。选词回车不应发送、保存或关闭。需要保留编辑焦点时复用 [`retainFocusOnMouseDown`](../src/renderer/utils/focusRetention.ts)。参见 [macOS 输入防护](tech_docs/macos_webview_input_guard.md)。
 
 ## 5. 通用组件

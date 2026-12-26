@@ -562,22 +562,36 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
-/* Inset only the feedback. The disclosure and main chat hit areas meet edge to edge. */
-.global-sidebar-agent-disclosure:hover::before {
-  content: '';
-  position: absolute;
-  inset: var(--space-1);
-  border-radius: min(var(--radius-md), var(--space-2));
-  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
-  pointer-events: none;
-}
-
-.global-sidebar-agent-disclosure:active::before {
-  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
-}
-
-.global-sidebar-agent-disclosure:is(:hover, :focus-visible) [data-global-sidebar-disclosure-chevron] {
+/* Keep the row lit when the pointer moves from navigation to its sibling action. */
+.global-sidebar-task-row:is(:hover, :focus-within) [data-global-sidebar-nav-button]:not([aria-current]) {
+  background-color: var(--hover-bg);
   color: var(--ink);
+}
+
+/* A translucent local surface remains visible on selected rows. The disclosure
+   paints the same surface when the pointer is over its full-height padding. */
+.global-sidebar-inline-action {
+  border-radius: min(var(--radius-md), var(--space-2));
+  color: var(--ink-muted);
+  transition: color var(--duration-fast) var(--ease-default),
+    background-color var(--duration-fast) var(--ease-default),
+    opacity var(--duration-fast) var(--ease-default);
+}
+
+.global-sidebar-inline-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.global-sidebar-inline-action:is(:hover, :focus-visible),
+.global-sidebar-agent-disclosure:is(:hover, :focus-visible) > .global-sidebar-inline-action {
+  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.global-sidebar-inline-action:active,
+.global-sidebar-agent-disclosure:active > .global-sidebar-inline-action {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
 }
 
 /* Clear the 30px avatar under the 14px Team AI mark. The gap shows the actual
@@ -724,6 +738,10 @@ html[data-color-scheme='dark'] {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .global-sidebar-inline-action {
+    transition: none;
+  }
+
   .global-sidebar-resource-row[data-recently-created],
   .new-agent-panel-page[data-enter] {
     animation: none;
@@ -750,6 +768,7 @@ html[data-color-scheme='dark'] {
 }
 
 [data-global-sidebar-session-action-overlay] {
+  height: 100%;
   right: calc(var(--global-sidebar-action-inset) - var(--space-2));
 }
 
