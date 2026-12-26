@@ -17,7 +17,6 @@ import type { BuiltinTurnUsage } from './types';
 import {
   addCurrentSessionUuid,
   deletePersistChain,
-  getMessages,
   getBuiltinProductContent,
   invalidateTranscriptCursor,
   removeMessageAt,
@@ -144,21 +143,26 @@ export function loadTranscriptFromSessionMessages(
   storedMessages: SessionMessage[],
   cursor: TranscriptWriteCursor,
 ): void {
-  replaceMessages(storedMessages.map(sessionMessageToMessageWire));
+  // V2 keeps the writer authoritative. Derive all restore metadata from this one snapshot.
+  const messages = storedMessages.map(sessionMessageToMessageWire);
+  replaceMessages(messages);
   setTranscriptCursor(cursor);
-  if (storedMessages.length > 0) {
-    const numericIds = storedMessages.map(message => /^\d+$/u.test(message.id) ? Number(message.id) : -1);
-    setMessageSequence(numericIds.reduce((max, id) => Math.max(max, id), -1) + 1);
-  }
 
-  for (const msg of getMessages()) {
-    if (msg.sdkUuid) {
-      addCurrentSessionUuid(msg.sdkUuid);
+  let nextId = 0;
+  const thoughtSigEntries: Array<{ id: string; thought_signature: string }> = [];
+  for (const msg of messages) {
+    if (/^\d+$/u.test(msg.id)) nextId = Math.max(nextId, Number(msg.id) + 1);
+    if (msg.sdkUuid) addCurrentSessionUuid(msg.sdkUuid);
+    if (!Array.isArray(msg.content)) continue;
+    for (const block of msg.content) {
+      if (block.type === 'tool_use' && block.tool?.thought_signature) {
+        thoughtSigEntries.push({ id: block.tool.id, thought_signature: block.tool.thought_signature });
+      }
     }
   }
-
-  setPendingReloadAnchor(deriveReloadResumeAnchor(getMessages(), transcriptState.currentSessionUuids));
-  seedThoughtSignatureCacheFromTranscript();
+  if (messages.length) setMessageSequence(nextId);
+  setPendingReloadAnchor(deriveReloadResumeAnchor(messages, transcriptState.currentSessionUuids));
+  if (thoughtSigEntries.length) seedBridgeThoughtSignatures(thoughtSigEntries);
 }
 
 export function stampTurnUsageOnPendingAssistant(options: {
@@ -316,20 +320,4 @@ async function commitTranscriptMutation(
     throw new Error(`[agent-session] failed transcript mutation for ${sessionId}: ${result.reason}: ${result.error}`);
   }
   setTranscriptCursor(result.cursor);
-}
-
-function seedThoughtSignatureCacheFromTranscript(): void {
-  const thoughtSigEntries: Array<{ id: string; thought_signature: string }> = [];
-  for (const msg of getMessages()) {
-    if (Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (block.type === 'tool_use' && block.tool?.thought_signature) {
-          thoughtSigEntries.push({ id: block.tool.id, thought_signature: block.tool.thought_signature });
-        }
-      }
-    }
-  }
-  if (thoughtSigEntries.length > 0) {
-    seedBridgeThoughtSignatures(thoughtSigEntries);
-  }
 }

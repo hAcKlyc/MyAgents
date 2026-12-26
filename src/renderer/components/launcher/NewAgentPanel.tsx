@@ -9,7 +9,7 @@
  * registered folder is reported instead of silently re-labelled.
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -72,7 +72,7 @@ const PANEL_Z = 250;
 
 type Draft =
   | { kind: 'local'; folderPath: string; name: string; icon: string }
-  | { kind: 'template'; templateId: string; name: string; icon: string; parentDir: string };
+  | { kind: 'template'; isBuiltin: boolean; templateId: string; name: string; icon: string; parentDir: string };
 
 type Page = { view: 'list' } | { view: 'detail'; draft: Draft };
 
@@ -174,9 +174,10 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
     };
   }, []);
 
-  const templates = useMemo(() => [...PRESET_TEMPLATES, ...userTemplates], [userTemplates]);
   const draft = page.view === 'detail' ? page.draft : null;
-  const template = draft?.kind === 'template' ? templates.find((item) => item.id === draft.templateId) ?? null : null;
+  const template = draft?.kind === 'template'
+    ? (draft.isBuiltin ? PRESET_TEMPLATES : userTemplates).find(item => item.id === draft.templateId) ?? null
+    : null;
 
   // ---------- navigation ----------
 
@@ -290,6 +291,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
     if (!mountedRef.current) return;
     openDetail({
       kind: 'template',
+      isBuiltin: tpl.isBuiltin,
       templateId: tpl.id,
       name: tpl.isBuiltin ? tpl.name.toLowerCase() : tpl.name,
       icon: tpl.icon ?? '',
@@ -530,9 +532,9 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
 
   const creating = busy === 'creating';
   const editingTemplate = templateEdit && template && !template.isBuiltin ? template : null;
-  const pageKey = page.view === 'detail'
-    ? `detail:${page.draft.kind}:${page.draft.kind === 'local' ? 'local' : page.draft.templateId}${editingTemplate ? ':edit' : ''}`
-    : 'list';
+  const pageKey = draft?.kind === 'template'
+    ? `${draft.isBuiltin ? 'builtin' : 'user'}:${draft.templateId}${editingTemplate ? ':edit' : ''}`
+    : page.view;
 
   return (
     <OverlayBackdrop onClose={creating ? undefined : onClose} className="z-[250] px-4" portal>

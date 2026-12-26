@@ -39,25 +39,22 @@ impl CronTaskManager {
         self.legacy_tasks.get(id).cloned()
     }
 
-    pub async fn get_unmigrated_legacy_tasks(&self) -> Vec<CronTask> {
-        let tasks: HashMap<String, crate::task::Task> = match crate::task::get_task_store() {
-            Some(store) => store
-                .list(crate::task::TaskListFilter {
-                    include_managed: Some(true),
-                    include_deleted: Some(true),
-                    ..Default::default()
-                })
-                .await
-                .into_iter()
-                .map(|task| (task.id.clone(), task))
-                .collect(),
-            None => HashMap::new(),
-        };
-        self.legacy_tasks
+    pub async fn get_unmigrated_legacy_tasks(&self) -> Result<Vec<CronTask>, String> {
+        let tasks: HashMap<_, _> = task_store()?
+            .list_for_display(crate::task::TaskListFilter {
+                include_managed: Some(true),
+                include_deleted: Some(true),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .map(|task| (task.id.clone(), task))
+            .collect();
+        Ok(self.legacy_tasks
             .values()
             .filter(|legacy| !legacy_row_has_task_authority(legacy, &tasks))
             .cloned()
-            .collect()
+            .collect())
     }
 
     pub async fn create_task(&self, config: CronTaskConfig) -> Result<CronTask, String> {
@@ -87,44 +84,37 @@ impl CronTaskManager {
         (!task.deleted).then(|| task_to_cron(&task))
     }
 
-    pub async fn get_all_tasks(&self) -> Vec<CronTask> {
-        match crate::task::get_task_store() {
-            Some(store) => store
-                .list(crate::task::TaskListFilter {
-                    include_managed: Some(true),
-                    ..Default::default()
-                })
-                .await
-                .iter()
-                .map(task_to_cron)
-                .collect(),
-            None => Vec::new(),
-        }
+    pub async fn get_all_tasks(&self) -> Result<Vec<CronTask>, String> {
+        Ok(task_store()?
+            .list_for_display(crate::task::TaskListFilter {
+                include_managed: Some(true),
+                ..Default::default()
+            })
+            .await?
+            .iter()
+            .map(task_to_cron)
+            .collect())
     }
 
-    pub async fn get_tasks_for_workspace(&self, workspace_path: &str) -> Vec<CronTask> {
+    pub async fn get_tasks_for_workspace(&self, workspace_path: &str) -> Result<Vec<CronTask>, String> {
         let target = normalize_path(workspace_path);
-        self.get_all_tasks()
-            .await
-            .into_iter()
-            .filter(|task| normalize_path(&task.workspace_path) == target)
-            .collect()
+        let mut tasks = self.get_all_tasks().await?;
+        tasks.retain(|task| normalize_path(&task.workspace_path) == target);
+        Ok(tasks)
     }
 
-    pub async fn get_tasks_for_bot(&self, bot_id: &str) -> Vec<CronTask> {
-        self.get_all_tasks()
-            .await
-            .into_iter()
-            .filter(|task| task.source_bot_id.as_deref() == Some(bot_id))
-            .collect()
+    pub async fn get_tasks_for_bot(&self, bot_id: &str) -> Result<Vec<CronTask>, String> {
+        let mut tasks = self.get_all_tasks().await?;
+        tasks.retain(|task| task.source_bot_id.as_deref() == Some(bot_id));
+        Ok(tasks)
     }
 
-    pub async fn get_active_task_for_session(&self, session_id: &str) -> Option<CronTask> {
-        self.get_all_tasks().await.into_iter().find(|task| {
+    pub async fn get_active_task_for_session(&self, session_id: &str) -> Result<Option<CronTask>, String> {
+        Ok(self.get_all_tasks().await?.into_iter().find(|task| {
             task.status == TaskStatus::Running
                 && (task.session_id == session_id
                     || task.internal_session_id.as_deref() == Some(session_id))
-        })
+        }))
     }
 
     pub async fn start_task(&self, id: &str) -> Result<CronTask, String> {

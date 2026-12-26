@@ -619,6 +619,27 @@ describe('builtin V2 execution independent of product storage', () => {
     expect((await store.getSessionData(metadata.id))?.messages.filter(message=>message.id==='task-status')).toHaveLength(1);
     expect(state.query).not.toHaveBeenCalled();
   });
+  it.each(['dsh', 'claude-code', 'codex', 'antigravity'] as const)('leaves %s history to its owning adapter on cold startup', async runtime => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    vi.stubEnv('MYAGENTS_RUNTIME', runtime);
+    try {
+      const { id } = await store.createSession(workspace, { runtime });
+      const { cursor } = await store.loadSessionTranscript(id);
+      const rows = [{ role: 'user' as const, id: '7', timestamp: new Date().toISOString(), content: 'keep this' }];
+      expect(await store.appendSessionMessages(id, cursor, rows)).toMatchObject({ ok: true });
+      expect(await store.publishSessionForHandoff(id)).toBe(true);
+
+      await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+      const selector = await import('../session-engine/selector');
+      expect(await selector.restoreInitialExternalSessionAtSelector(id, workspace)).toBe(true);
+      expect(selector.getSessionEngine().getStreamReplaySnapshot().replayMessages).toMatchObject(rows);
+      expect(agent.getMessages()).toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(['dsh', 'claude-code', 'codex'] as const)('does not start SDK prewarm or publish a %s transcript after a stray builtin reload', async runtime => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace, { recursive: true });

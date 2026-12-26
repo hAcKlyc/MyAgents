@@ -199,6 +199,7 @@ describe('NewAgentPanel Mino', () => {
   });
 
   it('creates from the bundled template with Agent defaults', async () => {
+    mocks.userTemplates = [{ id: 'mino', name: '个人模板', description: '', isBuiltin: false, path: '/t/mino' }];
     await openMino();
     fireEvent.click(createButton());
 
@@ -305,8 +306,9 @@ describe('NewAgentPanel keyboard and busy states', () => {
 });
 
 describe('NewAgentPanel user template', () => {
-  it('shows detected template contents and copies the template on create', async () => {
-    mocks.userTemplates = [{ id: 'research', name: '研究助手', description: '读论文', isBuiltin: false, path: '/t/research', icon: 'book' }];
+  it.each(['research', 'mino'])('keeps the selected user template %s through preview and creation', async id => {
+    const path = '/t/' + id;
+    mocks.userTemplates = [{ id, name: '研究助手', description: '读论文', isBuiltin: false, path, icon: 'book' }];
     mocks.checkPaths.mockResolvedValue({ results: {
       'CLAUDE.md': { exists: true, type: 'file' },
       '.claude/skills': { exists: true, type: 'dir' },
@@ -321,12 +323,12 @@ describe('NewAgentPanel user template', () => {
     fireEvent.click(createButton());
     await waitFor(() => expect(mocks.addProject).toHaveBeenCalled());
     expect(mocks.invoke).toHaveBeenCalledWith('cmd_create_workspace_from_template', {
-      sourcePath: '/t/research',
+      sourcePath: path,
       destPath: '/Users/me/.myagents/projects/研究助手',
     });
     expect(mocks.addProject.mock.calls[0][1]).toMatchObject({
       displayName: '研究助手',
-      templateId: 'research',
+      templateId: id,
       templateSource: 'user',
       agentDefaults: undefined,
     });
@@ -335,7 +337,7 @@ describe('NewAgentPanel user template', () => {
 
 describe('NewAgentPanel template editing page', () => {
   async function openTemplate() {
-    mocks.userTemplates = [{ id: 'tftpboot', name: 'tftpboot', description: '', isBuiltin: false, path: '/t/tftpboot', icon: '' }];
+    mocks.userTemplates = [{ id: 'mino', name: 'tftpboot', description: '', isBuiltin: false, path: '/t/mino', icon: '' }];
     const handlers = renderPanel();
     fireEvent.click(await screen.findByRole('button', { name: /tftpboot/ }));
     await screen.findByRole('textbox', { name: tl('newAgentPanel.nameLabel') });
@@ -354,7 +356,7 @@ describe('NewAgentPanel template editing page', () => {
     fireEvent.change(description, { target: { value: '  TFTP 启动服务  ' } });
     fireEvent.click(screen.getByRole('button', { name: tl('newAgentPanel.template.save') }));
 
-    await waitFor(() => expect(mocks.updateUserTemplate).toHaveBeenCalledWith('tftpboot', {
+    await waitFor(() => expect(mocks.updateUserTemplate).toHaveBeenCalledWith('mino', {
       name: 'tftpboot',
       description: 'TFTP 启动服务',
       icon: '',

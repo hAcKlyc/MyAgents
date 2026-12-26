@@ -57,14 +57,6 @@ export function getExternalTranscriptSessionId(): string {
   return transcriptSessionId;
 }
 
-export function forEachExternalSessionMessage(
-  callback: (message: SessionMessage) => void,
-): void {
-  for (const message of getExternalSessionMessagesSnapshot()) {
-    callback(message);
-  }
-}
-
 export function setExternalSessionMessages(
   sessionId: string,
   messages: SessionMessage[],

@@ -8301,27 +8301,10 @@ export async function initializeAgent(
   // Clear message state (shared with resetSession)
   clearMessageState();
 
-  // For resume sessions: load existing transcriptState.messages from disk into memory.
-  // This is critical for shared Sidecar (IM + Desktop Tab):
-  // 1. SSE replay (chat:message-replay) includes old transcriptState.messages when Tab connects
-  // 2. transcriptState.messageSequence continues from last ID (prevents ID collision with disk transcriptState.messages)
-  // 3. SessionStore issues the exact append cursor for the loaded transcript
-  // Same pattern as switchToSession's message loading.
-  // Also load for cross-runtime sessions (sessionRegistered=false but transcriptState.messages exist for display).
-  //
-  // Note on the "two-sidecar ID collision" scenario (originally called Bug B):
-  // that scenario would require a concurrent writer's disk flush to lag behind
-  // its metadata stats. SessionStore transcript append writes the
-  // JSONL via appendFileSync BEFORE it updates `stats.messageCount` under the
-  // sessions-lock, so `diskCount === 0 && stats.messageCount > 0` is unreachable
-  // through normal mutations. Bug A's rotate-per-tick fix additionally removes
-  // the cron pathway that could have produced two concurrent sidecars for the
-  // same session. A prior version of this file carried a defensive seed based
-  // on `stats.messageCount`, but `messageCount` only counts user transcriptState.messages
-  // (SessionStore.ts calculateSessionStats), whereas transcriptState.messageSequence indexes
-  // every persisted message — so the seed would under-count and still collide.
-  // Removed rather than fixed: the disk-first write order is the real guard.
-  if (initialSessionId && initMeta) {
+  // The selector restores external history (including DSH). Only hydrate the
+  // builtin replay, sequence and append cursor if this adapter will use them.
+  // Startup prompts still enqueue here, even with an external runtime.
+  if (initialSessionId && initMeta && (getCurrentRuntimeType() === 'builtin' || hasInitialPrompt)) {
     const transcript = await loadSessionTranscript(initialSessionId);
     loadTranscriptFromSessionMessages(transcript.messages, transcript.cursor);
     if (transcript.messages.length > 0) {

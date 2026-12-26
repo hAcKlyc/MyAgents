@@ -10,7 +10,7 @@
 //      - 无 resume_workspace_path → 返回 SessionNotFound
 //   3. HTTP POST `/api/inbox/drain` (via local_http) body 携带 message
 //   4. HTTP 2xx + drain accepted → Delivered
-//   5. 显式 accepted=false → Rejected；无法确认 ACK → Unconfirmed(External CLI)
+//   5. 显式 accepted=false → Rejected；无法确认 ACK 的外部调用、交接和任务回报 → Unconfirmed
 //
 // fire-and-forget 设计:失败由 caller AI 自决重试,不做 at-least-once 重试,
 // 不在 sidecar 上保留队列(早期版本里 SessionSidecar.pending_inbox_messages
@@ -204,9 +204,12 @@ fn ambiguous_delivery_outcome(message: &PendingInboxMessage, reason: String) -> 
 }
 
 fn ambiguous_handoff_outcome(message: &PendingInboxMessage, reason: String, network_handoff: bool) -> DeliverOutcome {
-    let channel_handoff = message.session_event.as_ref().is_some_and(|event|
-        event["type"] == "send.request" && event["channelHandoff"].is_object());
-    if network_handoff || channel_handoff || message.source_kind == InboxSourceKind::ExternalCli {
+    // A Task result may already have reached the target before its HTTP reply was lost.
+    let handoff = message.session_event.as_ref().is_some_and(|event| {
+        event["type"] == "task.result"
+            || (event["type"] == "send.request" && event["channelHandoff"].is_object())
+    });
+    if network_handoff || handoff || message.source_kind == InboxSourceKind::ExternalCli {
         DeliverOutcome::Unconfirmed { reason }
     } else {
         DeliverOutcome::DeliveryFailed { reason }
@@ -1019,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn only_external_cli_delivery_ambiguity_uses_unconfirmed_outcome() {
+    fn plain_request_ambiguity_distinguishes_external_cli_from_internal_senders() {
         let external =
             PendingInboxMessage::new_external_request("target".to_string(), "work".to_string());
         assert!(matches!(
@@ -1052,10 +1055,20 @@ mod tests {
 
     #[tokio::test]
     async fn channel_handoff_lost_or_malformed_ack_remains_unknown() {
+        assert_ambiguous_event(serde_json::json!({"type":"send.request","channelHandoff":{"context":"context"}})).await;
+    }
+
+    #[tokio::test]
+    async fn task_result_lost_or_malformed_ack_remains_unknown() {
+        assert_ambiguous_event(serde_json::json!({"type":"task.result","deliveryId":"d","attemptId":"a"})).await;
+    }
+
+    async fn assert_ambiguous_event(event: serde_json::Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for response in [None, Some(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad".as_slice())] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
+            let kind = event["type"].as_str().unwrap().to_owned();
             let server = tauri::async_runtime::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -1070,11 +1083,12 @@ mod tests {
                         if bytes.len() >= header_end + 4 + length { break; }
                     }
                 }
-                assert!(String::from_utf8_lossy(&bytes).contains("channelHandoff"));
+                assert!(String::from_utf8_lossy(&bytes).contains(&kind));
                 if let Some(response) = response { stream.write_all(response).await.unwrap(); }
             });
             let mut message = PendingInboxMessage::new_request("source".into(), "Source".into(), "target".into(), "payload".into(), false);
-            message.session_event = Some(serde_json::json!({"type":"send.request","channelHandoff":{"context":"context"}}));
+            message.kind = crate::inbox::InboxMessageKind::Event;
+            message.session_event = Some(event.clone());
             let outcome = http_post_drain(port, &message, false).await;
             assert!(matches!(outcome, DeliverOutcome::Unconfirmed { .. }));
             assert!(should_start_headless_completion(&outcome));

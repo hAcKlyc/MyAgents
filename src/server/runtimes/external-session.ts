@@ -556,7 +556,6 @@ import {
   appendAndPersistExternalAssistantTurn,
   clearExternalSessionMessages,
   configureExternalTranscriptBinding,
-  forEachExternalSessionMessage,
   getLastExternalAssistantTextFromTranscript,
   summarizeExternalProductTurn,
   getExternalSessionMessageCount,
@@ -3612,34 +3611,23 @@ export async function restoreExternalSessionState(
   // Codex savedPath attachments after a sidecar restart / Handover. Without
   // this rebuild, history replay shows broken images for any savedPath that
   // didn't land in our trusted root.
-  if (hasExistingMessages) {
-    forEachExternalSessionMessage((msg) => {
-      if (msg.role !== 'assistant' || typeof msg.content !== 'string') return;
-      try {
-        const blocks = JSON.parse(msg.content);
-        if (Array.isArray(blocks)) {
-          rebuildAttachmentRegistryFromBlocks(sessionId, blocks, msg.id);
-        }
-      } catch {
-        // Plain-text assistant messages have no blocks — fine.
+  for (const msg of transcript.messages) {
+    if (msg.role !== 'assistant') continue;
+    try {
+      const blocks = JSON.parse(msg.content);
+      if (Array.isArray(blocks)) {
+        rebuildAttachmentRegistryFromBlocks(sessionId, blocks, msg.id);
       }
-    });
+    } catch {
+      // Plain-text assistant messages have no blocks.
+    }
   }
-  const sessionMessagesSnapshot = getExternalSessionMessagesSnapshot();
   setLastPersistedRuntimeUsageTotals(
-    restoreRuntimeUsageTotals(
-      currentRuntimeType,
-      sessionMessagesSnapshot,
-      meta?.runtimeUsageTotals,
-    ),
+    restoreRuntimeUsageTotals(currentRuntimeType, transcript.messages, meta?.runtimeUsageTotals),
   );
   const restoredRuntimeReportedModel =
     meta?.runtimeUsageTotals?.model ||
-    sessionMessagesSnapshot
-      .slice()
-      .reverse()
-      .find((msg) => msg.role === 'assistant' && msg.usage?.model)?.usage
-      ?.model ||
+    transcript.messages.findLast(msg => msg.role === 'assistant' && msg.usage?.model)?.usage?.model ||
     '';
   // An owned snapshot can explicitly leave the model unpinned, including on
   // a second restore of this same Session without a module reset.

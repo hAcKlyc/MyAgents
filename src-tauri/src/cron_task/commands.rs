@@ -169,6 +169,7 @@ fn image_creation_key(id: &str) -> Result<String, String> {
 pub async fn cmd_get_cron_tasks(image_request_id: Option<String>) -> Result<Vec<CronTask>, String> {
     if let Some(id) = image_request_id {
         let store = crate::task::get_task_store().ok_or("Task store not initialized")?;
+        store.ensure_writable()?;
         return Ok(store
             .find_creation(&image_creation_key(&id)?, Some("personal"))
             .await
@@ -181,7 +182,7 @@ pub async fn cmd_get_cron_tasks(image_request_id: Option<String>) -> Result<Vec<
     let manager = get_cron_task_manager();
     Ok(manager
         .get_all_tasks()
-        .await
+        .await?
         .into_iter()
         .filter(|task| !is_managed_cron_task(task))
         .collect())
@@ -193,7 +194,7 @@ pub async fn cmd_get_unmigrated_legacy_cron_tasks() -> Result<Vec<CronTask>, Str
     let manager = get_cron_task_manager();
     Ok(manager
         .get_unmigrated_legacy_tasks()
-        .await
+        .await?
         .into_iter()
         .filter(|task| !is_managed_cron_task(task))
         .collect())
@@ -205,7 +206,7 @@ pub async fn cmd_get_workspace_cron_tasks(workspace_path: String) -> Result<Vec<
     let manager = get_cron_task_manager();
     Ok(manager
         .get_tasks_for_workspace(&workspace_path)
-        .await
+        .await?
         .into_iter()
         .filter(|task| !is_managed_cron_task(task))
         .collect())
@@ -218,7 +219,7 @@ pub async fn cmd_get_session_cron_task(sessionId: String) -> Result<Option<CronT
     let manager = get_cron_task_manager();
     Ok(manager
         .get_active_task_for_session(&sessionId)
-        .await
+        .await?
         .filter(|task| !is_managed_cron_task(task)))
 }
 

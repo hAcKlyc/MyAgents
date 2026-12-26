@@ -3502,6 +3502,13 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Startup validation failures leave an empty snapshot for background scans.
+    /// Readers presenting that snapshot must surface the same failure as mutations.
+    pub(crate) async fn list_for_display(&self, filter: TaskListFilter) -> Result<Vec<Task>, String> {
+        self.ensure_writable()?;
+        Ok(self.list(filter).await)
+    }
+
     pub async fn list(&self, filter: TaskListFilter) -> Vec<Task> {
         let inner = self.inner.read().await;
         let mut out: Vec<Task> = inner.values().cloned().collect();
@@ -5484,7 +5491,7 @@ pub async fn cmd_task_list(
 ) -> Result<Vec<TaskProjection>, String> {
     let mut filter = filter.unwrap_or_default();
     filter.include_managed = None;
-    let tasks = state.list(filter).await;
+    let tasks = state.list_for_display(filter).await?;
     Ok(project_task_list(tasks).await)
 }
 
@@ -6275,7 +6282,7 @@ mod tests {
             .await
     }
 
-    fn sample_direct_input(ws: &Path) -> TaskCreateDirectInput {
+    pub(super) fn sample_direct_input(ws: &Path) -> TaskCreateDirectInput {
         TaskCreateDirectInput {
             options: Default::default(),
             name: "升级 openclaw lark 适配器".to_string(),
@@ -7316,6 +7323,7 @@ mod tests {
         let store = TaskStore::new(data);
 
         assert!(store.list(TaskListFilter::default()).await.is_empty());
+        assert!(store.list_for_display(TaskListFilter::default()).await.is_err());
         let error = store
             .create_direct(sample_direct_input(&ws))
             .await
@@ -7332,6 +7340,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let data = dir.path().join("data");
         let store = TaskStore::new(data.clone());
+        assert!(store.list_for_display(TaskListFilter::default()).await.unwrap().is_empty());
         let task = store.create_direct(sample_direct_input(&ws)).await.unwrap();
         let mut future = serde_json::to_value(task).unwrap();
         future["notification"] = serde_json::json!({"version": 999, "futureRule": {"opaque": true}});
@@ -7339,7 +7348,7 @@ mod tests {
         let path = data.join("tasks.jsonl");
         std::fs::write(&path, &original).unwrap();
         let reloaded = TaskStore::new(data);
-        assert!(reloaded.list(TaskListFilter::default()).await.is_empty());
+        assert!(reloaded.list_for_display(TaskListFilter::default()).await.is_err());
         assert!(reloaded.create_direct(sample_direct_input(&ws)).await.unwrap_err().contains("read-only"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }

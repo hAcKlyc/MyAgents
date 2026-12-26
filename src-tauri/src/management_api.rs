@@ -2198,7 +2198,7 @@ async fn visible_cron_tasks(query: ListCronQuery) -> Result<Vec<CronTask>, Json<
         manager.get_tasks_for_workspace(workspace).await
     } else {
         manager.get_all_tasks().await
-    };
+    }.map_err(|error| Json(serde_json::json!({"ok":false,"error":error})))?;
     tasks.retain(|t| !is_managed_cron_task(t));
     if let Some(scope) = query.visibility_scope {
         let Some(store) = task::get_task_store() else {
@@ -3975,9 +3975,13 @@ async fn task_list_handler(Query(q): Query<TaskListQuery>) -> Json<serde_json::V
         include_deleted: q.include_deleted,
         include_managed: None,
     };
-    let tasks = store.list(filter).await;
-    let tasks = task::project_task_list(tasks).await;
-    Json(serde_json::json!({ "ok": true, "tasks": tasks }))
+    match store.list_for_display(filter).await {
+        Ok(tasks) => {
+            let tasks = task::project_task_list(tasks).await;
+            Json(serde_json::json!({ "ok": true, "tasks": tasks }))
+        }
+        Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+    }
 }
 
 fn parse_status_filter(raw: &str) -> Option<task::StatusFilter> {

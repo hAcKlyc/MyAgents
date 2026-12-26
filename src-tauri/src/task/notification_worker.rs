@@ -513,3 +513,47 @@ pub(crate) async fn deliver_result_to_session(
         Err(outcome) => outcome,
     }))
 }
+
+#[tokio::test]
+async fn lost_drain_ack_never_reopens_a_task_result_for_automatic_retry() {
+    ensure_test_docs_root();
+    let dir = tempfile::tempdir().unwrap();
+    let store = TaskStore::new(dir.path().join("data"));
+    for receipt_first in [true, false] {
+        let mut task = store.create_direct(super::tests::sample_direct_input(dir.path())).await.unwrap();
+        task.notification = Some(NotificationConfig {
+            im: Some(NotificationTarget::RecentPrivate {
+                target: RecentPrivate::Agent { agent_id: "fixture".into() },
+            }),
+            ..Default::default()
+        });
+        record_event(&mut task, None, Some(("result", Some("session"))));
+        let d = task.notification_deliveries.last_mut().unwrap();
+        d.state = DeliveryState::Preparing;
+        d.attempt_id = Some("attempt".into());
+        d.target_session_id = Some("target".into());
+        let delivery = d.clone();
+        let id = task.id.clone();
+        store.inner.write().await.insert(id.clone(), task);
+        let receipt = || store.settle_notification_preparation(
+            &id, &delivery.id, "attempt", "target",
+            PreparationReceipt { outcome: Some("handed-off"), text: None, error: None },
+        );
+        if receipt_first {
+            receipt().await.unwrap();
+        }
+        let outcome = DeliverOutcome::Unconfirmed { reason: "response lost".into() };
+        let lost = settle_admission(&store, &id, &delivery, Ok(Some(outcome))).await;
+        if receipt_first {
+            assert!(lost.is_err());
+        } else {
+            lost.unwrap();
+            assert!(receipt().await.is_err());
+        }
+        let saved = store.get(&id).await.unwrap();
+        let expected = if receipt_first { DeliveryState::HandedOff } else { DeliveryState::Unknown };
+        assert_eq!(saved.notification_deliveries[0].state, expected);
+        assert!(store.operate_notification(&id, &delivery.id, "retry").await.is_err());
+        assert_eq!(store.operate_notification(&id, &delivery.id, "resend").await.is_ok(), !receipt_first);
+    }
+}
