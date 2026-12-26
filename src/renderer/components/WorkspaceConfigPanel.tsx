@@ -1,7 +1,7 @@
 import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { CloseIcon, ChevronLeftIcon, GridIcon, ClockIcon, HeartPulseIcon, DocumentIcon, CapabilitiesIcon, BookIcon, SidebarIcon, AlertIcon } from '@/components/icons';
-import { useCallback, useEffect, useLayoutEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -40,6 +40,8 @@ interface WorkspaceConfigPanelProps {
     agentDir: string;
     projectId?: string;
     onClose: () => void;
+    /** Ask the panel to close through its unsaved-edit guard if its owner disappears. */
+    requestClose?: boolean;
     /** External refresh key from parent - when changed, triggers list refresh */
     refreshKey?: number;
     /** Initial tab to show when opening */
@@ -109,7 +111,7 @@ function FileHelp({ page }: { page: 'system-prompts' | 'introduction' }) {
     </>;
 }
 
-export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId, onClose, refreshKey: externalRefreshKey = 0, initialTab, initialSelect, onRequestInit, initialAddChannelPlatform, onInitialAddChannelPlatformConsumed }: WorkspaceConfigPanelProps) {
+export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId, onClose, requestClose, refreshKey: externalRefreshKey = 0, initialTab, initialSelect, onRequestInit, initialAddChannelPlatform, onInitialAddChannelPlatformConsumed }: WorkspaceConfigPanelProps) {
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('settings');
     const toast = useToast();
@@ -208,6 +210,10 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
         }
         onClose();
     }, [isAnyEditing, onClose, t]);
+    const closeIfClean = useEffectEvent(handleClose);
+    useEffect(() => {
+        if (requestClose) closeIfClean();
+    }, [requestClose]);
 
     // Handle back with editing check
     const handleBackFromDetail = useCallback(() => {

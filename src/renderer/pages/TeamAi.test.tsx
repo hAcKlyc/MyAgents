@@ -16,7 +16,13 @@ vi.mock('@/components/AgentSettings/sections/AgentChannelsSection', () => ({
 }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn(async (event, callback, signal) => { mocks.listeners.set(event, callback); signal?.addEventListener('abort', () => { if (mocks.listeners.get(event) === callback) mocks.listeners.delete(event); }); }) }));
 vi.mock('@/hooks/useWorkspaceFileService', () => ({ useWorkspaceFileService: () => ({ openPathExternal: mocks.openPath }) }));
-vi.mock('@/components/WorkspaceConfigPanel', () => ({ default: () => <div data-testid="workspace-config-panel" /> }));
+vi.mock('@/components/WorkspaceConfigPanel', () => ({
+  default: ({ projectId, agentDir, onClose, requestClose }: { projectId: string; agentDir: string; onClose: () => void; requestClose?: boolean }) => (
+    <div data-testid="workspace-config-panel" data-project={projectId} data-path={agentDir} data-closing={requestClose}>
+      <button onClick={onClose}>Close settings</button>
+    </div>
+  ),
+}));
 vi.mock('@/api/sessionClient', () => ({ getSessions: mocks.sessions }));
 vi.mock('@/features/team-ai/client', () => ({ teamChannels: mocks.channels, teamAction: mocks.action, reviewTeamGroup: mocks.review, teamStates: mocks.states, teamPeerConfig: mocks.peerConfig }));
 vi.mock('@/hooks/useRuntimeDetections', () => ({
@@ -47,7 +53,7 @@ const view = (overrides: Partial<TeamPeerConfig> = {}): TeamPeerConfig => ({
     { group: 'Other provider', name: 'Other model', isCurrent: false, appliesNow: false, selection: selectionB },
   ],
   effortChoices: ['low', 'high'],
-  tools: { canManageExtensions: true, mcp: [{ id: 'mcp-a', name: 'Department MCP' }], plugins: [{ id: 'plugin-a', name: 'Department plugin' }], official: [{ id: 'official-a', name: 'Official tool' }] },
+  tools: { canManageExtensions: true, mcp: [{ id: 'mcp-a', name: 'Department MCP' }], plugins: [{ id: 'plugin-a', name: 'Department plugin' }], official: [{ id: 'image-understanding', name: 'Official tool' }] },
   ...overrides,
 });
 const props = () => ({ isActive: true, onCreate: vi.fn(), onSelectProject: vi.fn(), onOpenSession: vi.fn(), onOpenWorkspace: vi.fn() });
@@ -220,6 +226,34 @@ describe('Team AI peer detail', () => {
     expect(screen.queryByText('teamAi.config.differs')).not.toBeInTheDocument();
   });
 
+  it.each(['peer', 'rebound', 'removed', 'agent'])('drops a delayed new Session confirmation when the target changes (%s)', async change => {
+    let finish!: () => void;
+    mocks.action.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ success: true, peerProfile: 'saved', sessionApply: 'skipped' });
+    }));
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} projectId={project.id} />);
+    await selectPeer();
+    await openConfig();
+    fireEvent.click(within(row('teamAi.runtime')).getByRole('button'));
+    fireEvent.click(await screen.findByText('MyAgents (DeepSeek Harness)'));
+    expect(mocks.action).toHaveBeenCalledOnce();
+    if (change === 'peer') {
+      await selectPeer('Li');
+      expect(screen.getByRole('heading', { name: 'Li' })).toBeVisible();
+    } else if (change === 'agent') {
+      mocks.projects = [project, { ...project, id: 'other', agentId: 'agent-b', path: '/other' }];
+      rerender(<TeamAi {...page} projectId="other" />);
+    } else {
+      mocks.channels.mockResolvedValue({ channels: [{ ...channel,
+        peers: change === 'removed' ? [privatePeer] : [{ ...peer, sessionId: 'session-b' }],
+      }] });
+    }
+    await act(async () => finish());
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(mocks.action).toHaveBeenCalledOnce();
+  });
+
   it('keeps reset feedback after the sole custom peer leaves the filter', async () => {
     mocks.channels.mockResolvedValueOnce({ channels: [{ ...channel, peers: [{ ...peer, hasProfile: true }] }] });
     mocks.peerConfig.mockResolvedValue(view({ custom: true }));
@@ -249,7 +283,7 @@ describe('Team AI peer detail', () => {
     fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
     fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
     await waitFor(() => expect(mocks.action).toHaveBeenCalledWith('agent', 'bot-a', peer, {
-      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: [], enabledOfficialToolIds: ['official-a'] } },
+      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: [], enabledOfficialToolIds: ['image-understanding'] } },
     }));
   });
 
@@ -261,12 +295,65 @@ describe('Team AI peer detail', () => {
     await openConfig();
     fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
     fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
+    mocks.peerConfig.mockReturnValueOnce(new Promise(() => {}));
     release();
     await waitFor(() => expect(screen.getByRole('switch', { name: 'Department plugin' })).toBeEnabled());
     fireEvent.click(screen.getByRole('switch', { name: 'Department plugin' }));
     await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, {
-      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: ['official-a'] } },
+      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: ['image-understanding'] } },
     }));
+  });
+
+  it.each(['rejected', 'failed', 'saved', 'recovered'])('uses the last confirmed tools for another toggle (%s)', async outcome => {
+    if (outcome === 'rejected' || outcome === 'recovered') mocks.action.mockRejectedValueOnce('Channel is stopping');
+    else mocks.action.mockResolvedValueOnce({ success: false, peerProfile: outcome, sessionApply: 'failed' });
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    const first = await screen.findByRole('switch', { name: 'Official tool' });
+    const saved = outcome === 'saved' || outcome === 'recovered';
+    if (outcome === 'saved') mocks.peerConfig.mockReturnValueOnce(new Promise(() => {}));
+    if (outcome === 'recovered') {
+      mocks.peerConfig.mockResolvedValue(view({ config: { ...view().config, enabledOfficialToolIds: ['image-understanding'] } }));
+    }
+    fireEvent.click(first);
+    await waitFor(() => expect(mocks.peerConfig).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(first).toHaveAttribute('aria-checked', String(saved)));
+    const second = screen.getByRole('switch', { name: 'Department plugin' });
+    expect(second).toBeEnabled();
+    fireEvent.click(second);
+    await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, {
+      kind: 'updateConfig', change: { tools: {
+        mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: saved ? ['image-understanding'] : [],
+      } },
+    }));
+  });
+
+  it('requires a fresh tool set after losing a receipt, including when the first read fails', async () => {
+    mocks.action.mockRejectedValueOnce('lost receipt');
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    const read = Promise.withResolvers<ReturnType<typeof view>>();
+    mocks.peerConfig.mockReturnValueOnce(read.promise);
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
+    await waitFor(() => expect(mocks.peerConfig).toHaveBeenCalledTimes(2));
+    const plugin = screen.getByRole('switch', { name: 'Department plugin' });
+    expect(plugin).toBeDisabled();
+    read.reject(new Error('unavailable'));
+    const retry = await screen.findByRole('button', { name: 'teamAi.retry' });
+    mocks.peerConfig.mockResolvedValue(view({ config: { ...view().config, enabledOfficialToolIds: ['image-understanding'] } }));
+    fireEvent.click(retry);
+    await waitFor(() => expect(within(row('teamAi.tools')).getByRole('button')).toBeEnabled());
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Department plugin' }));
+    expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, {
+      kind: 'updateConfig', change: { tools: {
+        mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: ['image-understanding'],
+      } },
+    });
   });
 
   it('says the settings were saved when the current Session could not take them', async () => {
@@ -371,6 +458,40 @@ describe('Team AI header and connected Channels', () => {
     fireEvent.click(screen.getByRole('button', { name: /teamAi.agentSettings/ }));
     expect(await screen.findByTestId('workspace-config-panel')).toBeInTheDocument();
     expect(screen.queryByTestId('channel-page')).toBeNull();
+  });
+
+  it.each([project.id, undefined])('keeps the opened workspace identity across demotion and a path change (tab=%s)', async projectId => {
+    const other = { ...project, id: 'other', agentId: 'other-agent', path: '/other', name: 'Other Team' };
+    mocks.projects = [project, other];
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} projectId={projectId} />);
+    const open = () => fireEvent.click(screen.getByRole('button', { name: 'teamAi.agentSettings' }));
+    open();
+    const editor = await screen.findByTestId('workspace-config-panel');
+    expect(editor).toHaveAttribute('data-project', project.id);
+    mocks.projects = [{ ...project, path: '/moved', purpose: undefined }, other];
+    rerender(<TeamAi {...page} projectId={projectId} />);
+    expect(screen.getByRole('button', { name: 'teamAi.switchAgent' })).toHaveTextContent('Other Team');
+    expect(editor).toHaveAttribute('data-project', project.id);
+    expect(editor).toHaveAttribute('data-path', '/moved');
+    expect(editor).toHaveAttribute('data-closing', 'false');
+    fireEvent.click(screen.getByRole('button', { name: 'Close settings' }));
+    open();
+    expect(await screen.findByTestId('workspace-config-panel')).toHaveAttribute('data-project', 'other');
+  });
+
+  it('keeps the last workspace editor mounted and requests a guarded close only if the workspace vanishes', async () => {
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.agentSettings' }));
+    const editor = await screen.findByTestId('workspace-config-panel');
+    mocks.projects = [{ ...project, purpose: undefined }];
+    rerender(<TeamAi {...page} />);
+    expect(screen.getByTestId('workspace-config-panel')).toBe(editor);
+    expect(editor).toHaveAttribute('data-closing', 'false');
+    mocks.projects = [];
+    rerender(<TeamAi {...page} />);
+    expect(editor).toHaveAttribute('data-closing', 'true');
   });
 
   it('never stacks the settings panel under a Channel page, even when reached by keyboard', async () => {

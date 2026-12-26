@@ -256,6 +256,17 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(screen.getByRole('button', { name: /^Plan\s*Agent only researches information/ })).toHaveAttribute('aria-current', 'true');
   });
 
+  it.each([true, false])('checks for unsaved edits on a close requested by the owner (editing=%s)', editing => {
+    const onClose = vi.fn();
+    const panel = (requestClose: boolean) => <WorkspaceConfigPanel agentDir={mocks.workspacePath}
+      initialTab="system-prompts" requestClose={requestClose} onClose={onClose} />;
+    const { rerender } = render(panel(false));
+    mocks.systemPromptsEditing = editing;
+    rerender(panel(true));
+    expect(onClose).toHaveBeenCalledTimes(editing ? 0 : 1);
+    expect(mocks.toastWarning).toHaveBeenCalledTimes(editing ? 1 : 0);
+  });
+
   it('routes the close layer through the unsaved-edit guard', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();

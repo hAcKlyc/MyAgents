@@ -17,7 +17,6 @@ import {
   ghostButton,
   primaryButton,
   secondaryButton,
-  type ConfirmRequest,
   type TeamNote,
   type TeamPending,
 } from '@/features/team-ai/PeerDetail';
@@ -96,12 +95,14 @@ export default function TeamAi({
   const [showDetail, setShowDetail] = useState(false);
   const [pending, setPending] = useState<TeamPending | null>(null);
   const [note, setNote] = useState<{ key: string; note: TeamNote } | null>(null);
-  const [confirmation, setConfirmation] = useState<ConfirmRequest | null>(null);
+  const [leavingProjectId, setLeavingProjectId] = useState<string>();
   const [joiningProject, setJoiningProject] = useState<Project>();
   const [joining, setJoining] = useState(false);
   // Agent settings opens the whole settings panel; a Bot or "add Channel" opens only that Channel page.
   // One overlay at a time, so a Channel page can never stack over (and later reveal) the settings panel.
-  const [overlay, setOverlay] = useState<{ kind: 'settings' } | { kind: 'channel'; entry: ChannelOverlayEntry } | null>(null);
+  const [overlay, setOverlay] = useState<
+    { kind: 'settings'; projectId: string; path: string } | { kind: 'channel'; entry: ChannelOverlayEntry } | null
+  >(null);
   const setChannelPage = (entry: ChannelOverlayEntry) => setOverlay({ kind: 'channel', entry });
   const { openPathExternal } = useWorkspaceFileService(null);
   const actionGeneration = useRef(0);
@@ -205,20 +206,6 @@ export default function TeamAi({
     }
   };
 
-  const leave = () => {
-    if (!project) return;
-    setConfirmation({
-      title: t('teamAi.leaveTitle', { name: project.displayName || project.name }),
-      message: t('teamAi.leaveMessage'),
-      confirmText: t('teamAi.leaveConfirm'),
-      onConfirm: () => {
-        void patchProject(project.id, { purpose: undefined })
-          .then(() => selectProject(teams.find(p => p.id !== project.id)?.id ?? ''))
-          .catch(failure => setError(errorText(failure)));
-      },
-    });
-  };
-
   const joiningAgent = joiningProject?.agentId ? getAgentById(config, joiningProject.agentId) : undefined;
   const heartbeat = joiningAgent && heartbeatOnTeamEntry(joiningAgent);
   const picker = joiningProject ? (
@@ -250,11 +237,28 @@ export default function TeamAi({
     />
   );
 
+  // The list may fall back to a different team while the operator changes
+  // workspace mode. Keep the original editor mounted, even for the last team.
+  const settingsProject = overlay?.kind === 'settings' && visible.find(item => item.id === overlay.projectId);
+  const settingsPanel = overlay?.kind === 'settings' && (
+    <Suspense key={overlay.projectId} fallback={null}>
+      <OverlayOwnerActiveContext.Provider value={isActive}>
+        <WorkspaceConfigPanel
+          agentDir={settingsProject ? settingsProject.path : overlay.path}
+          projectId={overlay.projectId}
+          initialTab="general"
+          requestClose={!settingsProject}
+          onClose={() => setOverlay(null)}
+        />
+      </OverlayOwnerActiveContext.Provider>
+    </Suspense>
+  );
   if (!project) {
     return (
       <div className="h-full overflow-y-auto bg-[var(--paper)] text-[var(--ink)]" data-testid="team-ai-page">
         <Onboarding onCreate={onCreate} onJoin={() => setJoining(true)} />
         {picker}
+        {settingsPanel}
       </div>
     );
   }
@@ -275,7 +279,7 @@ export default function TeamAi({
           <MessageIcon className="h-4 w-4" />
           <span className="hidden @[560px]/team-ai:inline">{t('teamAi.primary')}</span>
         </button>
-        <button className={ghostButton} aria-label={t('teamAi.agentSettings')} title={t('teamAi.agentSettings')} onClick={() => setOverlay({ kind: 'settings' })}>
+        <button className={ghostButton} aria-label={t('teamAi.agentSettings')} title={t('teamAi.agentSettings')} onClick={() => setOverlay({ kind: 'settings', projectId: project.id, path: project.path })}>
           <SettingsIcon className="h-4 w-4" />
           <span className="hidden @[560px]/team-ai:inline">{t('teamAi.agentSettings')}</span>
         </button>
@@ -287,7 +291,7 @@ export default function TeamAi({
               { icon: <FolderOpenIcon className="h-4 w-4" />, label: t('teamAi.openFolder'), onClick: () => { void openPathExternal({ fullPath: project.path, workspace: project.path }).catch(failure => setError(errorText(failure))); } },
               { icon: <PlusIcon className="h-4 w-4" />, label: t('teamAi.connectBot'), onClick: () => setChannelPage({ view: 'add' }) },
             ] },
-            { items: [{ icon: <CloseIcon className="h-4 w-4" />, label: t('teamAi.leave'), onClick: leave }] },
+            { items: [{ icon: <CloseIcon className="h-4 w-4" />, label: t('teamAi.leave'), onClick: () => setLeavingProjectId(project.id) }] },
           ]}
         />
       </header>
@@ -351,7 +355,6 @@ export default function TeamAi({
                 note={note?.key === visibleKey ? note.note : null}
                 run={(action, done) => run(selected, action, done)}
                 review={decision => { void review(selected, decision); }}
-                confirm={setConfirmation}
                 onOpen={session => onOpenSession(session, project)}
                 onEnable={() => {
                   void startAndEnableAgentChannel(agentId, selected.channel.channelId)
@@ -371,31 +374,21 @@ export default function TeamAi({
       )}
 
       {picker}
-      {confirmation && (
+      {leavingProjectId === project.id && (
         <ConfirmDialog
-          title={confirmation.title}
-          message={confirmation.message}
-          confirmText={confirmation.confirmText}
+          title={t('teamAi.leaveTitle', { name: project.displayName || project.name })}
+          message={t('teamAi.leaveMessage')}
+          confirmText={t('teamAi.leaveConfirm')}
           onConfirm={() => {
-            const request = confirmation;
-            setConfirmation(null);
-            request.onConfirm();
+            setLeavingProjectId(undefined);
+            void patchProject(project.id, { purpose: undefined })
+              .then(() => selectProject(teams.find(p => p.id !== project.id)?.id ?? ''))
+              .catch(failure => setError(errorText(failure)));
           }}
-          onCancel={() => setConfirmation(null)}
+          onCancel={() => setLeavingProjectId(undefined)}
         />
       )}
-      {overlay?.kind === 'settings' && (
-        <Suspense fallback={null}>
-          <OverlayOwnerActiveContext.Provider value={isActive}>
-          <WorkspaceConfigPanel
-            agentDir={project.path}
-            projectId={project.id}
-            initialTab="general"
-            onClose={() => setOverlay(null)}
-          />
-        </OverlayOwnerActiveContext.Provider>
-        </Suspense>
-      )}
+      {settingsPanel}
       {overlay?.kind === 'channel' && agent && (
         <ChannelOverlay
           key={JSON.stringify(overlay.entry)}
