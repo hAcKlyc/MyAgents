@@ -215,6 +215,7 @@ import type {
 import CustomProviderDialog from './components/CustomProviderDialog';
 import { useSettingsNavigation } from './hooks/useSettingsNavigation';
 import { SettingsSidebar } from './components/SettingsSidebar';
+import { ConnectedAgentWorkspaces } from './components/ConnectedAgentWorkspaces';
 import { SkillsAgentsSection } from './sections/SkillsAgentsSection';
 import { ToolboxSection } from './sections/ToolboxSection';
 import { ExternalCliSettingsSection } from './sections/ExternalCliSettingsSection';
@@ -576,6 +577,7 @@ function SettingsPage({
   }, [activeSection, mode, setActiveSection]);
   // Agent overlay state for viewing agent config from Settings card list
   const [overlayAgent, setOverlayAgent] = useState<{
+    projectId: string;
     workspacePath: string;
     initialAddChannelPlatform?: ChannelType;
   } | null>(null);
@@ -666,6 +668,7 @@ function SettingsPage({
           );
         await refreshConfig();
         setOverlayAgent({
+          projectId: project.id,
           workspacePath: project.path,
           initialAddChannelPlatform: platform,
         });
@@ -684,7 +687,7 @@ function SettingsPage({
 
   const handleInitialAddChannelPlatformConsumed = useCallback(() => {
     setOverlayAgent((current) =>
-      current ? { workspacePath: current.workspacePath } : current,
+      current ? { projectId: current.projectId, workspacePath: current.workspacePath } : current,
     );
   }, []);
 
@@ -4969,7 +4972,18 @@ function SettingsPage({
         {/* Bot Platform Registry (formerly Agent / IM Bot) */}
         {activeSection === 'agent' && (
           <div className="mx-auto max-w-4xl px-8 py-8">
+            <h1 className="mb-7 text-xl font-semibold text-[var(--ink)]">
+              {tSettings('sidebar.nav.channels')}
+            </h1>
             <AgentIdentityConflicts />
+            <ConnectedAgentWorkspaces
+              projects={projects}
+              agents={config.agents ?? []}
+              defaultWorkspacePath={config.defaultWorkspacePath}
+              onOpenWorkspace={(project) =>
+                setOverlayAgent({ projectId: project.id, workspacePath: project.path })
+              }
+            />
             <BotPlatformRegistry
               projects={projects}
               defaultWorkspacePath={config.defaultWorkspacePath}
@@ -4990,18 +5004,23 @@ function SettingsPage({
 
         {activeSection === 'external-cli' && <ExternalCliSettingsSection />}
 
+        {/* Keep the helper draft local to this Settings tab across section switches. */}
+        {mode === 'settings' && (showAiInstallButton || isAgentRuntimeSelectorAvailable()) && (
+          <div hidden={activeSection !== 'providers'} className="mx-auto max-w-4xl px-8 pt-8">
+            <SettingsHelperInbox
+              visible={activeSection === 'providers'}
+              providers={providers}
+              apiKeys={apiKeys}
+              providerVerifyStatus={providerVerifyStatus}
+              appVersion={appVersion}
+              {...helperAgentDefaults}
+            />
+          </div>
+        )}
+
         {/* Providers section uses wider layout */}
         {activeSection === 'providers' && (
           <div className="mx-auto max-w-4xl px-8 py-8">
-            {(showAiInstallButton || isAgentRuntimeSelectorAvailable()) && (
-              <SettingsHelperInbox
-                providers={providers}
-                apiKeys={apiKeys}
-                providerVerifyStatus={providerVerifyStatus}
-                appVersion={appVersion}
-                {...helperAgentDefaults}
-              />
-            )}
             <div className="mb-8 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-[var(--ink)]">
                 {tSettings('providers.title')}
@@ -9940,6 +9959,7 @@ function SettingsPage({
       {/* Agent detail overlay */}
       {overlayAgent && (
         <WorkspaceConfigPanel
+          projectId={overlayAgent.projectId}
           agentDir={overlayAgent.workspacePath}
           onClose={() => setOverlayAgent(null)}
           initialTab="agent"

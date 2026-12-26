@@ -1,156 +1,105 @@
-// SettingsHelperInbox — inline MA helper invocation entry on the Providers
-// settings page. Mounted only when the user has at least one usable provider
-// (mirrors the existing `showAiInstallButton` gate). Acts as the visual
-// "main entry" of the settings experience: a large textarea + model picker
-// + send button that dispatches LAUNCH_BUG_REPORT, the same event consumed
-// by App.tsx to spin up a helper conversation tab.
-//
-// Visuals follow specs/DESIGN.md shared component semantics; see
-// specs/prd/prd_0.2.7_providers_helper_inline_entry.md §3.3 for the full
-// design rationale.
-
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  HistoryIcon,
-  LoaderIcon,
-  AttachIcon,
-  SendIcon,
-  CloseIcon,
-} from '@/components/icons';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import type { Provider, ProviderVerifyStatus } from '@/config/types';
-import { useImagePreview } from '@/context/ImagePreviewContext';
-import { useImageAttachments } from '@/hooks/useImageAttachments';
-import { HelperModelPicker, type HelperModelPickerProps, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
-import SessionHistoryDropdown from '@/components/SessionHistoryDropdown';
-import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
+import { ALLOWED_IMAGE_MIME_TYPES, USER_IMAGE_ATTACHMENT_MAX_BYTES } from '../../shared/fileTypes';
 import { track } from '@/analytics';
+import { HelperModelPicker, type HelperModelPickerProps, resolveHelperSelection, type HelperRuntimeSelection } from '@/components/HelperModelPicker';
+import ImagePreview from '@/components/ImagePreview';
+import OverlayBackdrop from '@/components/OverlayBackdrop';
+import SessionHistoryDropdown from '@/components/SessionHistoryDropdown';
 import Tip from '@/components/Tip';
-import { useConfigData } from '@/config/useConfigData';
-import { useConfigActions } from '@/config/useConfigActions';
+import { ArrowUpRightIcon, AttachIcon, CloseIcon, HelperIcon, HistoryIcon, LoaderIcon, SendIcon } from '@/components/icons';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
+import type { Provider, ProviderVerifyStatus } from '@/config/types';
+import { useConfigActions } from '@/config/useConfigActions';
+import { useConfigData } from '@/config/useConfigData';
+import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { useChatComposerKeydown } from '@/hooks/useChatComposerKeydown';
+import { useCloseLayer } from '@/hooks/useCloseLayer';
+import { useImageAttachments, type UseImageAttachmentsResult } from '@/hooks/useImageAttachments';
+import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { sendKeyHint } from '@/utils/chatSendKey';
+import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
+import { isImeComposingEvent } from '@/utils/imeKeyboard';
 
 interface SettingsHelperInboxProps {
+    visible?: boolean;
     providers: Provider[];
     apiKeys: Record<string, string>;
     providerVerifyStatus: Record<string, ProviderVerifyStatus>;
     appVersion: string;
-    /** Helper Agent's persisted default — initial picker selection. */
     runtimeSelection?: HelperRuntimeSelection;
     initialProviderId?: string;
     initialModel?: string;
-    /** Persist user's picker change back to the helper Agent. */
     onModelChange?: HelperModelPickerProps['onChange'];
 }
 
-export default function SettingsHelperInbox({
-    providers,
-    apiKeys,
-    providerVerifyStatus,
-    appVersion,
-    runtimeSelection, initialProviderId,
-    initialModel,
-    onModelChange,
-}: SettingsHelperInboxProps) {
-    const { t } = useTranslation('settings');
-    const [text, setText] = useState('');
-    const [isSending, setIsSending] = useState(false);
-    const fileInputRef = useRef<HTMLInputElement>(null);
-    const { openPreview } = useImagePreview();
+const IMAGE_LIMIT = 5;
+const iconButton = 'compact-action text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]';
 
-    // History popover state. agentDir is derived from projects (single source
-    // of truth — disk via ConfigProvider). Helper project may not exist yet
-    // if user has never sent a message; in that case we lazily ensure on the
-    // first 历史 click rather than eagerly creating it on Settings open.
-    const [showHistory, setShowHistory] = useState(false);
-    const historyBtnRef = useRef<HTMLButtonElement>(null);
-    // Synchronous in-flight latch — same shape as `sendingRef` below. Blocks
-    // double-click race that would otherwise fire two parallel ensureSelf-
-    // AwarenessWorkspace calls before ConfigProvider's setProjects commit.
-    const historyEnsuringRef = useRef(false);
+// The draft lives with the Settings tab. Closing the composer or visiting another
+// section must not discard text, files, or the helper's current model selection.
+export default function SettingsHelperInbox({ visible = true, appVersion, ...modelProps }: SettingsHelperInboxProps) {
+    const { t } = useTranslation('settings');
+    const [view, setView] = useState<'bar' | 'composer' | 'history'>('bar');
+    const [text, setText] = useState('');
+    const attachments = useImageAttachments({ maxImages: IMAGE_LIMIT });
+    const { images, clear, dragHandlers, isDragging } = attachments;
+    const hasContent = text.trim().length > 0 || images.length > 0;
+    useBlockBulkClose(hasContent);
+    const composeButton = useRef<HTMLButtonElement>(null);
+    const historyButton = useRef<HTMLButtonElement>(null);
     const { projects } = useConfigData();
     const { addProject, patchProject } = useConfigActions();
+    const helperAgentDir = projects.find(project => project.internal)?.path;
+    const historyEnsuring = useRef(false);
+    const sending = useRef(false);
+    const [isSending, setIsSending] = useState(false);
+    const mounted = useRef(false);
+    useEffect(() => {
+        mounted.current = true;
+        return () => { mounted.current = false; };
+    }, []);
 
-    const helperAgentDir = useMemo(() => {
-        const helperProject = projects.find(p => p.internal === true);
-        return helperProject?.path ?? '';
-    }, [projects]);
+    const collapse = useCallback(() => {
+        setView('bar');
+        composeButton.current?.focus({ preventScroll: true });
+    }, []);
 
-    const handleHistoryClick = useCallback(async () => {
-        if (showHistory) {
-            setShowHistory(false);
+    const openHistory = async () => {
+        if (view === 'history') {
+            setView('bar');
             return;
         }
-        if (!helperAgentDir) {
-            if (historyEnsuringRef.current) return;
-            historyEnsuringRef.current = true;
-            try {
-                // Lazy ensure — addProject mutates ConfigProvider state, so the
-                // useMemo above re-derives agentDir on the next render after this
-                // await resolves. Dropdown then mounts with a real agentDir and
-                // surfaces the standard "暂无历史记录" empty state.
-                const project = await ensureSelfAwarenessWorkspace(projects, addProject, patchProject);
-                if (!project) {
-                    console.warn('[SettingsHelperInbox] ensureSelfAwarenessWorkspace returned null');
-                    return;
-                }
-            } finally {
-                historyEnsuringRef.current = false;
-            }
-            // Settings panel may have closed during the await — bail before
-            // touching state on an unmounted component (project red line).
-            if (!mountedRef.current) return;
+        historyButton.current?.focus({ preventScroll: true });
+        setView('history');
+        // Only create the internal workspace on demand. The dropdown reads its
+        // path from ConfigProvider and opens only if history is still requested.
+        if (helperAgentDir || historyEnsuring.current) return;
+        historyEnsuring.current = true;
+        try {
+            const project = await ensureSelfAwarenessWorkspace(projects, addProject, patchProject);
+            if (!project) throw new Error('Helper workspace unavailable');
+        } catch (error) {
+            console.warn('[SettingsHelperInbox] Failed to open history', error);
+            if (mounted.current) setView(current => current === 'history' ? 'bar' : current);
+        } finally {
+            historyEnsuring.current = false;
         }
-        setShowHistory(true);
-    }, [showHistory, helperAgentDir, projects, addProject, patchProject]);
+    };
 
-    const handleSelectHistorySession = useCallback((sessionId: string) => {
-        setShowHistory(false);
-        // Empty description + resumeSessionId routes through the canonical
-        // existing-Session new/jump/revive owner and skips auto-send.
-        dispatchHelperRequest({ description: '', appVersion, resumeSessionId: sessionId });
-    }, [appVersion]);
+    if (!visible) return null;
 
-    const {
-        images,
-        addFile,
-        removeAt,
-        clear: clearImages,
-        isDragging,
-        dragHandlers,
-        pasteHandler,
-    } = useImageAttachments();
-
+    const { runtimeSelection, providers, apiKeys, providerVerifyStatus, initialProviderId, initialModel } = modelProps;
     const option = runtimeSelection?.option ?? 'builtin';
     const native = option !== 'builtin' && option !== 'dsh';
     const picked = resolveHelperSelection(option, providers, apiKeys, providerVerifyStatus, initialProviderId, initialModel);
-    // Synchronous send guard. `isSending` (state) is fine for visuals but
-    // can't block a same-frame double Cmd+Enter — the disabled prop and
-    // canSend closure both trail one render. sendingRef trips immediately.
-    const sendingRef = useRef(false);
-    const mountedRef = useRef(true);
-    const sendingTimerRef = useRef<number | null>(null);
-    useEffect(() => () => {
-        mountedRef.current = false;
-        if (sendingTimerRef.current !== null) {
-            window.clearTimeout(sendingTimerRef.current);
-            sendingTimerRef.current = null;
-        }
-    }, []);
-
-    const hasContent = text.trim().length > 0 || images.length > 0;
     const hasValidModel = native || !!picked.providerId && !!picked.model;
     const canSend = hasContent && hasValidModel && !isSending;
 
-    const isMac = useMemo(() => navigator.platform.toLowerCase().includes('mac'), []);
-
-    const handleSend = useCallback(() => {
-        if (!canSend) return;
-        if (sendingRef.current) return;
-        sendingRef.current = true;
+    const send = () => {
+        if (!canSend || sending.current) return;
+        sending.current = true;
         setIsSending(true);
         track('bug_report_submit', { has_screenshot: images.length > 0 });
         dispatchHelperRequest({
@@ -162,177 +111,256 @@ export default function SettingsHelperInbox({
             appVersion,
             images,
             assistantEntry: 'settings',
+            onLaunchResult: (launched) => {
+                if (!mounted.current) return;
+                sending.current = false;
+                setIsSending(false);
+                if (!launched) return;
+                setText('');
+                clear();
+                setView('bar');
+            },
         });
-        // Local state reset; the LAUNCH_BUG_REPORT handler in App.tsx spins
-        // up a helper Tab and consumes the payload. The user's view jumps
-        // to the new Tab, so this component effectively unmounts soon
-        // after — the timeout is a safety net for the (rare) case the user
-        // returns immediately without tab activation remounting us.
-        setText('');
-        clearImages();
-        if (sendingTimerRef.current !== null) window.clearTimeout(sendingTimerRef.current);
-        sendingTimerRef.current = window.setTimeout(() => {
-            sendingTimerRef.current = null;
-            sendingRef.current = false;
-            if (mountedRef.current) setIsSending(false);
-        }, 400);
-    }, [canSend, text, picked, option, native, runtimeSelection, appVersion, images, clearImages]);
+    };
 
-    // Send-key behavior follows the user's chatSendShortcut preference (shared
-    // with the main chat box). The hook also supplies the IME composition
-    // handlers this inbox previously lacked. handleSend self-guards on canSend.
-    const { onKeyDown: handleKeyDown, onCompositionStart, onCompositionEnd, sendShortcut } =
-        useChatComposerKeydown(handleSend);
-
-    const submitTip = useMemo(() => {
-        if (!hasContent) return { label: t('helper.emptyTip'), shortcut: undefined };
-        if (!hasValidModel) return { label: t('helper.configureModelTip'), shortcut: undefined };
-        return { label: t('helper.send'), shortcut: sendKeyHint(sendShortcut, isMac).shortcut };
-    }, [hasContent, hasValidModel, isMac, sendShortcut, t]);
+    const summary = hasContent
+        ? t('helper.draft', { content: text.trim() || t('helper.draftImages', { count: images.length }) })
+        : t('helper.intro');
+    const dragging = isDragging && view !== 'composer';
 
     return (
-        <div className="mb-8">
-            {/* Title matches the "模型供应商" h2 below — same visual weight to
-                signal "this is a peer section, not a subtitle". 历史 button
-                on the right reuses Chat tab's SessionHistoryDropdown so users
-                can jump into past helper conversations without first opening
-                a Tab. (Issue #120) */}
-            <div className="mb-4 flex items-center justify-between">
-                <h2 className="text-lg font-semibold text-[var(--ink)]">
-                    {t('helper.title')}
-                </h2>
-                <button
-                    ref={historyBtnRef}
-                    type="button"
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={handleHistoryClick}
-                    className={`flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1.5 text-sm font-medium transition-colors ${
-                        showHistory
-                            ? 'bg-[var(--paper-inset)] text-[var(--ink)]'
-                            : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
-                    }`}
-                >
-                    <HistoryIcon className="h-3.5 w-3.5 flex-shrink-0" />
-                    <span>{t('helper.history')}</span>
-                </button>
-                {helperAgentDir && (
-                    <SessionHistoryDropdown
-                        agentDir={helperAgentDir}
-                        currentSessionId={null}
-                        onSelectSession={handleSelectHistorySession}
-                        isOpen={showHistory}
-                        onClose={() => setShowHistory(false)}
-                        triggerRef={historyBtnRef}
-                    />
-                )}
-            </div>
-            {/* Container has no padding — textarea zone and toolbar zone
-                each carry their own. This keeps the toolbar's vertical
-                padding symmetric (py-2) so the buttons sit centered in the
-                toolbar row instead of hugging the divider. */}
+        <>
             <div
-                className={`relative overflow-hidden rounded-[var(--radius-xl)] bg-[var(--paper-elevated)] shadow-xs transition-shadow duration-150 hover:shadow-sm focus-within:shadow-sm ${
-                    isDragging ? 'ring-2 ring-[var(--accent-warm)]/40' : ''
-                } ${isSending ? 'pointer-events-none opacity-70' : ''}`}
-                {...dragHandlers}
+                className={`@container flex items-center rounded-lg border pr-2.5 transition-colors ${dragging ? 'border-[var(--accent)] bg-[var(--accent-warm-subtle)]' : 'border-[var(--line)] bg-[var(--paper-elevated)] hover:border-[var(--line-strong)]'}`}
+                {...(isSending ? {} : dragHandlers)}
+                onDrop={event => {
+                    event.preventDefault();
+                    if (isSending) return;
+                    dragHandlers.onDrop(event);
+                    if (Array.from(event.dataTransfer.files).some(file => ALLOWED_IMAGE_MIME_TYPES.includes(file.type))) {
+                        setView('composer');
+                    }
+                }}
             >
-                <div className="px-5 pt-5 pb-3">
-                    {/* text-base（非 text-[var(--text-base)]——后者被 Tailwind 解析成
-                        color 而非 font-size，字号声明静默失效，cross-review 编译产物取证）；
-                        maxHeight 用配对行高 var 与字阶同源，token 调整自动跟随 */}
-                    <textarea
-                        value={text}
-                        onChange={(e) => setText(e.target.value)}
-                        onKeyDown={handleKeyDown}
-                        onCompositionStart={onCompositionStart}
-                        onCompositionEnd={onCompositionEnd}
-                        onPaste={pasteHandler}
-                        placeholder={t('helper.placeholder')}
-                        rows={4}
-                        className="w-full resize-none overflow-y-auto border-0 bg-transparent text-base text-[var(--ink)] caret-[var(--accent-warm)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-                        style={{ maxHeight: 'calc(8 * var(--text-base--line-height) * var(--text-base))' }}
-                    />
-
-                    {images.length > 0 && (
-                        <div className="mt-3 flex flex-wrap gap-2">
-                            {images.map((img) => (
-                                <div key={img.id} className="group/thumb relative">
-                                    <img
-                                        src={img.preview}
-                                        alt={t('helper.attachmentAlt')}
-                                        className="h-16 w-16 cursor-pointer rounded-[var(--radius-md)] object-cover"
-                                        onDoubleClick={() => openPreview(img.preview, img.file.name)}
-                                    />
-                                    <button
-                                        type="button"
-                                        onClick={() => removeAt(img.id)}
-                                        className="absolute -right-1.5 -top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--ink)]/70 text-[var(--paper)] opacity-0 transition-all hover:bg-[var(--ink)] group-hover/thumb:opacity-100"
-                                    >
-                                        <CloseIcon className="h-3 w-3" />
-                                    </button>
-                                </div>
-                            ))}
-                        </div>
-                    )}
-                </div>
-
-                <input
-                    ref={fileInputRef}
-                    type="file"
-                    accept="image/png,image/jpeg,image/gif,image/webp"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                        for (const file of Array.from(e.target.files || [])) addFile(file);
-                        e.target.value = '';
+                <button
+                    type="button"
+                    ref={composeButton}
+                    aria-label={t(hasContent ? 'helper.resumeLabel' : 'helper.askLabel')}
+                    aria-haspopup="dialog"
+                    onClick={() => setView('composer')}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-3.5 py-2.75 text-left text-sm whitespace-nowrap text-[var(--ink)]"
+                >
+                    <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-[var(--accent-warm-subtle)] text-[var(--accent)]">
+                        <HelperIcon className="size-4.5" />
+                    </span>
+                    <span className="font-semibold">{t('helper.title')}</span>
+                    <span className="truncate text-[var(--ink-muted)] @max-[400px]:hidden">{dragging ? t('helper.dropImages') : summary}</span>
+                    <span className="ml-auto flex items-center gap-1 font-medium text-[var(--accent)]">
+                        {hasContent ? t('helper.resume') : t('helper.ask')}
+                        <ArrowUpRightIcon className="size-3.5" />
+                    </span>
+                </button>
+                <span className="mr-1 h-4 w-px bg-[var(--line)]" />
+                <button
+                    type="button"
+                    ref={historyButton}
+                    onMouseDown={e => e.stopPropagation()}
+                    onClick={openHistory}
+                    aria-expanded={view === 'history'}
+                    className={`${iconButton} gap-1.5 px-2.5 text-sm font-medium ${view === 'history' ? 'bg-[var(--paper-inset)]' : ''}`}
+                >
+                    <HistoryIcon className="size-4" />
+                    {t('helper.history')}
+                </button>
+            </div>
+            {helperAgentDir && (
+                <SessionHistoryDropdown
+                    agentDir={helperAgentDir}
+                    currentSessionId={null}
+                    onSelectSession={resumeSessionId => {
+                        setView('bar');
+                        dispatchHelperRequest({ description: '', appVersion, resumeSessionId });
                     }}
+                    isOpen={view === 'history'}
+                    onClose={() => setView('bar')}
+                    triggerRef={historyButton}
                 />
+            )}
+            {view === 'composer' && (
+                <HelperComposer
+                    text={text}
+                    onTextChange={setText}
+                    attachments={attachments}
+                    picker={{
+                        runtimeSelection, providers, apiKeys, verifyStatus: providerVerifyStatus,
+                        value: picked, onChange: modelProps.onModelChange,
+                    }}
+                    hasValidModel={hasValidModel}
+                    canSend={canSend}
+                    isSending={isSending}
+                    onSend={send}
+                    onClose={collapse}
+                    onHistory={openHistory}
+                />
+            )}
+        </>
+    );
+}
 
-                {/* Toolbar layout mirrors SimpleChatInput (chat input):
-                    secondary tools on the left (attachment), primary
-                    actions clustered on the right (model picker + send),
-                    so users see the same affordance shape across surfaces. */}
-                <div className="flex items-center justify-between border-t border-[var(--line-subtle)] px-5 py-2">
-                    <div className="flex items-center gap-1">
-                        <Tip label={t('helper.addImage')} position="top">
-                            <button
-                                type="button"
-                                onClick={() => fileInputRef.current?.click()}
-                                className="flex items-center rounded-lg p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
-                            >
-                                <AttachIcon className="h-3.5 w-3.5" />
+interface HelperComposerProps {
+    text: string;
+    onTextChange: (text: string) => void;
+    attachments: UseImageAttachmentsResult;
+    picker: HelperModelPickerProps;
+    hasValidModel: boolean;
+    canSend: boolean;
+    isSending: boolean;
+    onSend: () => void;
+    onClose: () => void;
+    onHistory: () => void;
+}
+
+function HelperComposer({
+    text, onTextChange, attachments, picker, hasValidModel, canSend, isSending, onSend, onClose, onHistory,
+}: HelperComposerProps) {
+    const { t } = useTranslation('settings');
+    const ownerActive = useOverlayOwnerActive();
+    const input = useRef<HTMLTextAreaElement>(null);
+    const fileInput = useRef<HTMLInputElement>(null);
+    const menuOpen = useRef(false);
+    const [preview, setPreview] = useState<string>();
+    const { images, addFiles, removeAt, pasteHandler, dragHandlers, isDragging } = attachments;
+    const previewImage = images.find(image => image.id === preview);
+    const { sendShortcut, ...keyHandlers } = useChatComposerKeydown(onSend);
+    const { shortcut } = sendKeyHint(sendShortcut, navigator.platform.toLowerCase().includes('mac'));
+    const submitTip = !text.trim() && !images.length
+        ? t('helper.emptyTip') : !hasValidModel ? t('helper.configureModelTip') : t('helper.send');
+
+    useCloseLayer(() => { onClose(); return true; }, 180);
+    useEffect(() => {
+        if (!ownerActive || previewImage) return;
+        input.current?.focus({ preventScroll: true });
+        const handleEscape = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape' || event.defaultPrevented || menuOpen.current || isImeComposingEvent(event)) return;
+            onClose();
+        };
+        document.addEventListener('keydown', handleEscape);
+        return () => document.removeEventListener('keydown', handleEscape);
+    }, [ownerActive, previewImage, onClose]);
+
+    const imageHint = t('helper.attachmentHint', { limit: IMAGE_LIMIT, size: USER_IMAGE_ATTACHMENT_MAX_BYTES / 1024 / 1024 });
+    return (
+        <>
+            <OverlayBackdrop portal onClose={onClose} className="z-[180] px-4">
+                <div
+                    role="dialog"
+                    aria-modal="true"
+                    aria-label={t('helper.title')}
+                    inert={!!previewImage}
+                    className={`glass-panel max-h-[90dvh] w-full max-w-[630px] overflow-y-auto overscroll-contain px-5 ${isDragging ? 'ring-2 ring-[var(--accent)]' : ''}`}
+                    {...(isSending ? {} : dragHandlers)}
+                    onKeyDown={event => {
+                        if (event.key !== 'Tab' || menuOpen.current || previewImage) return;
+                        const controls = event.currentTarget.querySelectorAll<HTMLElement>('button:enabled:not([inert] *), textarea:not([inert] *)');
+                        const first = controls[0];
+                        const last = controls[controls.length - 1];
+                        if (event.target === (event.shiftKey ? first : last)) {
+                            event.preventDefault();
+                            (event.shiftKey ? last : first)?.focus();
+                        }
+                    }}
+                >
+                    <header className="flex items-center gap-1 pt-4">
+                        <h2 className="mr-auto flex items-center gap-2 text-base font-semibold text-[var(--ink)]">
+                            <HelperIcon className="size-5 text-[var(--accent)]" />
+                            {t('helper.title')}
+                        </h2>
+                        <Tip label={t('helper.history')}>
+                            <button type="button" aria-label={t('helper.history')} className={iconButton} onClick={onHistory} disabled={isSending}>
+                                <HistoryIcon className="size-4" />
                             </button>
                         </Tip>
-                    </div>
-
-                    <div className="flex items-center gap-1">
-                        <HelperModelPicker
-                            runtimeSelection={runtimeSelection}
-                            providers={providers}
-                            apiKeys={apiKeys}
-                            verifyStatus={providerVerifyStatus}
-                            value={picked}
-                            placement="top-end"
-                            onChange={onModelChange}
+                        <Tip label={t('helper.collapse')} shortcut="Esc">
+                            <button type="button" aria-label={t('helper.collapse')} onClick={onClose} className={iconButton}>
+                                <CloseIcon className="size-4" />
+                            </button>
+                        </Tip>
+                    </header>
+                    <div className="py-4" inert={isSending}>
+                        <textarea
+                            ref={input}
+                            value={text}
+                            onChange={event => onTextChange(event.target.value)}
+                            {...keyHandlers}
+                            onPaste={pasteHandler}
+                            aria-label={t('helper.ask')}
+                            placeholder={t('helper.placeholder')}
+                            rows={4}
+                            className="block w-full resize-none overflow-y-auto border-0 bg-transparent text-base text-[var(--ink)] caret-[var(--accent-warm)] placeholder:text-[var(--ink-muted)] focus:outline-none"
                         />
-                        <Tip label={submitTip.label} shortcut={submitTip.shortcut} position="top" align="end">
+                        {images.length > 0 && (
+                            <div className="mt-3 flex flex-wrap gap-3">
+                                {images.map((image, index) => (
+                                    <div key={image.id} className="relative">
+                                        <button type="button" onClick={() => setPreview(image.id)} className="block rounded-md">
+                                            <img src={image.preview} alt={image.file.name || t('helper.attachmentAlt')} className="size-16 rounded-md object-cover" />
+                                        </button>
+                                        <button
+                                            type="button"
+                                            aria-label={t('helper.removeImage', { index: index + 1 })}
+                                            onClick={() => removeAt(image.id)}
+                                            className="absolute -top-1.5 -right-1.5 flex size-5 items-center justify-center rounded-full bg-[var(--ink)]/70 text-[var(--paper)] hover:bg-[var(--ink)]"
+                                        >
+                                            <CloseIcon className="size-3" />
+                                        </button>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    <div className="flex items-center gap-2 border-t border-[var(--line-subtle)] py-3">
+                        <input
+                            ref={fileInput}
+                            type="file"
+                            accept={ALLOWED_IMAGE_MIME_TYPES.join(',')}
+                            multiple
+                            hidden
+                            onChange={event => {
+                                addFiles(Array.from(event.target.files ?? []));
+                                event.target.value = '';
+                            }}
+                        />
+                        <Tip label={t('helper.addImage')} shortcut={imageHint}>
+                            <button type="button" aria-label={t('helper.addImage')} className={iconButton} onClick={() => fileInput.current?.click()} disabled={isSending}>
+                                <AttachIcon className="size-4.5" />
+                            </button>
+                        </Tip>
+                        <div className="mr-auto flex min-w-0 flex-wrap items-center gap-1 [&>button]:max-w-full" inert={isSending}>
+                            <HelperModelPicker
+                                {...picker}
+                                placement="top-start"
+                                onOpenChange={open => { menuOpen.current = open; }}
+                                onNavigateToProviders={onClose}
+                                onNavigateToRuntimeSettings={onClose}
+                            />
+                        </div>
+                        <Tip label={submitTip} shortcut={canSend ? shortcut : undefined} position="top" align="end">
                             <button
                                 type="button"
-                                onClick={handleSend}
                                 disabled={!canSend}
-                                className="flex items-center gap-1.5 rounded-full bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
+                                onClick={onSend}
+                                className="flex items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3.5 py-1.5 text-sm font-medium whitespace-nowrap text-[var(--button-primary-text)] hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-not-allowed disabled:opacity-50"
                             >
-                                {isSending ? (
-                                    <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                    <SendIcon className="h-3.5 w-3.5" />
-                                )}
+                                {isSending ? <LoaderIcon className="size-3.5 animate-spin" /> : <SendIcon className="size-3.5" />}
                                 {t('helper.send')}
                             </button>
                         </Tip>
                     </div>
                 </div>
-            </div>
-        </div>
+            </OverlayBackdrop>
+            {ownerActive && previewImage && (
+                <ImagePreview src={previewImage.preview} name={previewImage.file.name} onClose={() => setPreview(undefined)} />
+            )}
+        </>
     );
 }

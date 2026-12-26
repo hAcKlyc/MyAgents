@@ -65,16 +65,15 @@ it.each(['feedback', 'settings'])('retains the draft and sends the chosen provid
         <OverlayOwnerActiveContext.Provider value={active}><ImagePreviewProvider><Helper /></ImagePreviewProvider></OverlayOwnerActiveContext.Provider>
     );
     const view = render(tree(true));
+    if (surface === 'settings') await user.click(screen.getByText(i18n.t('settings:helper.ask')));
     const input = screen.getByRole('textbox');
     await user.type(input, 'draft');
-    if (surface === 'feedback') {
-        expect(input.closest('[data-overlay-backdrop]')?.parentElement).toBe(document.body);
-        view.rerender(tree(false));
-        fireEvent.keyDown(document, { key: 'Escape' });
-        expect(close).not.toHaveBeenCalled();
-        view.rerender(tree(true));
-        expect(input).toHaveValue('draft');
-    }
+    expect(input.closest('[data-overlay-backdrop]')?.parentElement).toBe(document.body);
+    view.rerender(tree(false));
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(close).not.toHaveBeenCalled();
+    view.rerender(tree(true));
+    expect(screen.getByRole('textbox')).toHaveValue('draft');
     const trigger = screen.getByRole('button', { name: 'Shared' });
     await user.click(trigger);
     await user.click(screen.getByRole('button', { name: 'Second' }));
@@ -117,6 +116,7 @@ it.each(['feedback', 'settings'])('switches runtime and sends the managed native
             : <SettingsHelperInbox {...props} />;
     }
     render(<ImagePreviewProvider><Helper /></ImagePreviewProvider>);
+    if (surface === 'settings') await user.click(screen.getByText(i18n.t('settings:helper.ask')));
     const input = screen.getByRole('textbox');
     await user.type(input, 'managed default');
     await user.click(screen.getByTitle('Runtime: MyAgents (Claude Agent SDK)'));

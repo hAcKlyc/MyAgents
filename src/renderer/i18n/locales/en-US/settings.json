@@ -74,19 +74,26 @@
   "sidebar": {
     "title": "Settings",
     "logsTitle": "View Rust logs",
+    "groups": {
+      "models": "Models & Services",
+      "preferences": "App Preferences",
+      "integrations": "Integrations",
+      "more": "More"
+    },
     "nav": {
       "providers": "Model Providers",
       "skills": "Skills",
       "plugins": "Plugins",
       "tools": "Tools",
       "bots": "Channel",
+      "channels": "Channels",
       "floatingBall": "Desktop Pet",
       "usageStats": "Usage",
       "general": "General",
       "proxy": "Network Proxy",
       "externalCli": "External Calls",
       "shortcuts": "Shortcuts",
-      "about": "About",
+      "about": "About & Help",
       "developer": "Developer"
     }
   },
@@ -1276,6 +1283,8 @@
       "sensitive": "Sensitive"
     },
     "botRegistry": {
+      "connectedWorkspaces": "Agent workspaces with connected bots",
+      "openAgentSettings": "Open Agent settings for {{name}}",
       "title": "Channel",
       "description": "Connect these platforms as Agent Channels, so AI Agents can interact through instant messaging.",
       "installedWithVersion": "v{{version}}",
@@ -2245,7 +2254,18 @@
   "helper": {
     "title": "AI Helper",
     "history": "History",
-    "placeholder": "Tell the AI Helper what you want: configure models, add MCP, troubleshoot issues, send feedback, or attach a web link or screenshot. The helper can handle it for you.",
+    "intro": "Configure models, add MCP, or troubleshoot issues",
+    "ask": "Ask",
+    "askLabel": "Ask the AI Helper",
+    "resume": "Continue editing",
+    "resumeLabel": "Continue editing the AI Helper draft",
+    "draft": "Draft · {{content}}",
+    "draftImages": "Images ({{count}})",
+    "dropImages": "Drop to add images",
+    "placeholder": "What can I help you with?",
+    "attachmentHint": "Up to {{limit}} images, {{size}} MB each",
+    "removeImage": "Remove image {{index}}",
+    "collapse": "Collapse",
     "emptyTip": "Enter what you want or attach an image",
     "configureModelTip": "Configure a model first",
     "send": "Send",

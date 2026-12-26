@@ -74,19 +74,26 @@
   "sidebar": {
     "title": "设置",
     "logsTitle": "查看 Rust 日志",
+    "groups": {
+      "models": "模型与服务",
+      "preferences": "应用偏好",
+      "integrations": "连接与集成",
+      "more": "更多"
+    },
     "nav": {
       "providers": "模型供应商",
       "skills": "技能 Skills",
       "plugins": "插件 Plugins",
       "tools": "工具箱",
       "bots": "聊天机器人 Bot",
+      "channels": "消息渠道",
       "floatingBall": "桌面宠物",
       "usageStats": "使用统计",
       "general": "通用设置",
       "proxy": "网络代理",
       "externalCli": "外部调用",
       "shortcuts": "快捷键",
-      "about": "关于",
+      "about": "关于与帮助",
       "developer": "开发者"
     }
   },
@@ -1276,6 +1283,8 @@
       "sensitive": "敏感"
     },
     "botRegistry": {
+      "connectedWorkspaces": "已连接聊天机器人的 Agent工作区",
+      "openAgentSettings": "打开 {{name}} 的 Agent 设置",
       "title": "聊天机器人 Bot",
       "description": "以下平台可作为 Agent 的聊天渠道接入，让 AI Agent 通过即时通讯与你互动",
       "installedWithVersion": "v{{version}}",
@@ -2245,7 +2254,18 @@
   "helper": {
     "title": "AI 小助理",
     "history": "历史",
-    "placeholder": "告诉 AI 小助理想做什么，配模型、加 MCP、查问题、吐槽反馈，提出你的要求，附上网页链接或截图，小助理都能帮你直接搞定！",
+    "intro": "配模型、添加 MCP 或排查问题",
+    "ask": "提问",
+    "askLabel": "向 AI 小助理提问",
+    "resume": "继续编辑",
+    "resumeLabel": "继续编辑小助理草稿",
+    "draft": "草稿 · {{content}}",
+    "draftImages": "{{count}} 张图片",
+    "dropImages": "松开添加图片",
+    "placeholder": "我能帮你做什么？",
+    "attachmentHint": "最多 {{limit}} 张，每张 {{size}} MB 以内",
+    "removeImage": "移除图片 {{index}}",
+    "collapse": "收起",
     "emptyTip": "请输入想做的事或附上图片",
     "configureModelTip": "请先配置模型",
     "send": "发送",

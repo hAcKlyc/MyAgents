@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../shared/config-types';
 import { CUSTOM_EVENTS } from '../shared/constants';
 import { MAX_TABS } from '@/types/tab';
+import { dispatchHelperRequest } from '@/utils/dispatchHelperRequest';
 import { getSessions, type SessionMetadata } from '@/api/sessionClient';
 import type { InitialMessage } from '@/features/chat/tabContract';
 import { ensureSelfAwarenessWorkspace } from '@/config/configService';
@@ -3630,6 +3631,23 @@ describe('App helper launch', () => {
     );
     expect(mocks.ensureSessionSidecar).not.toHaveBeenCalled();
   });
+
+  it.each(['success', 'tab limit', 'workspace unavailable', 'startup failure'])(
+    'reports the new Settings helper Session launch result once (%s)',
+    async outcome => {
+      const onLaunchResult = vi.fn();
+      if (outcome === 'workspace unavailable') mocks.selfAwarenessProject = null;
+      if (outcome === 'startup failure') mocks.ensureSessionSidecar.mockRejectedValueOnce(new Error('startup failed'));
+      render(<App />);
+      if (outcome === 'tab limit') {
+        for (let i = 1; i < MAX_TABS; i++) act(() => latestTabbarProps().onNewTab());
+      }
+      await act(async () => {
+        dispatchHelperRequest({ description: 'Help', appVersion: 'test', assistantEntry: 'settings', onLaunchResult });
+      });
+      expect(onLaunchResult).toHaveBeenCalledExactlyOnceWith(outcome === 'success');
+    },
+  );
 
   it('commits the helper tab before launching so the active tab is renderable', async () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});

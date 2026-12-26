@@ -4503,6 +4503,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         scenario = 'support',
       } = event.detail;
       const helperLaunchStartedAt = nowForSpaceMetric();
+      let launched = false;
       try {
         // Existing helper Sessions use the same new/jump/revive owner as every
         // other history surface. The canonical path applies the tab limit only
@@ -4631,7 +4632,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
         if (!openTabNow(newTab)) return;
 
         try {
-          const launched = await handleLaunchProject(
+          launched = await handleLaunchProject(
             project,
             initialMessage,
             scenario === 'space_tool_install'
@@ -4685,6 +4686,10 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
           toastRef.current?.error(t('space.tools.helperLaunchFailed'));
         }
         console.error('[App] Failed to launch bug report:', err);
+      } finally {
+        if (event.detail.scenario === 'support' && assistantEntry === 'settings' && !resumeSessionId) {
+          event.detail.onLaunchResult?.(launched);
+        }
       }
     };
     const listener = ((e: Event) => {
