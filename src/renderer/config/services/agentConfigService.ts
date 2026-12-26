@@ -29,7 +29,7 @@ import {
   patchProjectInIntent,
   type ProjectAgentReconciliation,
   reconcileProjectAgentMode,
-  saveProjects,
+  openProjectsForUpdate,
 } from './projectService';
 import { withAgentConfigIntentLock, withProjectsLock } from './configStore';
 import { getAllMcpServersFromConfig } from './mcpService';
@@ -346,77 +346,43 @@ export async function reconcilePersistedAgentWorkspaceIdentitiesLocked(
   options: PersistedAgentWorkspaceIdentityOptions = {},
 ): Promise<PersistedAgentWorkspaceIdentityResult> {
   return withProjectsLock(async () => {
-    const projects = await loadProjects();
-    const initialConfig = await loadAppConfig();
-    const projectResolution = reconcileAgentWorkspaceIdentities(projects, initialConfig.agents ?? [], {
-      buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
-        agentId: requestedAgentId,
-        defaultPermissionMode: initialConfig.defaultPermissionMode,
-        agentDefaults: options.agentDefaultsByProjectId?.get(project.id),
-      }),
-    });
-    if (projectResolution.relinkedProjectIds.length > 0) {
-      try {
-        await saveProjects(projectResolution.projects, { notification: 'deferred' });
-      } catch (error) {
-        if (projectResolution.createdAgentIds.length > 0) throw error;
-        console.warn(
-          '[agentConfigService] Project identity repair deferred; using resolved in-memory links:',
-          error,
-        );
-        const created = new Set<string>();
-        return {
-          config: initialConfig,
-          projects: projectResolution.projects,
-          changed: false,
-          repairDeferred: true,
-          createdAgents: projectResolution.agents.filter(agent => created.has(agent.id)),
-          agentProjections: projectResolution.agentProjections,
-          diagnostics: projectResolution.diagnostics,
-        };
-      }
-    }
-
-    if (projectResolution.createdAgentIds.length === 0) {
-      if (projectResolution.relinkedProjectIds.length > 0) {
-        notifyConfigChanged('reconcilePersistedAgentWorkspaceIdentities');
-      }
-      return {
-        config: initialConfig,
-        projects: projectResolution.projects,
-        changed: projectResolution.relinkedProjectIds.length > 0,
-        repairDeferred: false,
-        createdAgents: [],
-        agentProjections: projectResolution.agentProjections,
-        diagnostics: projectResolution.diagnostics,
-      };
-    }
-
-    let resolution: ReturnType<typeof reconcileAgentWorkspaceIdentities<Project, AgentConfig>> | undefined;
-    const config = await atomicModifyConfig(current => {
-      resolution = reconcileAgentWorkspaceIdentities(projectResolution.projects, current.agents ?? [], {
+    const { projects, saveProjects } = await openProjectsForUpdate();
+    // Lock order: agent intent → projects → config. Use the same authoritative
+    // config for legacy path matching and Agent creation, even for link-only repairs.
+    let result!: PersistedAgentWorkspaceIdentityResult;
+    await atomicModifyConfig(async current => {
+      const resolution = reconcileAgentWorkspaceIdentities(projects, current.agents ?? [], {
         buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
           agentId: requestedAgentId,
           defaultPermissionMode: current.defaultPermissionMode,
           agentDefaults: options.agentDefaultsByProjectId?.get(project.id),
         }),
       });
-      return resolution.createdAgentIds.length > 0 ? { ...current, agents: resolution.agents } : current;
+      const created = new Set(resolution.createdAgentIds);
+      let repairDeferred = false;
+      if (resolution.relinkedProjectIds.length > 0) {
+        try {
+          // Persist Project.agentId first so a failed Agent write can retry the same id.
+          await saveProjects(resolution.projects, { notification: 'deferred' });
+        } catch (error) {
+          if (created.size > 0) throw error;
+          console.warn('[agentConfigService] Project identity repair deferred; using resolved in-memory links:', error);
+          repairDeferred = true;
+        }
+      }
+      result = {
+        config: created.size > 0 ? { ...current, agents: resolution.agents } : current,
+        projects: resolution.projects,
+        changed: resolution.changed && !repairDeferred,
+        repairDeferred,
+        createdAgents: resolution.agents.filter(agent => created.has(agent.id)),
+        agentProjections: resolution.agentProjections,
+        diagnostics: resolution.diagnostics,
+      };
+      return result.config;
     }, { notification: 'deferred' });
-
-    if (!resolution) throw new Error('Agent identity reconciliation did not produce a result.');
-    const changed = projectResolution.relinkedProjectIds.length > 0 || resolution.createdAgentIds.length > 0;
-    if (changed) notifyConfigChanged('reconcilePersistedAgentWorkspaceIdentities');
-    const created = new Set(resolution.createdAgentIds);
-    return {
-      config,
-      projects: resolution.projects,
-      changed,
-      repairDeferred: false,
-      createdAgents: resolution.agents.filter(agent => created.has(agent.id)),
-      agentProjections: resolution.agentProjections,
-      diagnostics: resolution.diagnostics,
-    };
+    if (result.changed) notifyConfigChanged('reconcilePersistedAgentWorkspaceIdentities');
+    return result;
   });
 }
 

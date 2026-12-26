@@ -13,9 +13,10 @@ const state = vi.hoisted(() => ({
 
 vi.mock('./appConfigService', () => ({
   loadAppConfig: vi.fn(async () => state.config),
-  atomicModifyConfig: vi.fn(async (modify: (config: AppConfig) => AppConfig) => {
+  atomicModifyConfig: vi.fn(async (modify: (config: AppConfig) => AppConfig | Promise<AppConfig>) => {
+    const next = await modify(state.config);
+    if (next === state.config) return next;
     state.events.push('config');
-    const next = modify(state.config);
     if (state.failConfigOnce) {
       state.failConfigOnce = false;
       throw new Error('config write interrupted');
@@ -29,13 +30,16 @@ vi.mock('./appConfigService', () => ({
 vi.mock('./projectService', () => ({
   reconcileProjectAgentMode: vi.fn(async () => { state.events.push('reconcile-mode'); }),
   loadProjects: vi.fn(async () => state.projects),
-  saveProjects: vi.fn(async (projects: Project[]) => {
-    state.events.push('projects');
-    if (state.failProjectsOnce) {
-      state.failProjectsOnce = false;
-      throw new Error('projects write interrupted');
-    }
-    state.projects = projects;
+  openProjectsForUpdate: async () => ({
+    projects: state.projects,
+    saveProjects: async (projects: Project[]) => {
+      state.events.push('projects');
+      if (state.failProjectsOnce) {
+        state.failProjectsOnce = false;
+        throw new Error('projects write interrupted');
+      }
+      state.projects = projects;
+    },
   }),
 }));
 
@@ -142,5 +146,6 @@ describe('Renderer Project-first Agent reconciliation', () => {
     expect(state.config.agents?.map(agent => agent.id)).toEqual([persistedAgentId]);
     expect(first.projects[0].agentId).toBe(persistedAgentId);
     expect(second.projects[0].agentId).toBe(persistedAgentId);
+    expect(state.events).toEqual(['projects', 'config']);
   });
 });

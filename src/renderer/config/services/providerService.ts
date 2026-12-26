@@ -154,11 +154,13 @@ export async function loadCustomProviders({ persistRepairs = true } = {}): Promi
     }
 }
 
-export async function getAllProviders(config?: AppConfig, options?: { persistRepairs?: boolean }): Promise<Provider[]> {
-    const effectiveConfig = config ?? await loadAppConfig();
-    const customProviders = isBrowserDevMode() ? [] : await loadCustomProviders(options);
+function providerCatalog(config: AppConfig, customProviders: Provider[]): Provider[] {
     const availableProviders = [...PRESET_PROVIDERS, ...customProviders].filter(provider => !isRetiredProviderId(provider.id));
-    return withManagedCodexProviderCatalog(availableProviders, effectiveConfig);
+    return withManagedCodexProviderCatalog(availableProviders, config);
+}
+
+export async function getAllProviders(config?: AppConfig, options?: { persistRepairs?: boolean }): Promise<Provider[]> {
+    return providerCatalog(config ?? await loadAppConfig(), await loadCustomProviders(options));
 }
 
 export async function saveCustomProvider(provider: Provider): Promise<void> {
@@ -281,16 +283,14 @@ export async function deleteProviderVerifyStatus(providerId: string): Promise<vo
 // ============= Available Providers Cache =============
 
 export async function rebuildAndPersistAvailableProviders(): Promise<void> {
-    try {
-        const config = await loadAppConfig();
-        const allProviders = await getAllProviders(config);
-        const apiKeys = config.providerApiKeys ?? {};
-        const verifyStatus = config.providerVerifyStatus ?? {};
-
+    // Read the individual provider files before taking the config lock. Derive
+    // availability from the same config revision that will receive the result.
+    const customProviders = await loadCustomProviders();
+    await atomicModifyConfig(config => {
         const mergedProviders = applyManagedCodexProviderReadiness(
             applyProviderEnablementAndOrder(
                 mergePresetCustomModels(
-                    allProviders,
+                    providerCatalog(config, customProviders),
                     config.presetCustomModels,
                     config.presetRemovedModels as Record<string, string[]> | undefined,
                 ),
@@ -298,17 +298,14 @@ export async function rebuildAndPersistAvailableProviders(): Promise<void> {
             ),
             config,
         );
-        const json = buildAvailableProvidersJson({
+        const availableProvidersJson = buildAvailableProvidersJson({
             providers: mergedProviders,
-            apiKeys,
-            verifyStatus,
+            apiKeys: config.providerApiKeys ?? {},
+            verifyStatus: config.providerVerifyStatus ?? {},
             primaryModels: config.providerPrimaryModels,
         });
-        await atomicModifyConfig(c => ({ ...c, availableProvidersJson: json }));
-    } catch (err) {
-        console.warn('[configService] Failed to rebuild availableProvidersJson:', err);
-        throw err;
-    }
+        return { ...config, availableProvidersJson };
+    });
 }
 
 // ===== Provider Availability (shared logic — used by Chat, Launcher, SimpleChatInput, etc.) =====

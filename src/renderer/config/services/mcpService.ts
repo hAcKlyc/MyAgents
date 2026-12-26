@@ -3,7 +3,7 @@ import type { AppConfig, McpServerDefinition } from '../types';
 import { PRESET_MCP_SERVERS } from '../types';
 import { withProjectsLock } from './configStore';
 import { loadAppConfig, atomicModifyConfig } from './appConfigService';
-import { loadProjects, saveProjects } from './projectService';
+import { loadProjects, openProjectsForUpdate } from './projectService';
 import { apiPostJson } from '@/api/apiFetch';
 import { applyMcpServerConfigAdditions } from '../../../shared/mcpConfig';
 import {
@@ -202,7 +202,7 @@ export async function getMcpServerArgs(serverId: string): Promise<string[] | und
 
 export async function updateProjectMcpServers(projectId: string, enabledServerIds: string[]): Promise<void> {
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
+        const { projects, saveProjects } = await openProjectsForUpdate();
         const index = projects.findIndex(p => p.id === projectId);
         if (index >= 0) {
             projects[index] = { ...projects[index], mcpEnabledServers: enabledServerIds };

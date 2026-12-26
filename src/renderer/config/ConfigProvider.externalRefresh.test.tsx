@@ -72,7 +72,7 @@ vi.mock('./services/projectService', async importOriginal => ({
   projectCatalogChanged: (await importOriginal<typeof import('./services/projectService')>()).projectCatalogChanged,
   ensureBundledWorkspace: mocks.ensureBundledWorkspace,
   loadProjects: mocks.loadProjects,
-  saveProjects: vi.fn(async () => {}),
+  openProjectsForUpdate: async () => ({ projects: await mocks.loadProjects(), saveProjects: vi.fn() }),
   addProject: vi.fn(),
   updateProject: vi.fn(),
   patchProject: vi.fn(),

@@ -24,11 +24,14 @@ vi.mock('./configStore', () => ({
   getConfigDir: async () => '/cfg',
   PROJECTS_FILE: 'projects.json',
   safeLoadJson: async () => structuredClone(state.projects),
-  safeWriteJson: async (_path: string, data: Project[]) => {
-    state.timeline.push('write-projects');
-    state.writes += 1;
-    state.projects = structuredClone(data);
-  },
+  loadJsonForUpdate: async () => ({
+    value: structuredClone(state.projects),
+    save: async (data: Project[]) => {
+      state.timeline.push('write-projects');
+      state.writes += 1;
+      state.projects = structuredClone(data);
+    },
+  }),
 }));
 
 vi.mock('./appConfigService', () => ({

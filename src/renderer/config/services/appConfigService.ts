@@ -16,7 +16,7 @@ import {
     getConfigDir,
     CONFIG_FILE,
     safeLoadJson,
-    safeWriteJson,
+    loadJsonForUpdate,
 } from './configStore';
 import {
     mockLoadConfig,
@@ -59,47 +59,20 @@ function omitPrivateConfigEnvelope(config: AppConfig): AppConfig {
 // to be off. Mirror the legacy value into the new field so opt-out is
 // preserved across the rename.
 //
-// Idempotent — a `_done` latch suppresses repeat runs after the first
-// successful save flushes both fields out of the loaded shape.
-let _osNotificationsMigrationDone = false;
-
+// Each disk read may still contain the legacy field until the next real write.
 export function migrateOsNotificationsField(config: AppConfig): AppConfig {
-    if (_osNotificationsMigrationDone) return config;
-    // Use a record cast so we can talk about the legacy field that the
-    // current AppConfig type no longer declares. Narrowing against the
-    // *required* `osNotifications` via `in` would narrow to `never` and
-    // break later property access; index-access on the record sidesteps it.
     const raw = config as unknown as Record<string, unknown>;
-    const legacy = raw['cronNotifications'];
-    const hasNew = 'osNotifications' in raw && typeof raw['osNotifications'] === 'boolean';
-    if (typeof legacy === 'boolean' && !hasNew) {
-        raw['osNotifications'] = legacy;
-        delete raw['cronNotifications'];
-        _osNotificationsMigrationDone = true;
-        // Cross-review (#0.2.29) — IN-MEMORY ONLY, do NOT fire-and-forget
-        // saveAppConfig here. This runs inside loadAppConfig, which
-        // atomicModifyConfig calls while holding withConfigLock; a queued save
-        // would land AFTER the modifier's write and clobber it with this
-        // pre-modifier snapshot. The disk heals on the next real config write
-        // (same strategy as the #301 normalizeStringifiedJsonFields below).
-        return config;
+    if (typeof raw.cronNotifications === 'boolean' && typeof raw.osNotifications !== 'boolean') {
+        raw.osNotifications = raw.cronNotifications;
     }
-    // Already had osNotifications (or no legacy field) — strip dead field
-    // if present so it can't drift back into the shape on next save.
-    if ('cronNotifications' in raw) {
-        delete raw['cronNotifications'];
-    }
-    _osNotificationsMigrationDone = true;
+    delete raw.cronNotifications;
     return config;
 }
 
 // ============= IM Bot Migration =============
 
-let _imBotMigrationDone = false;
-
 export function migrateImBotConfig(config: AppConfig): AppConfig {
-    if (config.imBotConfig && !config.imBotConfigs && !_imBotMigrationDone) {
-        _imBotMigrationDone = true;
+    if (config.imBotConfig && !config.imBotConfigs) {
         const legacy = config.imBotConfig;
         const migrated: ImBotConfig = {
             ...DEFAULT_IM_BOT_CONFIG,
@@ -138,23 +111,18 @@ export function migrateUiLanguageField(config: AppConfig): AppConfig {
     return config;
 }
 
-function normalizeLoadedConfig(config: AppConfig): AppConfig {
-    normalizeStringifiedJsonFields(config);
-    promoteAgentMcpJsonToGlobal(config);
-    return omitPrivateConfigEnvelope(normalizeDeveloperSettings(
-        normalizeThemeConfigRecord(config as unknown as Record<string, unknown>) as unknown as AppConfig,
-    ));
+function normalizeLoadedConfig(config: AppConfig, defaults?: AppConfig): AppConfig {
+    const normalized = omitPrivateConfigEnvelope({ ...defaults, ...normalizeThemeConfigRecord(config) });
+    normalizeStringifiedJsonFields(normalized);
+    promoteAgentMcpJsonToGlobal(normalized);
+    return normalizeDeveloperSettings(normalized);
 }
 
 export async function ensureManagedCodexProviderDevGateDefault(): Promise<void> {
     if (isBrowserDevMode()) {
-        let latest: Partial<AppConfig> = {};
-        try {
-            const stored = localStorage.getItem('myagents:config');
-            latest = stored ? JSON.parse(stored) as Partial<AppConfig> : {};
-        } catch {
-            latest = {};
-        }
+        const stored = localStorage.getItem('myagents:config');
+        const latest = stored === null ? {} : JSON.parse(stored);
+        if (!isValidAppConfig(latest)) throw new Error('Invalid stored configuration');
         if (Object.prototype.hasOwnProperty.call(latest, 'managedCodexProviderDevGate')) {
             return;
         }
@@ -167,15 +135,13 @@ export async function ensureManagedCodexProviderDevGateDefault(): Promise<void> 
     }
 
     await withConfigLock(async () => {
-        await ensureConfigDir();
-        const dir = await getConfigDir();
-        const configPath = await join(dir, CONFIG_FILE);
-        const latest = await safeLoadJson<Partial<AppConfig>>(configPath, isValidAppConfig) ?? {};
+        const { value, save } = await loadJsonForUpdate<Partial<AppConfig>>(CONFIG_FILE, isValidAppConfig);
+        const latest = value ?? {};
         if (Object.prototype.hasOwnProperty.call(latest, 'managedCodexProviderDevGate')) {
             return;
         }
         const normalized = normalizeThemeConfigRecord(latest);
-        await safeWriteJson(configPath, {
+        await save({
             ...normalized,
             managedCodexProviderDevGate: true,
         });
@@ -184,82 +150,27 @@ export async function ensureManagedCodexProviderDevGateDefault(): Promise<void> 
 
 // ============= Load / Save =============
 
-export async function loadAppConfig(): Promise<AppConfig> {
-    const dynamicDefault: AppConfig = {
-        ...DEFAULT_CONFIG,
-        showDevTools: isDebugMode(),
-    };
-
-    if (isBrowserDevMode()) {
-        console.log('[configService] Browser mode: loading from localStorage');
-        const loaded = mockLoadConfig();
-        if (Object.keys(loaded).length > 0) {
-            migrateUiLanguageField(loaded);
-        }
-        const migrated = normalizeThemeConfigRecord(
-            loaded as unknown as Record<string, unknown>,
-        ) as unknown as AppConfig;
-        return normalizeLoadedConfig({ ...dynamicDefault, ...migrated });
-    }
-
-    try {
-        await ensureConfigDir();
-        const dir = await getConfigDir();
-        const configPath = await join(dir, CONFIG_FILE);
-
-        const loaded = await safeLoadJson<AppConfig>(configPath, isValidAppConfig);
-        if (loaded) {
-            migrateUiLanguageField(loaded);
-            // Run the cronNotifications migration BEFORE the dynamicDefault
-            // merge — once the default supplies `osNotifications: true`, the
-            // legacy field is masked and we can no longer distinguish "user
-            // had cron on" from "user had cron off".
-            const migrated = migrateOsNotificationsField(
-                normalizeThemeConfigRecord(
-                    loaded as unknown as Record<string, unknown>,
-                ) as unknown as AppConfig,
-            );
-            // Heal agent config load-boundary drift before any consumer sees it:
-            // - issue #301: `providerEnvJson`/`mcpServersJson` persisted as raw
-            //   objects instead of stringified JSON;
-            // - issue #398: selected custom MCP definitions stranded only in
-            //   `agents[].mcpServersJson`, missing from global `mcpServers`.
-            // Done before the dynamicDefault merge (agents live in `loaded`).
-            //
-            // Deliberately IN-MEMORY ONLY — we do NOT persist here. A
-            // fire-and-forget `saveAppConfig` from `loadAppConfig` races with
-            // `atomicModifyConfig` (which calls `loadAppConfig` while holding
-            // `withConfigLock`): the queued save would land after the modifier's
-            // write and clobber it. The disk heals opportunistically on the next
-            // real config write (its `before` snapshot is taken post-normalize),
-            // and the independent Rust reader normalizes the same way at boot.
-            normalizeStringifiedJsonFields(migrated);
-            promoteAgentMcpJsonToGlobal(migrated);
-            const merged = normalizeDeveloperSettings({ ...dynamicDefault, ...migrated });
-            return migrateImBotConfig(merged);
-        }
-        return normalizeLoadedConfig(dynamicDefault);
-    } catch (error) {
-        console.error('[configService] Failed to load app config:', error);
-        return normalizeLoadedConfig(dynamicDefault);
-    }
+// Migrations must run on the disk fields before defaults mask legacy values.
+function projectAppConfig(raw: AppConfig | null): AppConfig {
+    const defaults = { ...DEFAULT_CONFIG, showDevTools: isDebugMode() };
+    if (!raw) return normalizeLoadedConfig(defaults);
+    const migrated = migrateOsNotificationsField(migrateUiLanguageField({ ...raw }));
+    return migrateImBotConfig(normalizeLoadedConfig(migrated, defaults));
 }
 
-export async function saveAppConfig(config: AppConfig): Promise<void> {
+export async function loadAppConfig(): Promise<AppConfig> {
     if (isBrowserDevMode()) {
-        normalizeStringifiedJsonFields(config);
-        mockSaveConfig(config);
-        return;
+        const loaded = mockLoadConfig();
+        return projectAppConfig(Object.keys(loaded).length ? loaded : null);
     }
-
-    return withConfigLock(async () => {
-        try {
-            await _writeAppConfigLocked(config);
-        } catch (error) {
-            console.error('[configService] Failed to save app config:', error);
-            throw error;
-        }
-    });
+    try {
+        await ensureConfigDir();
+        const path = await join(await getConfigDir(), CONFIG_FILE);
+        return projectAppConfig(await safeLoadJson(path, isValidAppConfig));
+    } catch (error) {
+        console.error('[configService] Failed to load app config:', error);
+        return projectAppConfig(null);
+    }
 }
 
 export { CONFIG_CHANGED_EVENT, notifyConfigChanged, type ConfigChangeNotification } from './configEvents';
@@ -292,45 +203,26 @@ export async function atomicModifyConfig(
         return modified;
     }
     const result = await withConfigLock(async () => {
-        const latest = await loadAppConfig();
+        const { value, save } = await loadJsonForUpdate(CONFIG_FILE, isValidAppConfig);
+        const latest = projectAppConfig(value);
         const before = JSON.stringify(latest);
         const modified = await modifier(latest);
         normalizeStringifiedJsonFields(modified);
         if (JSON.stringify(modified) === before) {
             return { config: modified, changed: false };
         }
-        await _writeAppConfigLocked(modified);
+        // Preserve Rust-owned fields from the same locked read, outside the modifier.
+        const envelope = (value as (AppConfig & Record<string, unknown>) | null)?.[PRIVATE_EXTERNAL_CLI_CONFIG_KEY];
+        await save({
+            ...normalizeLoadedConfig(modified),
+            ...(envelope === undefined ? {} : { [PRIVATE_EXTERNAL_CLI_CONFIG_KEY]: envelope }),
+        });
         return { config: modified, changed: true };
     });
     if (result.changed && options.notification === 'immediate') {
         notifyConfigChanged('atomicModifyConfig');
     }
     return result.config;
-}
-
-/**
- * Internal: write config to disk without acquiring withConfigLock.
- * MUST only be called from within a withConfigLock block.
- */
-async function _writeAppConfigLocked(config: AppConfig): Promise<void> {
-    const normalized = normalizeLoadedConfig(config);
-    if (isBrowserDevMode()) {
-        mockSaveConfig(normalized);
-        return;
-    }
-    await ensureConfigDir();
-    const dir = await getConfigDir();
-    const configPath = await join(dir, CONFIG_FILE);
-    const latest = await safeLoadJson<AppConfig>(configPath, isValidAppConfig);
-    const privateEnvelope = latest
-        ? (latest as AppConfig & Record<string, unknown>)[PRIVATE_EXTERNAL_CLI_CONFIG_KEY]
-        : undefined;
-    await safeWriteJson(configPath, {
-        ...normalized,
-        ...(privateEnvelope === undefined
-            ? {}
-            : { [PRIVATE_EXTERNAL_CLI_CONFIG_KEY]: privateEnvelope }),
-    });
 }
 
 // ============= Self-Awareness Workspace (Bug Report) =============

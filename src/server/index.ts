@@ -1,3 +1,4 @@
+import { readHeartbeatChecklist } from './utils/heartbeat-checklist';
 import { bindSessionCredential } from './utils/cli-credential';
 import { createMemoryUpdateDispatchGuard } from './session-engine/memory-update-admission';
 import { hasRecentSessionActivity } from './session-core/session-activity-policy';
@@ -11149,31 +11150,7 @@ async function main() {
           // The actual checklist lives in HEARTBEAT.md, not in config.
           // If the file body is empty/missing AND no system events → skip AI call.
           const heartbeatMdPath = join(currentAgentDir, 'HEARTBEAT.md');
-          let heartbeatMdContent = '';
-          try {
-            const rawContent = readFileSync(heartbeatMdPath, 'utf-8');
-            // Strip YAML frontmatter — only the body is used as prompt
-            heartbeatMdContent = stripYamlFrontmatter(rawContent);
-          } catch {
-            // File doesn't exist — create with descriptive frontmatter
-            try {
-              const defaultHeartbeat = `---
-description: >
-  心跳清单 — Agent 按心跳间隔定时苏醒时会读取本文件的正文部分作为指令执行。
-  正文为空时心跳会直接跳过，不请求 AI（节省 token）。
-  你可以在正文中写入需要 Agent 定期检查的任务、监控项或提醒事项。
----
-`;
-              writeFileSync(heartbeatMdPath, defaultHeartbeat, 'utf-8');
-              console.log(
-                `[im/heartbeat] Created HEARTBEAT.md with frontmatter at ${heartbeatMdPath}`,
-              );
-            } catch (writeErr) {
-              console.warn(
-                `[im/heartbeat] Failed to create HEARTBEAT.md: ${writeErr}`,
-              );
-            }
-          }
+          const heartbeatMdContent = stripYamlFrontmatter(readHeartbeatChecklist(heartbeatMdPath));
 
           // Drain pending system events from the in-memory queue. This is the
           // legacy transport buffer for non-cron events; cron events used to flow

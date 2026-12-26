@@ -54,7 +54,7 @@ import {
     ensureBundledWorkspace,
     loadProjects,
     projectCatalogChanged,
-    saveProjects,
+    openProjectsForUpdate,
     addProject as addProjectService,
     updateProject as updateProjectService,
     patchProject as patchProjectService,
@@ -500,7 +500,8 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         let loadedConfig!: AppConfig;
         let loadedProjects!: Project[];
         await withAgentConfigIntentLock(() => withProjectsLock(async () => {
-            loadedProjects = await loadProjects();
+            const { projects, saveProjects } = await openProjectsForUpdate();
+            loadedProjects = projects;
             loadedConfig = await atomicModifyConfig(async rawConfig => {
                 const projectsBefore = JSON.stringify(loadedProjects);
                 const configBefore = JSON.stringify({

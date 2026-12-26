@@ -19,7 +19,7 @@ import {
     getConfigDir,
     PROJECTS_FILE,
     safeLoadJson,
-    safeWriteJson,
+    loadJsonForUpdate,
 } from './configStore';
 import {
     mockLoadProjects,
@@ -104,35 +104,31 @@ export async function loadProjects(): Promise<Project[]> {
 
 /** Only catalog facts invalidate the App projection; opening/reordering a workspace
  * must not cause network traffic. IDs and lifecycle come from persisted Projects. */
-export function projectCatalogChanged(before: Project[], after: Project[]): boolean {
-    const projection = (projects: Project[]) => projects.map(project => ({
+function projectCatalog(projects: Project[]): string {
+    return JSON.stringify(projects.map(project => ({
         id: project.id, agentId: project.agentId, purpose: project.purpose ?? null, name: project.name, path: project.path, icon: project.icon ?? null,
         hidden: project.hidden === true, internal: project.internal === true,
         archived: isProjectArchived(project), exposureRevision: project.agentNetworkExposureRevision ?? 0,
-    })).sort((a, b) => a.id.localeCompare(b.id));
-    return JSON.stringify(projection(before)) !== JSON.stringify(projection(after));
+    })).sort((a, b) => a.id.localeCompare(b.id)));
 }
 
-export async function saveProjects(projects: Project[], options: { notification: ConfigChangeNotification } = { notification: 'immediate' }): Promise<void> {
-    normalizeProjectMcpSelections(projects);
-    const changed = options.notification === 'immediate' && projectCatalogChanged(await loadProjects(), projects);
-    if (isBrowserDevMode()) {
-        mockSaveProjects(projects);
-        if (changed) notifyConfigChanged('saveProjects');
-        return;
-    }
+export function projectCatalogChanged(before: Project[], after: Project[]): boolean {
+    return projectCatalog(before) !== projectCatalog(after);
+}
 
-    try {
-        await ensureConfigDir();
-        const dir = await getConfigDir();
-        const projectsPath = await join(dir, PROJECTS_FILE);
-        await safeWriteJson(projectsPath, projects);
-        console.log('[configService] Projects saved successfully');
-        if (changed) notifyConfigChanged('saveProjects');
-    } catch (error) {
-        console.error('[configService] Failed to save projects:', error);
-        throw error;
+/** Open within withProjectsLock. Snapshot the catalog before callers mutate the list. */
+export async function openProjectsForUpdate() {
+    const file = isBrowserDevMode()
+        ? { value: mockLoadProjects(), save: mockSaveProjects }
+        : await loadJsonForUpdate(PROJECTS_FILE, isValidProjectsArray);
+    const projects = sortProjectsByLastOpened(file.value ?? []);
+    const before = projectCatalog(projects);
+    async function saveProjects(next: Project[], options: { notification: ConfigChangeNotification } = { notification: 'immediate' }) {
+        normalizeProjectMcpSelections(next);
+        await file.save(next);
+        if (options.notification === 'immediate' && before !== projectCatalog(next)) notifyConfigChanged('saveProjects');
     }
+    return { projects, saveProjects };
 }
 
 export async function addProject(
@@ -152,7 +148,7 @@ export async function addProject(
     }
 
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
+        const { projects, saveProjects } = await openProjectsForUpdate();
         let savedPath = path;
         if (options.onExisting === 'reject') {
             const selected = findBlockingProject(projects, path);
@@ -283,7 +279,7 @@ async function writeProjectChange(
     purposeIntent = false,
 ): Promise<ProjectChange> {
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
+        const { projects, saveProjects } = await openProjectsForUpdate();
         const index = projects.findIndex(p => p.id === projectId);
         if (index < 0) return { project: null };
         const previous = projects[index];
@@ -340,7 +336,7 @@ export async function archiveProject(
     options: { archivedAtIso?: string; agentEnabledBeforeArchive?: boolean } = {},
 ): Promise<Project | null> {
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
+        const { projects, saveProjects } = await openProjectsForUpdate();
         const result = applyProjectArchiveIntent(projects, projectId, {
             archivedAtIso: options.archivedAtIso,
             agentEnabledBeforeArchive: options.agentEnabledBeforeArchive,
@@ -353,7 +349,7 @@ export async function archiveProject(
 
 export async function unarchiveProject(projectId: string): Promise<Project | null> {
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
+        const { projects, saveProjects } = await openProjectsForUpdate();
         const result = applyProjectUnarchiveIntent(projects, projectId);
         if (!result) return null;
         await saveProjects(result.projects);
@@ -380,7 +376,8 @@ export function applySystemPresetHideIntent(
  * from missing preset registration. Ordinary Agent removal goes through Admin API. */
 export async function hideSystemPresetProject(projectId: string): Promise<Project | null> {
     const hidden = await withProjectsLock(async () => {
-        const result = applySystemPresetHideIntent(await loadProjects(), projectId);
+        const { projects, saveProjects } = await openProjectsForUpdate();
+        const result = applySystemPresetHideIntent(projects, projectId);
         if (!result) return null;
         await saveProjects(result.projects);
         return result.project;
@@ -391,7 +388,7 @@ export async function hideSystemPresetProject(projectId: string): Promise<Projec
 
 export async function touchProject(projectId: string): Promise<Project | null> {
     return withProjectsLock(async () => {
-        const projects = await loadProjects();
+        const { projects, saveProjects } = await openProjectsForUpdate();
         const index = projects.findIndex((p) => p.id === projectId);
         if (index < 0) {
             console.warn('[configService] touchProject: project not found:', projectId);
