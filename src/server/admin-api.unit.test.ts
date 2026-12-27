@@ -5849,7 +5849,7 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
         expect.objectContaining({ agentId: teamId, purpose: 'team-ai', templateSource: 'builtin' }),
       );
       const teamConfig = JSON.parse(readFileSync(join(safeHome, '.myagents', 'config.json'), 'utf8')) as Record<string, unknown>;
-      expect(teamConfig.teamAiPanelEnabled).toBe(true);
+      expect(teamConfig).not.toHaveProperty('teamAiPanelEnabled');
       expect(teamConfig.agents).toContainEqual(expect.objectContaining({
         id: teamId,
         teamHeartbeatIndependent: true,

@@ -25,7 +25,7 @@ vi.mock('react-i18next', () => ({
 }));
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
-    config: { agents: [{ id: 'agent', enabled: true, channels: [] }], teamAiEnabled: true },
+    config: { agents: [{ id: 'agent', enabled: true, channels: [] }] },
     projects: [{ id: 'project', path: '/work', agentId: 'agent', isAgent: true, purpose: mocked.purpose, archivedAt: mocked.archivedAt }],
     patchProject: mocked.patchProject,
     refreshConfig: mocked.refresh,

@@ -203,14 +203,16 @@ describe("Settings image-understanding enable flow", () => {
     expect(screen.queryByText(i18n.t("settings:toolbox.toasts.mcpDisabled"))).toBeNull();
   });
 
-  it("ignores the old CLI registry flag in Lab and Tools while keeping official tools", async () => {
-    Object.assign(settingsMocks.config, { cliToolRegistryEnabled: true });
-    const lab = render(
+  it("ignores retired Team AI and CLI switches in About and Tools", async () => {
+    Object.assign(settingsMocks.config, { cliToolRegistryEnabled: true, teamAiPanelEnabled: false });
+    const about = render(
       <ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>,
     );
-    expect(await screen.findByText("实验室")).toBeVisible();
+    expect(await screen.findByText(i18n.t("settings:about.developerLabel"))).toBeVisible();
+    expect(screen.queryByText("实验室")).toBeNull();
+    expect(screen.queryByRole("switch", { name: "Team AI 面板" })).toBeNull();
     expect(screen.queryByText(/CLI 工具注册表|about\.cliRegistryTitle/)).toBeNull();
-    lab.unmount();
+    about.unmount();
 
     renderSettings();
     expect(getImageToolSwitch()).toBeVisible();

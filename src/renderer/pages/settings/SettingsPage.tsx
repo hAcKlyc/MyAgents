@@ -5923,28 +5923,6 @@ function SettingsPage({
               </div>
 
               <section className="settings-group">
-                <h3 className="settings-group-title">{tSettings('about.labTitle')}</h3>
-                <div className="settings-surface">
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <p className="settings-label">{tSettings('about.teamAiPanelTitle')}</p>
-                      <p className="settings-hint">{tSettings('about.teamAiPanelDescription')}</p>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-label={tSettings('about.teamAiPanelTitle')}
-                      aria-checked={config.teamAiPanelEnabled === true}
-                      onClick={() => updateConfig({ teamAiPanelEnabled: config.teamAiPanelEnabled !== true })}
-                      className="settings-toggle"
-                    >
-                      <span />
-                    </button>
-                  </div>
-                </div>
-              </section>
-
-              <section className="settings-group">
                 <h3 className="settings-group-title">{tSettings('about.helpGroup')}</h3>
                 <div className="settings-surface">
                   <div className="settings-row">

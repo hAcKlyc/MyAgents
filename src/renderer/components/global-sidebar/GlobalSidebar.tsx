@@ -220,7 +220,7 @@ interface GlobalSidebarProps {
   onCreateTask: () => void;
   onOpenSpace: () => void;
   onOpenAgentNetwork?: () => void;
-  onOpenTeamAi?: () => void;
+  onOpenTeamAi: () => void;
   newAgentPurpose?: Project['purpose'];
   onTeamAiCreated?: (project: Project) => void;
   onOpenAppRoute?: (route: AppRoute) => Promise<boolean> | boolean;
@@ -1289,7 +1289,7 @@ export default memo(function GlobalSidebar({
     records: { label: t('tabs.records'), icon: <NoteIcon className="size-4" />, active: activeView === 'records' || activeView === 'record', open: () => onOpenRecords?.() },
     space: { label: t('globalSidebar.team'), icon: <TeamIcon className="size-4" />, active: activeView === 'space', available: teamSpaceAvailable, open: onOpenSpace },
     bot: { label: t('sidebar.nav.bots', { ns: 'settings' }), icon: <MessageIcon className="size-4" />, open: () => onOpenSettings('agent') },
-    teamai: { label: t('tabs.teamAi'), icon: <TeamAiIcon className="size-4" />, active: activeView === 'teamai', available: config.teamAiPanelEnabled === true && !!onOpenTeamAi, open: () => onOpenTeamAi?.() },
+    teamai: { label: t('tabs.teamAi'), icon: <TeamAiIcon className="size-4" />, active: activeView === 'teamai', open: onOpenTeamAi },
     more: { label: t('globalSidebar.more'), icon: <MoreIcon className="size-4" />, open: () => setDraft(normalizeNavOrder(preference.navOrder)) },
   };
   const order = (draft ?? normalizeNavOrder(preference.navOrder)).filter(id => items[id].available !== false);

@@ -12,7 +12,7 @@ vi.mock('@/components/WorkspaceConfigPanel', async () => {
 });
 
 const mocks = vi.hoisted(() => ({
-  config: { teamAiPanelEnabled: false, defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; teamPrimary?: boolean; primarySessionId?: string}> },
+  config: { teamAiPanelEnabled: undefined as boolean | undefined, defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; teamPrimary?: boolean; primarySessionId?: string}> },
   createdPurpose: undefined as 'team-ai' | undefined,
   archive: vi.fn(),
   unarchive: vi.fn(),
@@ -223,6 +223,7 @@ function sidebar(overrides: Partial<SidebarProps> = {}) {
       onOpenTaskCenter={vi.fn()}
       onCreateTask={vi.fn()}
       onOpenSpace={vi.fn()}
+      onOpenTeamAi={vi.fn()}
       onOpenCapabilities={vi.fn()}
       onOpenSettings={vi.fn()}
       onOpenBugReport={vi.fn()}
@@ -254,7 +255,7 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.deleteSession.mockResolvedValue({ deleted: true });
     mocks.updateSession.mockReset();
     mocks.config.defaultWorkspacePath = null;
-    mocks.config.teamAiPanelEnabled = false;
+    mocks.config.teamAiPanelEnabled = undefined;
     mocks.createdPurpose = undefined;
     mocks.config.agents = [];
     mocks.configError = null;
@@ -717,21 +718,27 @@ describe('GlobalSidebar rail flyout', () => {
     expect(onTeamAiCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'project-1', purpose: 'team-ai' }));
   });
 
-  it('lets users hide the sidebar entry again without removing the team', async () => {
+  it.each([undefined, false, true])('opens Team AI from More without an existing team (legacy flag=%s)', async legacy => {
     vi.useRealTimers();
-    mocks.projects.push({ id: 'Team', agentId: 'Team', name: 'Team', path: '/work/Team', purpose: 'team-ai' });
-    mocks.config.teamAiPanelEnabled = true;
+    mocks.config.teamAiPanelEnabled = legacy;
     const onOpenTeamAi = vi.fn();
-    const view = renderSidebar({ onOpenTeamAi });
+    renderSidebar({ onOpenTeamAi });
+    expect(screen.queryByRole('button', { name: 'Team AI' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '更多' }));
-    const shortcut = await screen.findByRole('menuitem', { name: 'Team AI' });
-    fireEvent.click(shortcut);
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Team AI' }));
     expect(onOpenTeamAi).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Team AI pinned when upgrading from a hidden shortcut', () => {
+    mocks.forcedRail = false;
     mocks.config.teamAiPanelEnabled = false;
-    view.rerender(sidebar({ onOpenTeamAi }));
-    fireEvent.click(screen.getByRole('button', { name: '更多' }));
-    expect(screen.queryByRole('menuitem', { name: 'Team AI' })).toBeNull();
-    expect(mocks.removeProject).not.toHaveBeenCalled();
+    window.localStorage.setItem(GLOBAL_SIDEBAR_PREFERENCE_KEY, JSON.stringify({
+      version: 1, preferredMode: 'expanded', hasSeededDefaultExpansion: true, navOrder: ['teamai', 'more'],
+    }));
+    const onOpenTeamAi = vi.fn();
+    renderSidebar({ onOpenTeamAi });
+    fireEvent.click(screen.getByRole('button', { name: 'Team AI' }));
+    expect(onOpenTeamAi).toHaveBeenCalledOnce();
   });
 
   it('flashes the workspace created from the New Agent panel', () => {
@@ -2723,7 +2730,7 @@ describe('Agent network and Space navigation', () => {
     expect(onOpenSpace).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('menu')).not.toBeInTheDocument();
   });
-  it('exposes AgentNet in primary navigation and keeps Space and the Bot shortcut in the hover menu', async () => {
+  it('exposes AgentNet in primary navigation and keeps Space, Bot and Team AI in the hover menu', async () => {
     const onOpenAgentNetwork = vi.fn();
     const networkTab: Tab = { id: 'network-tab', view: 'agentnetwork', title: 'AgentNet' };
     const view = renderSidebar({ onOpenAgentNetwork, activeTab: networkTab });
@@ -2738,7 +2745,7 @@ describe('Agent network and Space navigation', () => {
     expect(onOpenAgentNetwork).toHaveBeenCalledOnce();
     fireEvent.pointerEnter(screen.getByRole('button', { name: String(i18n.t('app:globalSidebar.more')) }));
     expect(await screen.findByRole('menuitem', { name: String(i18n.t('app:globalSidebar.team')) })).toBeVisible();
-    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['记录', String(i18n.t('app:globalSidebar.team')), '聊天机器人 Bot', '自定义侧栏']);
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['记录', String(i18n.t('app:globalSidebar.team')), '聊天机器人 Bot', 'Team AI', '自定义侧栏']);
     expect(screen.queryByRole('menuitem', { name: String(i18n.t('app:tabs.agentNetwork')) })).not.toBeInTheDocument();
     fireEvent.click(more);
     expect(more).toHaveAttribute('aria-expanded', 'true');

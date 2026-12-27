@@ -196,8 +196,7 @@
       "capEvolveDescription": "自动维护项目记忆、群聊上下文与 6 轴设定，越用越懂团队边界",
       "capMethodsTitle": "内置团队工作法",
       "capMethodsDescription": "自带冷启动自检、业务调研交付与 Heartbeat 持续跟进能力",
-      "hint": "创建后将打开 Team AI 并显示侧栏入口。可在「Agent 设置」调整记忆与心跳。",
-      "shortcutFailed": "工作区已创建。侧栏入口未能保存，可在「设置 → 关于与帮助 → 实验室」开启 Team AI 面板。"
+      "hint": "创建后将打开 Team AI。可在「Agent 设置」调整记忆与心跳。"
     },
     "template": {
       "detailTitle": "模板 · {{name}}",

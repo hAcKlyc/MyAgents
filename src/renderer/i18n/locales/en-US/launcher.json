@@ -196,8 +196,7 @@
       "capEvolveDescription": "Maintains project memory, channel context, and 6 orthogonal rules as you collaborate",
       "capMethodsTitle": "Team workflow built in",
       "capMethodsDescription": "Guided onboarding, evidence-based delivery, and continuous Heartbeat follow-ups",
-      "hint": "Opens Team AI and shows its sidebar shortcut. Adjust memory and heartbeat in Agent settings.",
-      "shortcutFailed": "Workspace created. To show the sidebar shortcut, turn on the Team AI panel in Settings → About & Help → Lab."
+      "hint": "Team AI opens after creation. Adjust memory and heartbeat in Agent settings."
     },
     "template": {
       "detailTitle": "Template · {{name}}",

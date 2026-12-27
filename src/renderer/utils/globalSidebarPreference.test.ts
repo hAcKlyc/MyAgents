@@ -27,7 +27,7 @@ describe('globalSidebarPreference', () => {
   it('moves the divider or records without losing disabled features or pinning an extra item', () => {
     const order = normalizeNavOrder(undefined);
     expect(order).toEqual(DEFAULT_NAV_ORDER);
-    const visible = order.filter(id => id !== 'teamai' && id !== 'space');
+    const visible = order.filter(id => id !== 'space');
     const moved = moveNavItem(order, visible, 3, 4);
     expect(moved.slice(3, 5)).toEqual(['records', 'more']);
     expect(moved.indexOf('space')).toBe(order.indexOf('space'));
