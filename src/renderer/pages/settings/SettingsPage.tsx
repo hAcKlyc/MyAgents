@@ -19,6 +19,7 @@ import {
   ImageIcon,
   KeyIcon,
   LinkIcon,
+  LogOutIcon,
   LoaderIcon,
   PlusIcon,
   RefreshIcon,
@@ -70,6 +71,7 @@ import WorkspaceConfigPanel from '@/components/WorkspaceConfigPanel';
 import AgentIdentityConflicts from '@/components/AgentSettings/AgentIdentityConflicts';
 import ModelManagementPanel from '@/components/ModelManagementPanel';
 import GrokSubscriptionProvider from '@/components/GrokSubscriptionProvider';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import SubscriptionProviderCardContent from '@/components/SubscriptionProviderCardContent';
 import { discoverGrokModels } from '@/config/services/grokSubscriptionService';
 import UsageStatsPanel from '@/components/UsageStatsPanel';
@@ -1010,6 +1012,7 @@ function SettingsPage({
   const [subscriptionStatus, setSubscriptionStatus] =
     useState<SubscriptionStatus | null>(null);
   const [subscriptionVerifying, setSubscriptionVerifying] = useState(false);
+  const [subscriptionLogout, setSubscriptionLogout] = useState<'confirm' | 'pending' | null>(null);
   const [subscriptionLoginDialogOpen, setSubscriptionLoginDialogOpen] =
     useState(false);
   const [subscriptionLoginState, setSubscriptionLoginState] =
@@ -2554,6 +2557,14 @@ function SettingsPage({
   providerVerifyStatusRef.current = providerVerifyStatus;
   const saveProviderVerifyStatusRef = useRef(saveProviderVerifyStatus);
   saveProviderVerifyStatusRef.current = saveProviderVerifyStatus;
+  // A local write failure must never reclassify a completed provider request.
+  const cacheVerification = useCallback(async (...args: Parameters<typeof saveProviderVerifyStatus>) => {
+    try {
+      await saveProviderVerifyStatusRef.current(...args);
+    } catch {
+      toastRef.current.error(tSettingsRef.current('general.saveFailedRetry'));
+    }
+  }, []);
 
   // Check subscription status on mount (with retry for sidecar startup)
   // Uses cached verification result if valid and not expired (30 days)
@@ -2628,6 +2639,7 @@ function SettingsPage({
           '/api/subscription/verify',
           {},
         );
+        if (!isMounted) return;
         const newStatus = result.success ? 'valid' : 'invalid';
         const subCategory: ProviderVerifyErrorCategory | null = result.success
           ? null
@@ -2648,7 +2660,7 @@ function SettingsPage({
         });
 
         if (result.success) {
-          await saveProviderVerifyStatusRef.current(
+          await cacheVerification(
             SUBSCRIPTION_PROVIDER_ID,
             'valid',
             currentEmail,
@@ -2720,7 +2732,7 @@ function SettingsPage({
             console.log(
               `[Settings] Subscription check retry ${retryCount}/${maxRetries}...`,
             );
-            setTimeout(checkSubscription, retryDelay);
+            timer = setTimeout(checkSubscription, retryDelay);
           } else {
             console.error('[Settings] Failed to check subscription:', err);
             setSubscriptionStatus({ available: false });
@@ -2729,12 +2741,29 @@ function SettingsPage({
     };
 
     // Initial delay to let sidecar start
-    const timer = setTimeout(checkSubscription, 500);
+    let timer = setTimeout(checkSubscription, 500);
     return () => {
       isMounted = false;
       clearTimeout(timer);
     };
-  }, [mode]); // Only the Settings Tab owns provider verification; refs handle latest values
+  }, [mode, cacheVerification]); // Only the Settings Tab owns provider verification; refs handle latest values
+
+  const logoutClaude = async () => {
+    if (subscriptionLogout !== 'confirm') return;
+    setSubscriptionLogout('pending');
+    const result = await apiPostJson<{ success: boolean; cacheCleared: boolean }>(
+      '/api/subscription/logout', {},
+    ).catch(() => null);
+    setSubscriptionLogout(null);
+    if (!result?.success) {
+      toast.error(tSettings('providers.subscription.logoutFailed'));
+      return;
+    }
+    setSubscriptionStatus({ available: false });
+    setSubscriptionLoginState(EMPTY_SUBSCRIPTION_LOGIN_STATE);
+    if (!result.cacheCleared) toast.error(tSettings('providers.subscription.logoutCacheFailed'));
+    await refreshConfig();
+  };
 
   // Force re-verify subscription (called from UI button)
   const handleReVerifySubscription = useCallback(async () => {
@@ -2759,7 +2788,7 @@ function SettingsPage({
       const newStatus = result.success ? 'valid' : 'invalid';
 
       if (result.success) {
-        await saveProviderVerifyStatus(
+        await cacheVerification(
           SUBSCRIPTION_PROVIDER_ID,
           'valid',
           currentEmail,
@@ -2808,10 +2837,11 @@ function SettingsPage({
     } finally {
       setSubscriptionVerifying(false);
     }
-  }, [subscriptionStatus, saveProviderVerifyStatus, tSettings, toast]);
+  }, [subscriptionStatus, cacheVerification, tSettings, toast]);
 
   const refreshSubscriptionStatusAfterLogin =
     useCallback(async (): Promise<SubscriptionRefreshResult> => {
+      setSubscriptionVerifying(true);
       try {
         const status = await apiGetJson<SubscriptionStatus>(
           '/api/subscription/status',
@@ -2828,7 +2858,6 @@ function SettingsPage({
         }
 
         const currentEmail = status.info?.email;
-        setSubscriptionVerifying(true);
         setSubscriptionStatus((prev) =>
           prev
             ? { ...prev, verifyStatus: 'loading', verifyError: undefined }
@@ -2840,7 +2869,7 @@ function SettingsPage({
         );
         const nextStatus = result.success ? 'valid' : 'invalid';
         if (result.success) {
-          await saveProviderVerifyStatus(
+          await cacheVerification(
             SUBSCRIPTION_PROVIDER_ID,
             'valid',
             currentEmail,
@@ -2889,7 +2918,7 @@ function SettingsPage({
       } finally {
         setSubscriptionVerifying(false);
       }
-    }, [saveProviderVerifyStatus, tSettings]);
+    }, [cacheVerification, tSettings]);
   refreshSubscriptionStatusAfterLoginRef.current =
     refreshSubscriptionStatusAfterLogin;
 
@@ -2935,7 +2964,6 @@ function SettingsPage({
       );
       console.log('[verifyProvider] baseUrl:', provider.config.baseUrl);
       console.log('[verifyProvider] model:', provider.primaryModel);
-      console.log('[verifyProvider] apiKey:', apiKey.slice(0, 10) + '...');
 
       setVerifyLoading((prev) => ({ ...prev, [provider.id]: true }));
       setVerifyError((prev) => {
@@ -2969,7 +2997,8 @@ function SettingsPage({
             error_category: networkResult.kind === 'timeout' ? 'timeout' : 'network',
             trigger,
           });
-          await saveProviderVerifyStatus(provider.id, 'invalid');
+          await cacheVerification(provider.id, 'invalid');
+          if (verifyGenRef.current[provider.id] !== gen) return;
           const detailParts = [
             `stage=${networkResult.stage}`,
             `kind=${networkResult.kind}`,
@@ -3032,7 +3061,7 @@ function SettingsPage({
             error_category: null,
             trigger,
           });
-          await saveProviderVerifyStatus(provider.id, 'valid');
+          await cacheVerification(provider.id, 'valid');
         } else {
           track('provider_verify_result', {
             provider_id: analyticsProviderId,
@@ -3042,7 +3071,8 @@ function SettingsPage({
             trigger,
           });
           if (shouldInvalidateProviderAfterVerification(result)) {
-            await saveProviderVerifyStatus(provider.id, 'invalid');
+            await cacheVerification(provider.id, 'invalid');
+            if (verifyGenRef.current[provider.id] !== gen) return;
           }
           const errorMsg = result.error || tSettings('providers.verify.failed');
           setVerifyError((prev) => ({
@@ -3069,7 +3099,8 @@ function SettingsPage({
                 : 'unknown',
           trigger,
         });
-        await saveProviderVerifyStatus(provider.id, 'invalid');
+        await cacheVerification(provider.id, 'invalid');
+        if (verifyGenRef.current[provider.id] !== gen) return;
         const errorMsg =
           err instanceof Error
             ? err.message
@@ -3086,7 +3117,7 @@ function SettingsPage({
         }
       }
     },
-    [saveProviderVerifyStatus, tSettings],
+    [cacheVerification, tSettings],
   );
 
   // Auto-verify when API key changes (with debounce)
@@ -3935,7 +3966,7 @@ function SettingsPage({
     }, 1000); // 1s delay to avoid race conditions
 
     return () => clearTimeout(timer);
-  }, [mode]); // Only the Settings Tab owns provider verification; refs handle latest values
+  }, [mode, cacheVerification]); // Only the Settings Tab owns provider verification; refs handle latest values
 
   // Error detail popover ref (state is declared near verifyError)
   const errorDetailPopoverRef = useRef<HTMLDivElement>(null);
@@ -3965,6 +3996,8 @@ function SettingsPage({
       subscriptionLoginBusy ||
       subscriptionLoginState.status === 'starting' ||
       subscriptionLoginState.status === 'waiting';
+    const busy = isLoginActive || subscriptionVerifying || subscriptionStatus?.verifyStatus === 'loading'
+      || subscriptionLogout !== null;
     const isLoggedIn =
       subscriptionStatus?.available &&
       subscriptionStatus.verifyStatus === 'valid';
@@ -4026,8 +4059,20 @@ function SettingsPage({
             {subscriptionStatus?.available && (
               <button
                 type="button"
+                onClick={() => setSubscriptionLogout('confirm')}
+                disabled={busy || subscriptionLoginDialogOpen}
+                title={tSettings('providers.subscription.logoutTitle')}
+                className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:opacity-50"
+              >
+                <LogOutIcon className="h-3.5 w-3.5" />
+                {tSettings('providers.subscription.logout')}
+              </button>
+            )}
+            {subscriptionStatus?.available && (
+              <button
+                type="button"
                 onClick={handleReVerifySubscription}
-                disabled={subscriptionVerifying || isLoginActive}
+                disabled={busy}
                 className="rounded-lg p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:cursor-wait disabled:opacity-50"
                 title={tSettings('providers.reverify')}
               >
@@ -4039,7 +4084,7 @@ function SettingsPage({
             {needsLogin && (
               <button
                 type="button"
-                disabled={isLoginActive || subscriptionVerifying}
+                disabled={busy}
                 onClick={() => void startSubscriptionLogin()}
                 className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-wait disabled:opacity-60"
               >
@@ -8606,6 +8651,18 @@ function SettingsPage({
       {renderManagedCodexDetailsDialog()}
       {renderManagedCodexLoginDialog()}
       {renderSubscriptionLoginDialog()}
+      {subscriptionLogout && (
+        <ConfirmDialog
+          title={tSettings('providers.subscription.logoutTitle')}
+          message={tSettings('providers.subscription.logoutMessage')}
+          confirmText={tSettings('providers.subscription.confirmLogout')}
+          confirmVariant="danger"
+          disableEnterShortcut
+          loading={subscriptionLogout === 'pending'}
+          onCancel={() => setSubscriptionLogout(null)}
+          onConfirm={() => void logoutClaude()}
+        />
+      )}
 
       {showProxyScopeDialog && (
         <ProxyScopeDialog

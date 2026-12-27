@@ -467,7 +467,13 @@
       "localCredential": "已检测到本地 OAuth 凭证",
       "loginInProgress": "Claude 账号登录中",
       "verifyFailed": "Claude 账号验证失败",
-      "notLoggedIn": "Claude 账号未登录"
+      "notLoggedIn": "Claude 账号未登录",
+      "logout": "退出",
+      "logoutTitle": "退出 Claude 登录？",
+      "logoutMessage": "确认后，MyAgents 会退出 Claude 账号。本机共用这份登录的 Claude Code 命令行（CLI）也会同时退出。\n\nClaude Code 还可能清除已保存的 MCP 服务器登录信息和插件密钥。对话记录会保留，继续使用订阅需重新登录。",
+      "confirmLogout": "确认退出",
+      "logoutFailed": "未能确认 Claude 已退出，请检查本机 Claude Code 的登录状态后重试。",
+      "logoutCacheFailed": "Claude 已退出，但 MyAgents 未能清除验证记录。请检查配置文件是否可写。"
     },
     "grok": {
       "description": "使用 Grok 订阅账户额度",
@@ -536,7 +542,7 @@
       "codexTitle": "登录 ChatGPT Codex",
       "codexDescription": "登录信息会保存到 MyAgents 管理的 Codex Runtime 环境中。",
       "claudeTitle": "登录 Claude",
-      "claudeDescription": "登录信息会保存到 Claude Code 的本机 OAuth 凭证中。",
+      "claudeDescription": "MyAgents 与本机默认配置的 Claude Code 共用登录。切换账号也会影响命令行。",
       "autoOpenBrowser": "自动打开浏览器",
       "codexAutoOpenDescription": "我们已经尝试打开浏览器完成 ChatGPT Codex 登录。如果浏览器没有自动打开，可以复制下面的地址，在浏览器中打开后继续登录。",
       "claudeAutoOpenDescription": "我们已经尝试打开浏览器完成 Claude 登录。如果浏览器没有自动打开，可以复制下面的地址，在浏览器中打开后继续登录。",

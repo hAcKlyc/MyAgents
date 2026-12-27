@@ -101,7 +101,12 @@ export default function TeamAi({
     saving?: boolean;
     error?: { action: 'join' | 'open'; text: string };
   }>();
-  const joiningProject = joining?.project;
+  // A purpose write may have committed before runtime reconciliation failed.
+  // Keep an exact retry available for that same, still-visible Agent.
+  const joiningProject = joining?.saving ? joining.project : visible.find(candidate =>
+    candidate.id === joining?.project?.id && candidate.agentId === joining.project.agentId
+      && (candidate.purpose === joining.project.purpose
+        || (joining.error?.action === 'join' && candidate.purpose === 'team-ai')));
   // Agent settings opens the whole settings panel; a Bot or "add Channel" opens only that Channel page.
   // One overlay at a time, so a Channel page can never stack over (and later reveal) the settings panel.
   const [overlay, setOverlay] = useState<
@@ -204,7 +209,7 @@ export default function TeamAi({
   const join = async (target: Project) => {
     setJoining({ project: target, saving: true });
     try {
-      await patchProject(target.id, { purpose: 'team-ai' });
+      await patchProject(target.id, { purpose: 'team-ai' }, { agentId: target.agentId, purpose: target.purpose });
       setJoining(undefined);
       selectProject(target.id);
     } catch (failure) {

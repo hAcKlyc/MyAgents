@@ -1344,6 +1344,29 @@ describe('myagents CLI Task Detector contracts', () => {
 });
 
 describe('myagents CLI Task dispatch output', () => {
+  it('distinguishes enablement, checks, AI retries and unknown timing in human output', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const task = { id: 'a', status: 'running', executionMode: 'recurring', nextExecutionAt: null };
+      const at = '2026-12-27T02:05:00.000Z';
+      printResult('task', 'run', { success: true, data: { task, receipt: {
+        outcome: 'enabled', next: { kind: 'check', eligibleAt: at }, configuration: { source: 'session' },
+      } } }, false);
+      printResult('task', 'get', { success: true, data: { ...task, receipt: { next: { kind: 'unknown' } } } }, false);
+      printResult('task', 'list', { success: true, data: [{ ...task, next: { kind: 'ai', eligibleAt: at } }] }, false);
+      const text = log.mock.calls.flat().join('\n');
+      expect(text).toContain('Task run: enabled');
+      expect(text).toMatch(/runtime:\s+\(session\)/);
+      expect(text).toMatch(/model:\s+\(session\)/);
+      expect(text).toContain(`check ${at}`);
+      expect(text).toContain(`ai ${at}`);
+      expect(text).toMatch(/next:\s+unknown/);
+      expect(text).not.toMatch(/dispatched|dispatch immediately|runtime:\s+builtin|next:\s+none/);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it.each(['run', 'rerun'])('hides only the internal %s attempt ordinal and preserves the semantic receipt', (action) => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
@@ -3200,6 +3223,10 @@ describe('Batch 2 CLI ergonomics: agent create/templates/set, model list spacing
       reasoningEffort: 'high',
     });
 
+    const imported = parseArgs(['agent', 'create', '--name', 'Test', '--template', 'timo', '--templateSource', 'user']);
+    expect(buildRequestBody('agent', 'create', [], imported.flags)).toMatchObject({
+      template: 'timo', templateSource: 'user',
+    });
     const parsedTemplates = parseArgs(['agent', 'templates', '--json']);
     expect(validateCliCommand(parsedTemplates.positional)).toBeUndefined();
     expect(validateInternalCliInvocation(parsedTemplates.positional, parsedTemplates.flags)).toBeUndefined();

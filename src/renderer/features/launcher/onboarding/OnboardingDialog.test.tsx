@@ -113,7 +113,11 @@ describe('first-run runtime selection', () => {
     expect(store.patch).not.toHaveBeenCalled();
     await user.click(screen.getByText('使用 Codex CLI 开始'));
     await waitFor(() => expect(store.close).toHaveBeenCalledOnce());
-    expect(store.patch).toHaveBeenCalledWith('business', { runtime: 'codex' });
+    expect(store.patch).toHaveBeenCalledWith('business', { runtime: 'codex' }, { matchesTarget: expect.any(Function) });
+    const { matchesTarget } = store.patch.mock.calls[0][2];
+    expect(matchesTarget(store.config, store.projects)).toBe(true);
+    expect(matchesTarget(store.config, [store.projects[0], { ...store.projects[1], purpose: 'team-ai' }])).toBe(false);
+    expect(matchesTarget({ ...store.config, defaultWorkspaceProjectId: 'mino' }, store.projects)).toBe(false);
     expect(store.open).not.toHaveBeenCalled();
   });
 
@@ -220,7 +224,7 @@ describe('first-run runtime selection', () => {
       await user.click(screen.getByLabelText('配置 API Key 或登录已有订阅账号'));
       await user.click(screen.getByText('打开模型供应商设置'));
       expect(await screen.findByRole('alert')).toHaveTextContent('无法打开设置');
-      expect(store.patch).toHaveBeenCalledWith('business', { runtime: 'builtin' });
+      expect(store.patch).toHaveBeenCalledWith('business', { runtime: 'builtin' }, { matchesTarget: expect.any(Function) });
       expect(store.close).not.toHaveBeenCalled();
       await user.click(screen.getByText('打开模型供应商设置'));
       await waitFor(() => expect(store.close).toHaveBeenCalledOnce());

@@ -574,12 +574,18 @@ async function matchesReasoningEffortSource(agent: AgentConfig, config: AppConfi
   return !!selection && selection.provider.id === source.providerId && selection.model === source.model;
 }
 
+interface AgentPatchOptions {
+  memoryAutoUpdateReconcileFailure?: 'defer' | 'throw';
+  matchesTarget?: (config: AppConfig, projects: Project[]) => boolean;
+}
+
 async function persistAgentConfigPatch(
   agentId: string,
   patch: AgentConfigMutation,
   notification: ConfigChangeNotification = 'immediate',
   modeIntent: 'edit' | 'restore' = 'edit',
   mcpServerToggle?: ProjectPatch['mcpServerToggle'],
+  matchesTarget?: AgentPatchOptions['matchesTarget'],
 ): Promise<AgentConfigDiskPatchResult> {
   if (patch.enabled === true) {
     const currentConfig = await loadAppConfig();
@@ -640,6 +646,7 @@ async function persistAgentConfigPatch(
     let agents = [...(nextConfig.agents || [])];
     const idx = agents.findIndex(a => a.id === agentId);
     if (idx < 0) return nextConfig;
+    if (matchesTarget && !matchesTarget(config, await loadProjects())) return config;
     const source = patch.reasoningEffortSource;
     const changesProductModel = 'model' in patch || 'providerId' in patch;
     if (source && !await matchesReasoningEffortSource(agents[idx], config, source)) return config;
@@ -760,7 +767,7 @@ interface AgentProjectIntentTarget {
 async function persistAgentProjectIntent(
   agentPatch: AgentConfigMutation,
   resolveTarget: () => Promise<AgentProjectIntentTarget | undefined>,
-  options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' },
+  options: AgentPatchOptions,
   notificationSource: 'patchAgentConfig' | 'patchAgentProjectConfig',
 ): Promise<AgentConfig | undefined> {
   let result: AgentConfigDiskPatchResult | undefined;
@@ -778,6 +785,7 @@ async function persistAgentProjectIntent(
         mirror ? 'deferred' : 'immediate',
         'edit',
         mcpServerToggle,
+        options.matchesTarget,
       );
       const { previous, updated, defaultIntegratedRuntime } = result;
       if (!updated) return;
@@ -851,7 +859,7 @@ async function persistAgentProjectIntent(
 export async function patchAgentConfig(
   agentId: string,
   patch: AgentConfigMutation,
-  options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
+  options: AgentPatchOptions = {},
 ): Promise<AgentConfig | undefined> {
   if (!touchesProjectMirroredAgentField(patch)) {
     return persistAgentProjectIntent(patch, async () => ({ agentId }), options, 'patchAgentConfig');

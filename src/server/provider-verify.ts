@@ -42,17 +42,15 @@ import {
 
 const CLAUDE_CODE_KEYCHAIN_SERVICE = 'Claude Code-credentials';
 
-function claudeCredentialsFilePath(): string {
-  return join(homedir(), '.claude', '.credentials.json');
-}
-
 function keychainAccount(): string | null {
   return process.env.USER || process.env.LOGNAME || basename(homedir()) || null;
 }
 
 function hasClaudeCodeOAuthCredentialsStored(): boolean {
-  if (existsSync(claudeCredentialsFilePath())) return true;
-  if (process.platform !== 'darwin') return false;
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  if (existsSync(join(configDir || join(homedir(), '.claude'), '.credentials.json'))) return true;
+  // The default Keychain item belongs only to the default Claude Code profile.
+  if (process.platform !== 'darwin' || configDir) return false;
 
   const account = keychainAccount();
   if (!account) return false;
@@ -657,7 +655,7 @@ export async function fetchSdkSupportedModels(): Promise<Array<{ value: string; 
  *      `claude auth login`" case where the JSON cache hasn't been seeded yet
  */
 export function checkAnthropicSubscription(): SubscriptionStatus {
-  const claudeJsonPath = join(homedir(), '.claude.json');
+  const claudeJsonPath = join(process.env.CLAUDE_CONFIG_DIR || homedir(), '.claude.json');
 
   if (existsSync(claudeJsonPath)) {
     try {

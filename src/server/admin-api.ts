@@ -1281,16 +1281,18 @@ export async function handleModelVerify(payload: {
   const verifyModel =
     payload.model ?? userPrimary ?? String(provider.primaryModel ?? '');
 
-  const persistVerified = async (): Promise<AdminResponse> => {
-    await atomicModifyConfig((c) =>
-      withAvailableProvidersProjection({
+  const persistVerified = async (stillSignedIn?: () => boolean): Promise<AdminResponse> => {
+    await atomicModifyConfig((c) => {
+      // A shared Claude logout can finish while the CLI verification is in flight.
+      if (stillSignedIn && !stillSignedIn()) throw new Error('Claude Code is no longer signed in.');
+      return withAvailableProvidersProjection({
         ...c,
         providerVerifyStatus: {
           ...(c.providerVerifyStatus ?? {}),
           [id]: { status: 'valid', verifiedAt: new Date().toISOString() },
         },
-      }),
-    );
+      });
+    });
     await notifyModelConfigChanged('verify', id);
     return {
       success: true,
@@ -1305,9 +1307,9 @@ export async function handleModelVerify(payload: {
       | undefined;
     if (provider.type === 'subscription') {
       if (subscriptionAuth?.kind === 'sdk-native') {
-        const { verifySubscription } = await import('./provider-verify');
+        const { checkAnthropicSubscription, verifySubscription } = await import('./provider-verify');
         const result = await verifySubscription(verifyModel || undefined);
-        if (result.success) return await persistVerified();
+        if (result.success) return await persistVerified(() => checkAnthropicSubscription().available);
         return {
           success: false,
           error: result.error ?? 'Subscription verification failed',
@@ -1644,7 +1646,8 @@ function listAvailableWorkspaceTemplatesWithPaths(): WorkspaceTemplateSummary[] 
     const canonRoot = realpathSync(templatesRoot);
     const raw = JSON.parse(readFileSync(templatesFile, 'utf8')) as unknown;
     const entries: WorkspaceTemplate[] = Array.isArray(raw) ? raw : [];
-    const seen = new Set(templates.map((t) => t.id));
+    // Built-in and imported templates have separate identities, as in the launcher.
+    const seen = new Set<string>();
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue;
       const id = typeof entry.id === 'string' ? entry.id.trim() : '';
@@ -1693,6 +1696,7 @@ export async function handleAgentCreate(payload: {
   workspacePath?: string;
   name?: string;
   template?: string;
+  templateSource?: 'builtin' | 'user';
   runtime?: string;
   providerId?: string;
   model?: string;
@@ -1730,10 +1734,22 @@ export async function handleAgentCreate(payload: {
 
   // Validate template lookup before touching disk.
   let matchedTemplate: WorkspaceTemplateSummary | undefined;
+  const source = payload.templateSource;
+  if (source !== undefined && (!templateId || (source !== 'builtin' && source !== 'user'))) {
+    return { success: false, code: 'ARGUMENT_INVALID', error: 'Use --templateSource builtin or user with --template <id>.' };
+  }
   if (templateId) {
-    matchedTemplate = listAvailableWorkspaceTemplatesWithPaths().find(
-      (candidate) => candidate.id === templateId,
+    const matches = listAvailableWorkspaceTemplatesWithPaths().filter(
+      (candidate) => candidate.id === templateId && (!source || candidate.source === source),
     );
+    if (matches.length > 1) {
+      return {
+        success: false,
+        code: 'TEMPLATE_AMBIGUOUS',
+        error: `Both a built-in and a user template have ID '${templateId}'. Specify --templateSource builtin or --templateSource user.`,
+      };
+    }
+    matchedTemplate = matches[0];
     if (!matchedTemplate) {
       return {
         success: false,
@@ -5510,6 +5526,7 @@ OPTIONS
   --workspacePath <abs>      Existing absolute directory to register (incompatible with --template)
   --template <templateId>    Initialize a new managed directory from a template (e.g. mino);
                              run 'myagents agent templates' to list available IDs
+  --templateSource <source>  Select builtin or user when template IDs overlap
   --runtime <runtime>        Optional initial runtime (builtin|dsh|claude-code|codex|antigravity)
   --providerId <id>          Optional initial provider for integrated runtimes
   --model <id>               Optional initial model

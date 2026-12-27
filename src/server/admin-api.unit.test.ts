@@ -31,6 +31,7 @@ const runtimeModelMocks = vi.hoisted(() => ({
 const providerVerifyMocks = vi.hoisted(() => ({
   verifyProviderViaSdk: vi.fn(async () => ({ success: true })),
   verifySubscription: vi.fn(async () => ({ success: true })),
+  checkAnthropicSubscription: vi.fn(() => ({ available: true })),
 }));
 
 const adminConfigBehavior = vi.hoisted(() => ({
@@ -121,6 +122,7 @@ vi.mock('./runtimes/codex-command-context', async (importOriginal) => ({
 vi.mock('./provider-verify', () => ({
   verifyProviderViaSdk: providerVerifyMocks.verifyProviderViaSdk,
   verifySubscription: providerVerifyMocks.verifySubscription,
+  checkAnthropicSubscription: providerVerifyMocks.checkAnthropicSubscription,
 }));
 
 vi.mock('./session-engine', () => ({
@@ -3404,6 +3406,15 @@ describe('admin-api model add', () => {
 });
 
 describe('admin-api model verify credential authority', () => {
+  it('does not publish a late CLI verification when Claude has logged out', async () => {
+    writeJson(join(scratch, '.myagents', 'config.json'), {});
+    const { handleModelVerify } = await import('./admin-api');
+    providerVerifyMocks.checkAnthropicSubscription.mockReturnValueOnce({ available: false });
+    const result = await handleModelVerify({ id: 'anthropic-sub' });
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('no longer signed in') });
+    expect(readConfig()).not.toHaveProperty('providerVerifyStatus.anthropic-sub');
+  });
+
   it('verifies sdk-native subscriptions without requiring an API key', async () => {
     writeJson(join(scratch, '.myagents', 'config.json'), {});
     const { handleModelVerify } = await import('./admin-api');
@@ -5636,6 +5647,23 @@ describe('Record details and deletion owner routing', () => {
 });
 
 describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show', () => {
+  it('requires a source for colliding IDs before materializing a workspace', async () => {
+    const path = join(scratch, '.myagents', 'templates', 'timo');
+    mkdirSync(path, { recursive: true });
+    writeJson(join(scratch, '.myagents', 'templates.json'), [{ id: 'timo', name: 'Imported', path }]);
+    const { handleAgentTemplates, handleAgentCreate } = await import('./admin-api');
+    const result = await handleAgentTemplates();
+    expect(result.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'timo', source: 'builtin' }),
+      expect.objectContaining({ id: 'timo', source: 'user' }),
+    ]));
+    const request = { name: 'test', template: 'timo' };
+    expect(await handleAgentCreate(request)).toMatchObject({ success: false, code: 'TEMPLATE_AMBIGUOUS' });
+    expect(await handleAgentCreate({ ...request, template: 'mino', templateSource: 'user' }))
+      .toMatchObject({ success: false, code: 'TEMPLATE_NOT_FOUND' });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
   it('lists built-in mino and safe user templates while ignoring templates outside ~/.myagents/templates', async () => {
     const templatesRoot = join(scratch, '.myagents', 'templates');
     const validTpl = join(templatesRoot, 'research-kit');
@@ -5848,6 +5876,20 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
         data: { created: true, purpose: 'team-ai' },
         error: expect.stringContaining('was created'),
       });
+
+      const imported = join(safeHome, '.myagents', 'templates', 'timo');
+      mkdirSync(imported, { recursive: true });
+      writeJson(join(safeHome, '.myagents', 'templates.json'), [{ id: 'timo', name: 'Personal', path: imported }]);
+      const personal = await handleAgentCreate({
+        name: 'Personal Template', template: 'timo', templateSource: 'user',
+      });
+      expect(personal.success, personal.error).toBe(true);
+      expect(personal.data).not.toMatchObject({ purpose: 'team-ai' });
+      expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
+        '/api/workspace/materialize-template', 'POST', expect.objectContaining({
+          sourcePath: imported, templateSource: 'user',
+        }),
+      );
 
       // Existing workspacePath with custom name/config succeeds once, then fails closed if re-run with overrides.
       const regFirst = await handleAgentCreate({

@@ -51,6 +51,7 @@ export default function BugReportOverlay({
 
     const {
         images,
+        reading,
         addFile,
         removeAt,
         isDragging,
@@ -64,7 +65,7 @@ export default function BugReportOverlay({
     const hasValidModel = native || !!picked.providerId && !!picked.model;
     const hasText = description.trim().length > 0;
     const hasContent = hasText || images.length > 0;
-    const canSubmit = hasContent && hasValidModel;
+    const canSubmit = hasContent && hasValidModel && !reading;
 
     // Focus textarea on mount
     useEffect(() => {

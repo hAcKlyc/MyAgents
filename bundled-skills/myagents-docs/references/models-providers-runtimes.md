@@ -24,6 +24,8 @@
 
 复用 Claude Code/Claude 官方订阅凭据体系，不是普通 API Key Provider。用户通过官方登录完成授权；验证要以真实模型请求为准。出现问题时不要要求用户粘贴 API Key。
 
+在「设置 → 模型供应商 → Claude（订阅）」点击「登录」可发起浏览器授权。默认情况下，MyAgents 与本机 Claude Code 命令行共用登录。登录过期时也可以点击「退出」。确认后两端会同时退出，Claude Code 还可能清除保存的 MCP 服务器登录信息和插件密钥。对话记录会保留。之后可在这里或通过 `claude auth login` 重新登录。
+
 ### Grok 订阅（`xai-sub`）
 
 用户通过 xAI OAuth 登录，MyAgents 管理安全刷新凭据。可由 Claude Agent SDK 的 Responses 兼容路径或支持该 Provider 的 DeepSeek Harness 执行，不是外部 Grok CLI Runtime。两种 Runtime 的认证失败恢复能力不完全相同，不能承诺同轮自动恢复。

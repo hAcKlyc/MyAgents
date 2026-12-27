@@ -247,7 +247,7 @@ export interface ConfigActionsValue {
     // Projects
     addProject: (path: string, options?: AddProjectOptions) => Promise<Project>;
     updateProject: (project: Project) => Promise<void>;
-    patchProject: (projectId: string, updates: Partial<Omit<Project, 'id'>>) => Promise<void>;
+    patchProject: (projectId: string, updates: Partial<Omit<Project, 'id'>>, expected?: Pick<Project, 'agentId' | 'purpose'>) => Promise<void>;
     removeProject: (projectId: string, expectedAgentId?: string) => Promise<void>;
     touchProject: (projectId: string) => Promise<void>;
     // Providers
@@ -1054,8 +1054,8 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         }
     }, [acceptLocalDiskWrite]);
 
-    const patchProject = useCallback(async (projectId: string, updates: Partial<Omit<Project, 'id'>>) => {
-        const updated = await patchProjectService(projectId, updates);
+    const patchProject = useCallback(async (projectId: string, updates: Partial<Omit<Project, 'id'>>, expected?: Pick<Project, 'agentId' | 'purpose'>) => {
+        const updated = await patchProjectService(projectId, updates, { notification: 'immediate', expected });
         if (updated) {
             if (acceptLocalDiskWrite()) {
                 setProjects((prev) => prev.map((p) => (p.id === projectId ? updated : p)));

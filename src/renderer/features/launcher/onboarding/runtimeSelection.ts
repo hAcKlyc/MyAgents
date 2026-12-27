@@ -69,7 +69,9 @@ export async function applyGuideChoice(expected: GuideWorkspace, choice: Choice)
   if (!current || !sameGuideWorkspace(expected, current)) return 'changed';
 
   if (current.runtime !== choice || current.managed) {
-    const saved = await patchAgentConfig(current.agentId, runtimeChoicePatch(choice));
+    const saved = await patchAgentConfig(current.agentId, runtimeChoicePatch(choice), {
+      matchesTarget: (latest, workspaces) => sameGuideWorkspace(expected, guideWorkspace(latest, workspaces)),
+    });
     if (!saved) return 'changed';
   }
   return 'saved';

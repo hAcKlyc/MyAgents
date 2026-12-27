@@ -138,6 +138,20 @@ describe('Agent/Project configuration intent ownership', () => {
     invokeMock.mockClear();
   });
 
+  it('checks the selected workspace inside the intent lock before writing a runtime choice', async () => {
+    const saved = await patchAgentConfig('agent-1', { runtime: 'codex' }, {
+      matchesTarget: (config, projects) => {
+        expect(state.events).toEqual(['intent:start', 'agent-disk']);
+        expect(config).toBe(state.config);
+        expect(projects).toEqual([state.project]);
+        return false;
+      },
+    });
+    expect(saved).toBeUndefined();
+    expect(state.events).toEqual(['intent:start', 'agent-disk', 'intent:end']);
+    expect(state.config.agents?.[0].runtime).toBeUndefined();
+  });
+
   it.each([
     { defaults: ['playwright', 'new-default'], enabled: true, expected: ['playwright', 'new-default', 'files'] },
     { defaults: ['myagents-browser', 'files'], enabled: false, expected: ['myagents-browser'] },

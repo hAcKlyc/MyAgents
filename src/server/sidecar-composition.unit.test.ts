@@ -42,6 +42,7 @@ describe('Sidecar production composition', () => {
     ['GET', '/health', 'common'],
     ['GET', '/refs/12345678', 'common'],
     ['POST', '/api/provider/verify', 'global'],
+    ['POST', '/api/subscription/logout', 'global'],
     ['POST', '/api/process/graceful-shutdown', 'global'],
     ['POST', '/api/browser/inspect', 'global'],
     ['POST', '/api/mcp/oauth/discover', 'global'],

@@ -131,7 +131,7 @@ myagents model verify <id> [--model <某个具体模型>]      # 真实请求，
 ```bash
 myagents agent list                                     # 发现本机和各活跃网络中可调用的 Agent
 myagents agent templates [--json]                       # 列出可用于 agent create --template 的工作区模板
-myagents agent create --name "<显示名>" [--template <id>] \
+myagents agent create --name "<显示名>" [--template <id> [--templateSource builtin|user]] \
   [--runtime X --providerId X --model X --reasoningEffort X --permissionMode X]
                                                         # 在 ~/.myagents/projects/<name> 创建空工作区或从模板物化，并注册为 Agent（重名直接报错）
 myagents agent create --workspacePath /absolute/path [--name "<显示名>"] \
@@ -159,7 +159,7 @@ myagents agent runtime-status                           # 看本机 Channel 运�
 
 **何时用：**
 - "我那个 Agent 现在啥配置" → `agent show <id>`，按 runtime 正确解析过 effective 值；`system-cli` 运行时的 Provider 显示为 `(managed by runtime)`
-- "帮我新建一个独立的 Agent 工作区" → `agent create --name "Code Reviewer"`（在 `~/.myagents/projects/` 下建空目录）；需要复用内置 Mino 等模板先 `agent templates` 再加 `--template mino`；目录冲突直接报错，不会静默改名，个人助理默认关闭。选择内置 `--template timo` 会直接创建 Team AI，启用独立主对话、心跳和团队记忆，可在 Team AI 面板管理
+- "帮我新建一个独立的 Agent 工作区" → `agent create --name "Code Reviewer"`（在 `~/.myagents/projects/` 下建空目录）；需要复用内置 Mino 等模板先 `agent templates` 再加 `--template mino`；内置和用户模板 ID 相同时，使用 `--templateSource builtin` 或 `--templateSource user` 指定来源。目录冲突直接报错，不会静默改名，个人助理默认关闭。选择内置 `--template timo` 会直接创建 Team AI，启用独立主对话、心跳和团队记忆，可在 Team AI 面板管理
 - "把这个本地目录注册成 Agent 工作区" → `agent create --workspacePath <绝对且已存在的目录>`（可一并传初始 `--runtime/--providerId/--model/--permissionMode`）；不自动 mkdir 任意路径，`--template` 不能与 `--workspacePath` 同用
 - "把 Agent X 的 model 改成 Y" → `agent set X --model Y` 或 `agent set X model '"Y"'`；跨 runtime/provider 联动切换时优先用多字段 flag 一次原子提交
 - "把 permissionMode 改成 plan" → `agent set X --permissionMode plan`

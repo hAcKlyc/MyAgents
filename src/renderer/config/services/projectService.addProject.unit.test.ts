@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { DEFAULT_CONFIG, type AppConfig, type Project } from '../types';
+import { teamMemorySettings } from '../../../shared/proactiveAgentPolicy';
 
 const state = vi.hoisted(() => ({
   projects: [] as Project[],
   writes: 0,
+  failProjectSave: false,
   config: {} as AppConfig,
   timeline: [] as string[],
   resolvePrimary: vi.fn(async (_name: string, { path }: { path: string }) => path),
@@ -28,6 +30,7 @@ vi.mock('./configStore', () => ({
     value: structuredClone(state.projects),
     save: async (data: Project[]) => {
       state.timeline.push('write-projects');
+      if (state.failProjectSave) throw new Error('Project save failed');
       state.writes += 1;
       state.projects = structuredClone(data);
     },
@@ -147,6 +150,7 @@ describe('findBlockingProject', () => {
 
 describe('persisted workspace purpose', () => {
   beforeEach(() => {
+    state.failProjectSave = false;
     state.projects = [project({ id: 'p', agentId: 'agent', path: '/work/app', purpose: 'team-ai' })];
     state.config = { ...DEFAULT_CONFIG, agents: [{
       id: 'agent', name: 'Agent', enabled: true, permissionMode: 'auto', channels: [],
@@ -197,17 +201,40 @@ describe('persisted workspace purpose', () => {
     expect(state.resolvePrimary).toHaveBeenCalledTimes(2);
   });
 
-  it('defaults only the missing team memory child and preserves the existing switch, schedule and status', async () => {
+  it.each([{ archivedAt: '2026-12-26' }, { agentId: 'replacement' }, { hidden: true }])(
+    'rejects a stale Team confirmation under the project lock after %o', async change => {
+      const current = project({ id: 'p', agentId: 'agent', path: '/work/app', ...change });
+      state.projects = [current];
+      await expect(patchProject('p', { purpose: 'team-ai' }, {
+        notification: 'immediate', expected: { agentId: 'agent', purpose: current.purpose },
+      })).rejects.toThrow('Workspace changed');
+      expect(state.projects).toEqual([current]);
+    },
+  );
+
+  it('leaves personal settings untouched if joining fails before the purpose commits', async () => {
+    state.projects[0].purpose = undefined;
+    const personal = structuredClone(state.config.agents![0]);
+    state.failProjectSave = true;
+    await expect(patchProject('p', { purpose: 'team-ai' })).rejects.toThrow('Project save failed');
+    expect(state.projects[0].purpose).toBeUndefined();
+    expect(state.config.agents![0]).toEqual(personal);
+    expect(state.resolvePrimary).not.toHaveBeenCalled();
+  });
+
+  it('recomputes a previous team heartbeat on entry without changing personal memory settings', async () => {
     state.projects[0].purpose = undefined;
     const update = {
       enabled: false, intervalHours: 72 as const, queryThreshold: 15,
       updateWindowStart: '22:00', updateWindowEnd: '05:00', lastBatchSessionCount: 7,
     };
-    Object.assign(state.config.agents![0], { enabled: false, memoryAutoUpdate: update });
+    Object.assign(state.config.agents![0], { enabled: false, memoryAutoUpdate: update, teamHeartbeatIndependent: true });
     await patchProject('p', { purpose: 'team-ai' });
     expect(state.config.agents![0]).toMatchObject({
-      enabled: false, heartbeat: { enabled: false }, memoryAutoUpdate: update, memoryEvolution: { enabled: true },
+      enabled: false, teamHeartbeatIndependent: false, memoryAutoUpdate: update,
     });
+    expect(state.config.agents![0].memoryEvolution).toBeUndefined();
+    expect(teamMemorySettings(state.config.agents![0]).memoryEvolution.enabled).toBe(true);
     expect(state.config.agents![0].primaryImAutoBindState).toBeUndefined();
     expect(state.timeline).toEqual(['write-config', 'write-projects', 'release-projects', 'release-intent', 'reconcile']);
   });
@@ -216,7 +243,8 @@ describe('persisted workspace purpose', () => {
     state.projects[0].purpose = undefined;
     state.config.agents![0].memoryEvolution = { enabled: false, lastMoltStatus: 'completed' };
     await patchProject('p', { purpose: 'team-ai' });
-    expect(state.config.agents![0]).toMatchObject({
+    expect(state.config.agents![0].memoryAutoUpdate).toBeUndefined();
+    expect(teamMemorySettings(state.config.agents![0])).toMatchObject({
       memoryAutoUpdate: { enabled: true, intervalHours: 24, queryThreshold: 3, updateWindowStart: '21:00', updateWindowEnd: '09:00' },
       memoryEvolution: { enabled: false, lastMoltStatus: 'completed' },
     });

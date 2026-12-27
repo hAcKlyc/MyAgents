@@ -3,7 +3,9 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { query, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { buildClaudeSessionEnv, resolveClaudeCodeCli } from './agent-session';
-import type { ProviderEnv } from './provider-types';
+import { cliStatus } from './runtimes/cli-installation';
+import { atomicModifyConfig, withAvailableProvidersProjection } from './utils/admin-config';
+import { broadcastAppConfigChanged } from './utils/app-config-events';
 import { ensureDirSync } from './utils/fs-utils';
 import { createGuardedSdkQuery } from './utils/sdk-child-launch-guard';
 import { sdkSubprocessUserMessage } from './utils/sdk-subprocess-diagnostics';
@@ -53,6 +55,42 @@ const EMPTY_LOGIN_STATE: SubscriptionLoginState = {
 
 let currentState: SubscriptionLoginState = { ...EMPTY_LOGIN_STATE };
 let activeAttempt: ActiveLoginAttempt | null = null;
+let loggingOut = false;
+
+function subscriptionEnv(): NodeJS.ProcessEnv {
+  const providerId = SUBSCRIPTION_PROVIDER_ID;
+  return buildClaudeSessionEnv({ providerId }, undefined, { providerId });
+}
+
+/** Claude Code owns the shared login. Never edit its credential files or Keychain directly. */
+export async function logoutSubscription(): Promise<{ cacheCleared: boolean }> {
+  if (loggingOut || isActiveStatus(currentState.status)) {
+    throw new Error('Claude authentication is already in progress.');
+  }
+  loggingOut = true;
+  try {
+    const ok = await cliStatus(
+      [resolveClaudeCodeCli(), 'auth', 'logout'], subscriptionEnv(), AbortSignal.timeout(15_000),
+    );
+    if (!ok) throw new Error('Claude Code logout failed.');
+    setState(EMPTY_LOGIN_STATE);
+
+    // A local write failure cannot undo the shared logout. Report it separately.
+    try {
+      await atomicModifyConfig(config => {
+        const providerVerifyStatus = { ...config.providerVerifyStatus };
+        delete providerVerifyStatus[SUBSCRIPTION_PROVIDER_ID];
+        return withAvailableProvidersProjection({ ...config, providerVerifyStatus });
+      }, { requireExisting: true });
+    } catch {
+      return { cacheCleared: false };
+    }
+    await broadcastAppConfigChanged({ section: 'model', action: 'logout', id: SUBSCRIPTION_PROVIDER_ID });
+    return { cacheCleared: true };
+  } finally {
+    loggingOut = false;
+  }
+}
 
 function setState(next: SubscriptionLoginState): SubscriptionLoginState {
   currentState = { ...next };
@@ -194,7 +232,8 @@ async function waitForLoginCompletion(attempt: ActiveLoginAttempt): Promise<void
 }
 
 export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> {
-  if (activeAttempt && isActiveStatus(currentState.status)) {
+  if (loggingOut) throw new Error('Claude Code logout is in progress.');
+  if (isActiveStatus(currentState.status)) {
     return getSubscriptionLoginState();
   }
 
@@ -213,6 +252,8 @@ export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> 
     error: null,
   });
 
+  // Cancellation can happen before the SDK returns its Query.
+  const starting = currentState;
   let shouldStopPrompt = false;
   const stopPrompt = () => {
     shouldStopPrompt = true;
@@ -230,7 +271,6 @@ export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> 
     const cliPath = resolveClaudeCodeCli();
     const cwd = join(homedir(), '.myagents', 'projects');
     ensureDirSync(cwd);
-    const officialSubscriptionProvider: ProviderEnv = { providerId: SUBSCRIPTION_PROVIDER_ID };
     const authQuery = await createGuardedSdkQuery(cliPath, () => query({
       prompt: parkedPrompt(),
       options: {
@@ -241,9 +281,7 @@ export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> 
         permissionMode: 'bypassPermissions',
         allowDangerouslySkipPermissions: true,
         pathToClaudeCodeExecutable: cliPath,
-        env: buildClaudeSessionEnv(officialSubscriptionProvider, undefined, {
-          providerId: SUBSCRIPTION_PROVIDER_ID,
-        }),
+        env: subscriptionEnv(),
         systemPrompt: { type: 'preset' as const, preset: 'claude_code' as const },
         includePartialMessages: false,
         persistSession: false,
@@ -253,6 +291,10 @@ export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> 
     })) as ClaudeAuthQuery;
 
     const attempt: ActiveLoginAttempt = { query: authQuery, stopPrompt };
+    if (currentState !== starting) {
+      cleanupAttempt(attempt);
+      return getSubscriptionLoginState();
+    }
     activeAttempt = attempt;
 
     await withTimeout(
@@ -261,12 +303,14 @@ export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> 
       'AgentSDK 登录进程启动超时。',
     );
 
+    if (activeAttempt !== attempt) return getSubscriptionLoginState();
     if (!authQuery.claudeAuthenticate) {
       throw new Error('当前 AgentSDK 未暴露 Claude OAuth 登录入口。');
     }
 
     void drainAuthMessages(attempt);
     const loginResult = await authQuery.claudeAuthenticate(true);
+    if (activeAttempt !== attempt) return getSubscriptionLoginState();
     const urls = pickLoginUrl(loginResult);
     if (!urls.loginUrl) {
       throw new Error('AgentSDK 没有返回可用的 Claude 登录地址。');
@@ -281,6 +325,7 @@ export async function startSubscriptionLogin(): Promise<SubscriptionLoginState> 
     void waitForLoginCompletion(attempt);
     return getSubscriptionLoginState();
   } catch (error) {
+    if (currentState !== starting) return getSubscriptionLoginState();
     if (activeAttempt) {
       cleanupAttempt(activeAttempt);
       activeAttempt = null;
@@ -344,10 +389,9 @@ export async function submitSubscriptionLoginCode(input: string): Promise<Subscr
     }
     return getSubscriptionLoginState();
   } catch (error) {
-    if (activeAttempt === attempt) {
-      cleanupAttempt(attempt);
-      activeAttempt = null;
-    }
+    if (activeAttempt !== attempt) return getSubscriptionLoginState();
+    cleanupAttempt(attempt);
+    activeAttempt = null;
     return setState({
       ...currentState,
       status: 'error',

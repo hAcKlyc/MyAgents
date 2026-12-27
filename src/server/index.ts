@@ -702,7 +702,7 @@ import { existingImRequestResponse, handleImRequestLifecycle } from './routes/im
 import { imRequestRegistry } from './utils/im-request-registry';
 import { raceWithAbortSignal } from './utils/cancellation';
 import { checkAnthropicSubscription, verifyProviderViaSdk, verifySubscription } from './provider-verify';
-import { cancelSubscriptionLogin, getSubscriptionLoginState, startSubscriptionLogin, submitSubscriptionLoginCode } from './subscription-auth';
+import { cancelSubscriptionLogin, getSubscriptionLoginState, logoutSubscription, startSubscriptionLogin, submitSubscriptionLoginCode } from './subscription-auth';
 // openai-bridge is lazy-loaded via ensureBridgeHandler() below — only users on
 // OpenAI-protocol providers (DeepSeek/Moonshot/etc.) ever hit /v1/messages, so
 // most sessions never need to pay the 2.6k-line module's init cost.
@@ -5375,6 +5375,17 @@ async function main() {
             },
             500,
           );
+        }
+      }
+
+      if (pathname === '/api/subscription/logout' && request.method === 'POST') {
+        const { hasValidInternalCliCredential } = await import('./external-cli-admission');
+        if (!hasValidInternalCliCredential(request)) return jsonResponse({ success: false }, 403);
+        try {
+          const result = await logoutSubscription();
+          return jsonResponse({ success: true, ...result });
+        } catch {
+          return jsonResponse({ success: false, error: 'Claude Code logout failed' }, 500);
         }
       }
 

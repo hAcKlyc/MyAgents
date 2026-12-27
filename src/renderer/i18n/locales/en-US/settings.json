@@ -467,7 +467,13 @@
       "localCredential": "Local OAuth credentials detected",
       "loginInProgress": "Claude account login in progress",
       "verifyFailed": "Claude account verification failed",
-      "notLoggedIn": "Claude account not logged in"
+      "notLoggedIn": "Claude account not logged in",
+      "logout": "Log out",
+      "logoutTitle": "Log out of Claude?",
+      "logoutMessage": "This signs you out of Claude in MyAgents and in the local Claude Code CLI if it shares this sign-in.\n\nClaude Code may also clear saved MCP server logins and plugin secrets. Your chat history will be kept. Log in again to use your subscription.",
+      "confirmLogout": "Confirm logout",
+      "logoutFailed": "Could not confirm logout. Check your local Claude Code sign-in status and try again.",
+      "logoutCacheFailed": "Claude signed out, but MyAgents could not clear the verification record. Check that your settings file is writable."
     },
     "grok": {
       "description": "Use your Grok subscription quota",
@@ -536,7 +542,7 @@
       "codexTitle": "Log in to ChatGPT Codex",
       "codexDescription": "Login information is saved in the MyAgents-managed Codex Runtime environment.",
       "claudeTitle": "Log in to Claude",
-      "claudeDescription": "Login information is saved in the local Claude Code OAuth credentials.",
+      "claudeDescription": "MyAgents shares the default Claude Code sign-in on this device. Switching accounts also changes the account used by the CLI.",
       "autoOpenBrowser": "Open browser automatically",
       "codexAutoOpenDescription": "We tried to open your browser for ChatGPT Codex login. If it did not open automatically, copy the URL below and continue in your browser.",
       "claudeAutoOpenDescription": "We tried to open your browser for Claude login. If it did not open automatically, copy the URL below and continue in your browser.",

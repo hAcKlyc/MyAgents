@@ -1089,7 +1089,7 @@ export function printResult(
     const status = data?.status ?? 'unknown';
     console.log(`✓ Task ${taskId} is not running`);
     console.log(`  status: ${status}`);
-    printTaskNextExecution(data?.nextExecutionAt);
+    printTaskNextExecution(data);
     if (status === 'blocked') {
       console.log(`  restart: myagents task rerun ${taskId}`);
     }
@@ -1100,7 +1100,7 @@ export function printResult(
     const task = (data?.task as Record<string, unknown> | undefined) ?? data;
     console.log(`✓ Task schedule enabled ${String(task?.id ?? task?.taskId ?? '')}`.trim());
     console.log(`  status: ${String(task?.status ?? data?.status ?? 'unknown')}`);
-    printTaskNextExecution(task?.nextExecutionAt ?? data?.nextExecutionAt);
+    printTaskNextExecution(data);
     return;
   }
   if (group === 'cron' && action === 'update') {
@@ -1513,7 +1513,7 @@ export function printResult(
     if (task.executionMode) console.log(`  execution: ${String(task.executionMode)}`);
     const docs = (task.docs as Record<string, unknown> | undefined) ?? {};
     if (docs.taskMd) console.log(`  task.md: ${String(docs.taskMd)}`);
-    printTaskNextExecution(task.nextExecutionAt ?? data.nextExecutionAt);
+    printTaskNextExecution(data);
     console.log(`  inspect: myagents task get ${String(task.id ?? task.taskId ?? '<taskId>')}`);
     return;
   }
@@ -1648,7 +1648,7 @@ function printTaskCreateResult(data: Record<string, unknown>): void {
   if (id) console.log(`  task_id:   ${id}`);
   if (name) console.log(`  name:      ${name}`);
   console.log(`  docs_path: ${displayDocs}`);
-  printTaskNextExecution(task?.nextExecutionAt ?? data?.nextExecutionAt);
+  printTaskNextExecution(data);
 
   // Surface which runtime/model/permission overrides actually landed on the
   // persisted task (read from the server-returned Task record, not echoed
@@ -2155,26 +2155,38 @@ function printTaskDispatchResult(
 ): void {
   const task = (data?.task as Record<string, unknown>) ?? data;
   const id = String(task?.id ?? '');
-  const runtime = (task?.runtime as string) || 'builtin';
-  const model = (task?.model as string) || '(agent default)';
-
-  console.log(`\u2713 Task ${action === 'rerun' ? 'redispatched' : 'dispatched'}`);
+  const receipt = objectValue(data.receipt);
+  const outcome = receipt?.outcome ?? (task.status === 'running' ? 'enabled' : task.status);
+  console.log(`Task ${action}: ${outcome ?? 'requested'}`);
   if (id) console.log(`  task_id:  ${id}`);
-  console.log(`  runtime:  ${runtime}`);
-  console.log(`  model:    ${model}`);
-  printTaskNextExecution(task?.nextExecutionAt ?? data?.nextExecutionAt);
+  if (objectValue(receipt?.configuration)?.source === 'session') {
+    console.log('  runtime:  (session)');
+    console.log('  model:    (session)');
+  } else {
+    console.log(`  runtime:  ${task.runtime || '(agent default)'}`);
+    console.log(`  model:    ${task.model || '(agent default)'}`);
+  }
+  printTaskNextExecution(data);
 }
 
-function printTaskNextExecution(value: unknown): void {
+function printTaskNextExecution(data: Record<string, unknown> | undefined): void {
+  const task = objectValue(data?.task) ?? data;
+  const next = objectValue(objectValue(data?.receipt)?.next ?? task?.next);
+  if (next?.kind === 'none' || next?.kind === 'unknown') {
+    console.log(`  next:     ${next.kind}${next.reason ? ` (${next.reason})` : ''}`);
+    return;
+  }
+  const kind = next?.kind ?? task?.nextExecutionKind;
+  const value = next?.eligibleAt ?? (task?.nextExecutionAt !== undefined ? task.nextExecutionAt : data?.nextExecutionAt);
   const timestamp = typeof value === 'number'
     ? value
     : typeof value === 'string'
       ? Date.parse(value)
       : Number.NaN;
   if (!Number.isNaN(timestamp)) {
-    console.log(`  next:     ${new Date(timestamp).toISOString()}`);
+    console.log(`  next:     ${kind ? `${kind} ` : ''}${new Date(timestamp).toISOString()}`);
   } else if (value === null) {
-    console.log('  next:     none');
+    console.log(task?.status === 'running' ? '  next:     unknown' : '  next:     none');
   }
 }
 
@@ -2821,6 +2833,7 @@ function printTaskList(tasks: Array<Record<string, unknown>>): void {
     console.log(
       `     mode=${mode}  origin=${origin}  workspace=${t.workspaceId}  sessions=${String(t.sessionCount ?? 0)}`,
     );
+    printTaskNextExecution(t);
   }
 }
 
@@ -2899,8 +2912,8 @@ function printTaskDetail(task: Record<string, unknown>): void {
     if (task.lastExecutedAt) {
       console.log(`  Last executed:  ${formatCronInstantWithUtc(task.lastExecutedAt, resolveLocalTimezone())}`);
     }
-    printTaskNextExecution(task.nextExecutionAt);
   }
+  printTaskNextExecution(task);
 
   // End conditions — when present, they're decision-relevant
   const end = task.endConditions as Record<string, unknown> | undefined;
@@ -2967,7 +2980,7 @@ function printTaskDetail(task: Record<string, unknown>): void {
   // Footer — next-step hints so the AI / user doesn't have to guess
   console.log('\nNext steps:');
   console.log('  myagents task update-status <id> <status> [--message ...]  # transition state machine');
-  console.log('  myagents task run <id>                                     # dispatch immediately');
+  console.log('  myagents task run <id>                                     # enable the configured schedule');
   console.log('  myagents task rerun <id>                                   # re-arm stopped/blocked task');
   console.log('  myagents task --help                                       # full Task CLI reference');
 }
@@ -5904,6 +5917,14 @@ export function buildRequestBody(
           suggestedCommand: 'myagents agent create --help',
         });
       }
+      if (flags.templateSource !== undefined &&
+          (!template || (flags.templateSource !== 'builtin' && flags.templateSource !== 'user'))) {
+        return exitAgentCliError(flags, {
+          code: 'ARGUMENT_INVALID',
+          error: 'Use --templateSource builtin or user with --template <id>.',
+          suggestedCommand: 'myagents agent templates',
+        });
+      }
       if (flags.template !== undefined && !template) {
         return exitAgentCliError(flags, {
           code: 'TEMPLATE_REQUIRED',
@@ -5942,6 +5963,7 @@ export function buildRequestBody(
         ...(workspacePath ? { workspacePath } : {}),
         ...(name ? { name } : {}),
         ...(template ? { template } : {}),
+        ...(flags.templateSource ? { templateSource: flags.templateSource } : {}),
         ...configFlags,
       };
     }

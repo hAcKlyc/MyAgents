@@ -11,7 +11,8 @@ import { i18n } from "@/i18n";
 import { REACT_LOG_EVENT } from "@/utils/frontendLogger";
 
 import { ToastProvider } from "@/components/Toast";
-import { DEFAULT_CONFIG, MANAGED_CODEX_PROVIDER, type AppConfig, type Provider } from "@/config/types";
+import { DEFAULT_CONFIG, MANAGED_CODEX_PROVIDER, PRESET_PROVIDERS, type AppConfig, type Provider } from "@/config/types";
+import { apiGetJson } from "@/api/apiFetch";
 import { dismissTopmost } from "@/utils/closeLayer";
 import Settings from "./SettingsPage";
 
@@ -21,6 +22,8 @@ const settingsMocks = vi.hoisted(() => ({
   refreshConfig: vi.fn(),
   apiPostJson: vi.fn(),
   invoke: vi.fn(),
+  saveVerification: vi.fn(),
+  track: vi.fn(),
 }));
 
 const visionProvider = {
@@ -47,6 +50,9 @@ const stableApiKeys = { "vision-provider": "configured-key" };
 const stableVerifyStatus = {};
 const configNoop = vi.fn();
 
+vi.mock("@/analytics", async original => ({
+  ...await original<typeof import("@/analytics")>(), track: settingsMocks.track,
+}));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: settingsMocks.invoke }));
 vi.mock("@/components/MonacoEditor", () => ({ default: () => null }));
 vi.mock("@/components/SettingsHelperInbox", () => ({ default: () => null }));
@@ -64,7 +70,7 @@ vi.mock("@/hooks/useConfig", () => ({
     saveApiKey: configNoop,
     deleteApiKey: configNoop,
     providerVerifyStatus: stableVerifyStatus,
-    saveProviderVerifyStatus: configNoop,
+    saveProviderVerifyStatus: settingsMocks.saveVerification,
     config: settingsMocks.config,
     updateConfig: configNoop,
     patchProxySettings: configNoop,
@@ -239,6 +245,103 @@ describe("Settings image-understanding enable flow", () => {
     const tools = screen.getByRole("heading", { name: "图片理解设置" }).closest("[data-overlay-backdrop]");
     expect(tools?.parentElement).toBe(document.body);
     expect(tools).toHaveClass("z-[100]");
+  });
+
+  it("confirms shared logout for expired Claude, stops checks and detects a fresh CLI login", async () => {
+    const user = userEvent.setup();
+    stableProviders.push(PRESET_PROVIDERS.find(p => p.id === 'anthropic-sub')!);
+    let signedIn = true;
+    vi.mocked(apiGetJson).mockImplementation(async path => path === '/api/subscription/status'
+      ? { available: signedIn, info: {} }
+      : { success: true, data: {} });
+    settingsMocks.apiPostJson.mockImplementation(async path => {
+      if (path === '/api/subscription/verify') return { success: false, error: 'expired OAuth' };
+      if (path === '/api/subscription/logout') {
+        signedIn = false;
+        return { success: true, cacheCleared: true };
+      }
+      return { success: true, data: { models: [] } };
+    });
+    const open = () => render(<ToastProvider><Settings mode="settings" initialSection="providers" isActive /></ToastProvider>);
+    const label = (key: string) => i18n.t('settings:providers.subscription.' + key);
+    try {
+      const view = open();
+      expect(await screen.findByText('expired OAuth')).toBeVisible();
+      await user.click(screen.getByTitle(label('logoutTitle')));
+      const dialog = screen.getByRole('alertdialog');
+      expect(dialog).toHaveTextContent('Claude Code');
+      expect(dialog).toHaveTextContent('CLI');
+      expect(dialog).toHaveTextContent('MCP');
+      await user.keyboard('{Enter}');
+      await user.click(screen.getByRole('button', { name: i18n.t('common:actions.cancel') }));
+      expect(signedIn).toBe(true);
+      await user.click(screen.getByTitle(label('logoutTitle')));
+      await user.click(screen.getByRole('button', { name: label('confirmLogout') }));
+      expect(await screen.findByText(label('notLoggedIn'))).toBeVisible();
+      expect(screen.queryByText('expired OAuth')).toBeNull();
+      expect(settingsMocks.refreshConfig).toHaveBeenCalled();
+      view.unmount();
+      vi.mocked(apiGetJson).mockClear();
+      const reopened = open();
+      await waitFor(() => expect(apiGetJson).toHaveBeenCalledWith('/api/subscription/status'));
+      expect(screen.queryByTitle(label('logoutTitle'))).toBeNull();
+      expect(screen.getByRole('button', { name: i18n.t('settings:providers.login') })).toBeEnabled();
+      expect(settingsMocks.apiPostJson.mock.calls.filter(([path]) => path === '/api/subscription/verify')).toHaveLength(1);
+      reopened.unmount();
+      signedIn = true;
+      open();
+      expect(await screen.findByTitle(label('logoutTitle'))).toBeEnabled();
+    } finally {
+      stableProviders.pop();
+      vi.mocked(apiGetJson).mockResolvedValue({ success: true, data: {} });
+    }
+  });
+
+  it("waits for verification, retains the account on failure, and distinguishes a cache write failure", async () => {
+    const user = userEvent.setup();
+    stableProviders.push(PRESET_PROVIDERS.find(p => p.id === 'anthropic-sub')!);
+    let finish!: (value: unknown) => void;
+    let failed = true;
+    vi.mocked(apiGetJson).mockResolvedValue({ available: true, info: {} });
+    settingsMocks.apiPostJson.mockImplementation(async path => {
+      if (path === '/api/subscription/verify') return new Promise(resolve => { finish = resolve; });
+      if (path === '/api/subscription/logout') {
+        if (failed) throw new Error('unavailable');
+        return { success: true, cacheCleared: false };
+      }
+      return { success: true, data: { models: [] } };
+    });
+    const label = (key: string) => i18n.t('settings:providers.subscription.' + key);
+    try {
+      render(<ToastProvider><Settings mode="settings" initialSection="providers" isActive /></ToastProvider>);
+      const button = await screen.findByTitle(label('logoutTitle'));
+      expect(button).toBeDisabled();
+      await act(async () => finish({ success: true }));
+      expect(button).toBeEnabled();
+      await user.click(button);
+      await user.click(screen.getByRole('button', { name: label('confirmLogout') }));
+      expect(await screen.findByText(label('logoutFailed'))).toBeVisible();
+      expect(button).toBeEnabled();
+      failed = false;
+      await user.click(button);
+      await user.click(screen.getByRole('button', { name: label('confirmLogout') }));
+      expect(await screen.findByText(label('logoutCacheFailed'))).toBeVisible();
+      expect(screen.queryByTitle(label('logoutTitle'))).toBeNull();
+    } finally {
+      stableProviders.pop();
+      vi.mocked(apiGetJson).mockResolvedValue({ success: true, data: {} });
+    }
+  });
+
+  it("reports a successful verification once when the local cache write fails", async () => {
+    settingsMocks.invoke.mockImplementation(async command => command === 'cmd_probe_provider_network' ? { ok: true } : undefined);
+    settingsMocks.saveVerification.mockRejectedValueOnce(new Error('disk full'));
+    render(<ToastProvider><Settings mode="settings" initialSection="providers" isActive /></ToastProvider>);
+    await userEvent.setup().click(await screen.findByTitle(i18n.t('settings:providers.reverify')));
+    expect(await screen.findByText(i18n.t('settings:general.saveFailedRetry'))).toBeVisible();
+    expect(settingsMocks.saveVerification).toHaveBeenCalledExactlyOnceWith('vision-provider', 'valid');
+    expect(settingsMocks.track.mock.calls.filter(([name]) => name === 'provider_verify_result'))
+      .toEqual([['provider_verify_result', expect.objectContaining({ ok: true })]]);
   });
 
   it("keeps a real provider model panel stable when Settings receives request logs (#582)", async () => {

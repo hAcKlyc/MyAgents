@@ -128,6 +128,7 @@ const GLOBAL_EXACT_PATHS = new Set([
   '/api/session-tags',
   '/api/workspace/directories',
   '/api/subscription/status',
+  '/api/subscription/logout',
   '/api/subscription/verify',
   '/api/subscription/login/start',
   '/api/subscription/login/status',

@@ -46,7 +46,7 @@ export default function SettingsHelperInbox({ visible = true, appVersion, ...mod
     const attachments = useImageAttachments({ maxImages: IMAGE_LIMIT });
     const { images, clear, dragHandlers, isDragging } = attachments;
     const hasContent = text.trim().length > 0 || images.length > 0;
-    useBlockBulkClose(hasContent);
+    useBlockBulkClose(hasContent || attachments.reading);
     const composeButton = useRef<HTMLButtonElement>(null);
     const historyButton = useRef<HTMLButtonElement>(null);
     const { projects } = useConfigData();
@@ -95,7 +95,7 @@ export default function SettingsHelperInbox({ visible = true, appVersion, ...mod
     const native = option !== 'builtin' && option !== 'dsh';
     const picked = resolveHelperSelection(option, providers, apiKeys, providerVerifyStatus, initialProviderId, initialModel);
     const hasValidModel = native || !!picked.providerId && !!picked.model;
-    const canSend = hasContent && hasValidModel && !isSending;
+    const canSend = hasContent && hasValidModel && !isSending && !attachments.reading;
 
     const send = () => {
         if (!canSend || sending.current) return;
@@ -321,6 +321,7 @@ function HelperComposer({
                     <div className="flex items-center gap-2 border-t border-[var(--line-subtle)] py-3">
                         <input
                             ref={fileInput}
+                            disabled={isSending}
                             type="file"
                             accept={ALLOWED_IMAGE_MIME_TYPES.join(',')}
                             multiple

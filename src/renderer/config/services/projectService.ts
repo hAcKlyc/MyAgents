@@ -8,8 +8,8 @@ import { join, basename } from '@tauri-apps/api/path';
 import type { Project } from '../types';
 import { atomicModifyConfig } from './appConfigService';
 import { notifyConfigChanged, type ConfigChangeNotification } from './configEvents';
-import { DEFAULT_SYSTEM_PRESET_WORKSPACE_ID, getSystemPresetProjectMetadataPatch, isProjectArchived, isSystemPresetProject } from '../types';
-import { freshPrimaryImAutoBindPatch, heartbeatOnTeamEntry, teamMemorySettings } from '../../../shared/proactiveAgentPolicy';
+import { DEFAULT_SYSTEM_PRESET_WORKSPACE_ID, getSystemPresetProjectMetadataPatch, isProjectActiveForUser, isProjectArchived, isSystemPresetProject } from '../types';
+import { freshPrimaryImAutoBindPatch } from '../../../shared/proactiveAgentPolicy';
 import { workspacePathsEqual } from '../../../shared/workspacePath';
 import {
     isBrowserDevMode,
@@ -285,26 +285,39 @@ export async function reconcileProjectAgentMode(agentId: string, scope: ProjectA
     await invoke('cmd_update_agent_config', { agentId, patch: { reconcilePrimaryMode: true } });
 }
 
+type ProjectWriteOptions = {
+    notification: ConfigChangeNotification;
+    expected?: Pick<Project, 'agentId' | 'purpose'>;
+};
+
 type ProjectChange = { project: Project | null; reconcileMode?: ProjectAgentReconciliation };
 
 async function writeProjectChange(
     projectId: string,
     modify: (current: Project) => Project,
-    options: { notification: ConfigChangeNotification } = { notification: 'immediate' },
+    options: ProjectWriteOptions = { notification: 'immediate' },
     purposeIntent = false,
 ): Promise<ProjectChange> {
     return withProjectsLock(async () => {
         const { projects, saveProjects } = await openProjectsForUpdate();
         const index = projects.findIndex(p => p.id === projectId);
-        if (index < 0) return { project: null };
         const previous = projects[index];
+        const { expected } = options;
+        if (expected && (!previous || !isProjectActiveForUser(previous)
+            || previous.agentId !== expected.agentId || previous.purpose !== expected.purpose)) {
+            throw new Error('Workspace changed. Refresh and try again.');
+        }
+        if (!previous) return { project: null };
         const project = modify(previous);
         const modeChanged = previous.purpose !== project.purpose;
         if (modeChanged && project.purpose === 'team-ai' && project.agentId) {
+            // Only invalidate a previous team's dormant gate. After the purpose
+            // commits Rust captures the effective heartbeat on entry. Team
+            // memory defaults already follow purpose on both read paths.
             await atomicModifyConfig(config => ({
                 ...config,
-                agents: config.agents?.map(agent => agent.id === project.agentId
-                    ? { ...agent, ...teamMemorySettings(agent), heartbeat: heartbeatOnTeamEntry(agent), teamHeartbeatIndependent: true }
+                agents: config.agents?.map(agent => agent.id === project.agentId && agent.teamHeartbeatIndependent
+                    ? { ...agent, teamHeartbeatIndependent: false }
                     : agent),
             }), { notification: 'deferred' });
         }
@@ -330,7 +343,7 @@ async function writeProjectChange(
 export function patchProjectInIntent(
     projectId: string,
     updates: ProjectPatch,
-    options: { notification: ConfigChangeNotification },
+    options: ProjectWriteOptions,
 ): Promise<ProjectChange> {
     return writeProjectChange(projectId, project => applyProjectPatch(project, updates), options, 'purpose' in updates);
 }
@@ -338,7 +351,7 @@ export function patchProjectInIntent(
 export async function patchProject(
     projectId: string,
     updates: ProjectPatch,
-    options: { notification: ConfigChangeNotification } = { notification: 'immediate' },
+    options: ProjectWriteOptions = { notification: 'immediate' },
 ): Promise<Project | null> {
     const write = () => patchProjectInIntent(projectId, updates, options);
     const change = 'purpose' in updates ? await withAgentConfigIntentLock(write) : await write();

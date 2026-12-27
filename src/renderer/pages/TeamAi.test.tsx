@@ -644,7 +644,7 @@ describe('Team AI workspaces', () => {
     expect(page.onSelectProject).not.toHaveBeenCalled();
     fireEvent.click(dialog.getByRole('button', { name: 'teamAi.retry' }));
     await waitFor(() => expect(page.onSelectProject).toHaveBeenCalledWith(project.id));
-    expect(mocks.patch.mock.calls).toEqual(Array(2).fill([project.id, { purpose: 'team-ai' }]));
+    expect(mocks.patch.mock.calls).toEqual(Array(2).fill([project.id, { purpose: 'team-ai' }, { agentId: project.agentId, purpose: undefined }]));
     expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
@@ -667,6 +667,37 @@ describe('Team AI workspaces', () => {
     expect(mocks.patch).not.toHaveBeenCalled();
   });
 
+  it('keeps a retry when the purpose committed but runtime reconciliation failed', async () => {
+    mocks.projects = [{ ...project, displayName: 'Support', purpose: undefined }];
+    mocks.patch.mockRejectedValueOnce(new Error('sync failed'));
+    const page = props();
+    const view = render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
+    fireEvent.click(screen.getByRole('button', { name: /Support/ }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'teamAi.join' }));
+    await screen.findByText('sync failed');
+    mocks.projects = [project];
+    view.rerender(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.retry' }));
+    await waitFor(() => expect(page.onSelectProject).toHaveBeenCalledWith(project.id));
+    expect(mocks.patch).toHaveBeenLastCalledWith(project.id, { purpose: 'team-ai' },
+      { agentId: project.agentId, purpose: 'team-ai' });
+  });
+
+  it('withdraws confirmation when another client archives the candidate', () => {
+    const candidate = { ...project, displayName: 'Support department', purpose: undefined };
+    mocks.projects = [candidate];
+    const page = props();
+    const view = render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
+    fireEvent.click(screen.getByRole('button', { name: /Support department/ }));
+    expect(screen.getByRole('alertdialog')).toBeVisible();
+    mocks.projects = [{ ...candidate, archivedAt: '2026-10-24T00:00:00Z' }];
+    view.rerender(<TeamAi {...page} />);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+
   it('joins an existing workspace with a usage patch and preserves its identity', async () => {
     mocks.projects = [
       { ...project, displayName: 'Support department', purpose: undefined },
@@ -683,7 +714,7 @@ describe('Team AI workspaces', () => {
     fireEvent.click(within(dialog).getByRole('button', { name: /Support department/ }));
     expect(mocks.patch).not.toHaveBeenCalled();
     fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'teamAi.join' }));
-    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('workspace', { purpose: 'team-ai' }));
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('workspace', { purpose: 'team-ai' }, { agentId: project.agentId, purpose: undefined }));
     expect(page.onSelectProject).toHaveBeenCalledWith('workspace');
   });
 

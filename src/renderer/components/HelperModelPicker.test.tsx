@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
 import BugReportOverlay from './BugReportOverlay';
@@ -92,9 +92,22 @@ it.each(['feedback', 'settings'])('retains the draft and sends the chosen provid
     await user.click(screen.getByTitle('Shared'));
     expect(changed).toHaveBeenCalledExactlyOnceWith('Second', 'shared');
     await user.click(input);
+    const image = new File(['a'], 'slow.png', { type: 'image/png' });
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(() => {});
+    try {
+        vi.mocked(dispatchHelperRequest).mockClear();
+        fireEvent.paste(input, { clipboardData: { items: [{ kind: 'file', getAsFile: () => image }] } });
+        await user.keyboard('{Enter}');
+        expect(dispatchHelperRequest).not.toHaveBeenCalled();
+        expect(close).not.toHaveBeenCalled();
+        act(() => (read.mock.contexts[0] as FileReader).readAsDataURL(image));
+        await screen.findByAltText(surface === 'feedback' ? i18n.t('settings:helper.attachmentAlt') : 'slow.png');
+    } finally {
+        read.mockRestore();
+    }
     await user.keyboard('{Enter}');
     expect(dispatchHelperRequest).toHaveBeenLastCalledWith(expect.objectContaining({
-        description: 'draft', providerId: 'Second', model: 'shared',
+        description: 'draft', providerId: 'Second', model: 'shared', images: [expect.objectContaining({ file: image })],
     }));
 });
 
