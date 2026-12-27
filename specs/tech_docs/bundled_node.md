@@ -93,7 +93,7 @@ AI 的 Bash 工具需尊重用户本地开发环境，`buildClaudeSessionEnv()` 
 
 `src-tauri/src/im/bridge.rs` 首次安装仅用内置 Node 执行 `npm-cli.js install <spec> --omit=peer`（保留生命周期脚本）；修复复用同一运行时执行 `--ignore-scripts --omit=peer`，SDK shim 始终最后写入。失败保留原始退出码，不切换系统 npm 重试，也不误报“未安装 Node”。`runtime.ts::getPackageManagerPath()` 无生产调用方。
 
-> 标准 `playwright` preset 仍走上游 stdio MCP；应用自有「浏览器」工具由 Global Sidecar 与 Rust 资源模块管理官方 Chromium，不经过 npx 或内置 Node（详见 [`managed_browser.md`](managed_browser.md)）。
+> 标准 `playwright` 预设使用内置 Node 运行随包的锁版 stdio CLI。托管浏览器由 Rust 管理独立 Node Worker 和官方 Chromium，Session Sidecar 提供本会话的 MCP 入口。详见[托管浏览器](managed_browser.md)。
 
 ---
 

@@ -1410,44 +1410,6 @@ fn create_new_session_sidecar<'a, R: Runtime>(
     }
 }
 
-pub(super) fn retire_session_browser(manager: &ManagedSidecarManager, session_id: &str) {
-    let browser_host = {
-        let mut manager_guard = manager
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        manager_guard.global_process_binding()
-    };
-    if let Some((port, generation)) = browser_host {
-        let retirement = crate::local_http::blocking_builder()
-            .timeout(std::time::Duration::from_millis(5_500))
-            .build()
-            .and_then(|client| {
-                client
-                    .post(format!(
-                        "http://127.0.0.1:{port}/api/browser/session/retire"
-                    ))
-                    .header("x-myagents-sidecar-generation", generation.to_string())
-                    .json(&serde_json::json!({
-                        "productSessionId": session_id,
-                    }))
-                    .send()
-            });
-        match retirement {
-            Ok(response) if response.status().is_success() => {}
-            Ok(response) => ulog_warn!(
-                "[browser-profile] action=session-retire status=rejected session={} http_status={}",
-                session_id,
-                response.status()
-            ),
-            Err(error) => ulog_warn!(
-                "[browser-profile] action=session-retire status=unavailable session={} error={}",
-                session_id,
-                error
-            ),
-        }
-    }
-}
-
 /// Release an owner from a Session's Sidecar.
 /// If this was the last owner, the Sidecar is stopped.
 ///
@@ -1465,12 +1427,21 @@ pub(crate) fn finish_session_owner_release(
         // The exact generation remains manager-authoritative with admission
         // closed while this waits. No global manager mutex is held here.
         drain.wait();
-        let owns_generation = {
+        let source = {
             let state = manager.lock().unwrap_or_else(|error| error.into_inner());
-            state.owns_session_generation_drain(&drain)
+            if state.owns_session_generation_drain(&drain) {
+                state.sidecars.get(&drain.session_id).map(|sidecar| {
+                    (
+                        sidecar.management_id.clone(),
+                        state.current_generation(&drain.session_id),
+                    )
+                })
+            } else {
+                None
+            }
         };
-        if owns_generation {
-            retire_session_browser(manager, &drain.session_id);
+        if let Some((id, generation)) = source {
+            crate::browser_runtime_authority::retire_source(&id, generation);
         }
         let retired = {
             // Owner removal already committed before the drain. Recovering a

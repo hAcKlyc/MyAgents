@@ -1852,6 +1852,7 @@
     },
     "toasts": {
       "mcpDisabled": "MCP 已禁用",
+      "playwrightOff": "已关闭 Playwright 的全局开关。已连接的会话仍在停用中，请在对应对话中查看进度。",
       "mcpEnabled": "MCP 已启用",
       "mcpEnableFailed": "启用失败",
       "configureServerFirst": "请先配置 {{name}}（点击 ⚙️ 设置）",
@@ -1897,6 +1898,13 @@
       "enabling": "启用中...",
       "enabled": "已启用",
       "clickToEnable": "点击启用"
+    },
+    "browserSelection": {
+      "paused": "浏览器选择冲突",
+      "conflict": "同时选中了两个浏览器，已暂停使用。请取消其中一项，其他工具仍可用。",
+      "globalOff": "全局未开启，请在「技能与工具」中启用。",
+      "installFirst": "浏览器资源尚未就绪，请在「技能与工具」中检查安装。",
+      "unsupported": "当前运行时不支持在此选择浏览器。请切换至支持该设置的运行时。"
     },
     "browserResource": {
       "install": "安装资源",
@@ -2045,19 +2053,23 @@
         "headless": "无头模式",
         "headlessDescription": "后台运行，不弹出浏览器窗口",
         "browser": "浏览器",
-        "defaultChromium": "默认 (Chromium)",
+        "defaultBrowser": "默认（{{browser}}）",
         "deviceEmulation": "设备模拟",
         "noEmulation": "不模拟",
-        "custom": "自定义",
-        "customDevicePlaceholder": "输入设备名称，如 Galaxy S24",
+        "errors": {
+          "PLAYWRIGHT_INVALID_DEVICE": "当前设备名称不受此版本支持。请重新选择设备或关闭模拟，并检查额外参数。",
+          "PLAYWRIGHT_INVALID_BROWSER": "无法识别当前浏览器。请重新选择浏览器，并检查额外参数。",
+          "PLAYWRIGHT_INVALID_HEADLESS": "无头参数不接受值。请移除额外参数中的无头设置，使用上方开关。",
+          "PLAYWRIGHT_DEVICE_CONFLICT": "外接浏览器不支持设备模拟，Firefox 不支持移动设备模拟。请关闭模拟或调整浏览器设置。"
+        },
         "browserMode": "浏览器模式",
         "persistentMode": "持久化模式",
         "persistentModeDescription": "登录状态写入磁盘，数据目录可由上游自动管理或自行指定",
         "isolatedMode": "独立模式",
-        "isolatedModeDescription": "默认；每个 MCP 进程使用独立的内存浏览器上下文",
+        "isolatedModeDescription": "默认开启。每个 Playwright 服务独立运行，关闭后不保留登录。",
         "userDataDir": "浏览器数据目录（可选）",
-        "userDataDirHint": "留空时由上游 Playwright 自动选择目录；填写后固定使用该目录。",
-        "persistentWarning": "同一个浏览器数据目录不应被多个进程同时占用；并发和目录锁行为由上游 Playwright/浏览器负责。",
+        "userDataDirHint": "留空时由 Playwright 选择目录，填写后固定使用该目录。",
+        "persistentWarning": "多个会话共用同一目录可能启动失败。请先关闭占用该目录的浏览器，或为并发任务指定不同目录。",
         "extraArgs": "额外参数",
         "extraArgsHint": "这些参数会原样传给锁定版本的上游 Playwright MCP，请遵循其参数约束。",
         "argPlaceholder": "输入参数，如 --proxy-server=http://..."
@@ -2145,9 +2157,19 @@
         "askHelperInstall": "让 AI 小助理安装"
       }
     },
+    "browserCheck": {
+      "size": "下载约 {{download}} MiB，安装时至少需要 {{required}} MiB 可用空间",
+      "inspect": "检查浏览器",
+      "checking": "正在检查…",
+      "ok": "本地测试页已打开、读取并关闭",
+      "partial": "只核对了配置，未连接外部或持久浏览器",
+      "missing": "未找到目标浏览器，请检查安装或浏览器通道",
+      "invalid": "配置不适用，请打开工具设置修正",
+      "failed": "检查未通过，请检查资源和配置后重试"
+    },
     "browserCapabilities": {
-      "managed": "供 AI 操作网页，支持内置 Claude、DSH 和托管 Codex。与对话侧栏的页面、登录状态各自独立；保存的 Cookie 可供其他会话复用，但部分网站仍需重新登录。",
-      "playwright": "可自行配置的网页自动化工具，使用独立浏览器环境，不自动复用侧栏或内置浏览器的登录状态。外部运行时需在各自的工具配置中接入。"
+      "managed": "不同会话各自操作页面，共用已保存的登录信息。部分网站仍需重新登录。与对话侧栏的浏览器相互独立。",
+      "playwright": "使用随应用提供的 Playwright 工具，浏览器需单独安装。每个会话独立运行，默认不保留登录。"
     }
   },
   "plugins": {

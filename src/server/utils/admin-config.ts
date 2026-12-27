@@ -67,7 +67,7 @@ import {
   type OfficialToolSettings,
 } from '../../shared/official-tools';
 import { applyMcpServerConfigAdditions } from '../../shared/mcpConfig';
-import { isReservedBuiltinBrowserMcpId } from '../../shared/browserTools';
+import { isReservedBuiltinBrowserMcpId, projectBrowserSelection } from '../../shared/browserTools';
 import {
   coerceModelForRuntime,
   getDefaultRuntimePermissionMode,
@@ -927,16 +927,11 @@ export function getEffectiveOfficialToolIdsForSession(
 /**
  * Resolve workspace defaults from the Agent owner, or the legacy Project.
  */
-export function getEffectiveMcpServers(
+export function getWorkspaceMcpSelection(
   projectPath: string,
-  config: AdminAppConfig = loadConfig(),
-): McpServerDefinition[] {
-  if (!projectPath) return [];
-
-  const allServers = getAllMcpServers(config);
-  const globalEnabled = new Set(getEnabledMcpServerIds(config));
-
-  // Find project by path
+  config: AdminAppConfig,
+): string[] | undefined {
+  if (!projectPath) return undefined;
   const projects = loadProjects();
   const matchingProjects = projects.filter(
     (p) =>
@@ -944,10 +939,19 @@ export function getEffectiveMcpServers(
   );
   const project = matchingProjects.length === 1 ? matchingProjects[0] : undefined;
   const agent = findRuntimeAgentForWorkspace(config, projects, projectPath);
-  const projectEnabled = new Set(resolveDefaultMcpSelection(agent, project));
+  return agent || project ? resolveDefaultMcpSelection(agent, project) : undefined;
+}
+
+export function getEffectiveMcpServers(
+  projectPath: string,
+  config: AdminAppConfig = loadConfig(),
+): McpServerDefinition[] {
+  const projectEnabled = new Set(projectBrowserSelection(getWorkspaceMcpSelection(projectPath, config) ?? []));
 
   if (projectEnabled.size === 0) return [];
 
+  const allServers = getAllMcpServers(config);
+  const globalEnabled = new Set(getEnabledMcpServerIds(config));
   return allServers.filter(
     (s) => globalEnabled.has(s.id) && projectEnabled.has(s.id),
   );
@@ -1933,7 +1937,7 @@ export function resolveWorkspaceConfig(
   if (selectedMcpServerIds) {
       const allServers = getAllMcpServers(config);
       const globalEnabled = new Set(getEnabledMcpServerIds(config));
-      const sessionEnabled = new Set(selectedMcpServerIds);
+      const sessionEnabled = new Set(projectBrowserSelection(selectedMcpServerIds));
       mcpServers = allServers.filter(
         (s) => globalEnabled.has(s.id) && sessionEnabled.has(s.id),
       );

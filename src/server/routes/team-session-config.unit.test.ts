@@ -22,12 +22,20 @@ beforeEach(() => {
   for (const apply of [mocks.mcp, mocks.plugins, mocks.official, mocks.effort]) apply.mockResolvedValue({ success: true });
 });
 describe('Session-only tool management', () => {
+  it('preserves a historical double selection while editing other tools and rejects a new conflict', async () => {
+    const ids = ['myagents-browser', 'playwright'];
+    expect((await call({ mcpEnabledServers: ids }))!.status).toBe(409);
+    metadata.mcpEnabledServers = ids;
+    expect((await call({ mcpEnabledServers: [...ids, 'mcp-a'], enabledPluginIds: ['plugin-a'] }))!.status).toBe(200);
+    expect(mocks.plugins).toHaveBeenCalledWith(['plugin-a']);
+    expect(mocks.mcp).toHaveBeenCalledWith([{ name: 'MCP A' }], [...ids, 'mcp-a']);
+  });
   it('saves only tool fields and applies through the active Session facade', async () => {
     const response = await call({ mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], permissionMode: 'bypassPermissions' });
     expect(await response!.json()).toMatchObject({ success: true, sessionConfig: 'saved' });
     expect(mocks.update.mock.calls[0][1]).toMatchObject({ mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'] });
     expect(mocks.update.mock.calls[0][1]).not.toHaveProperty('permissionMode');
-    expect(mocks.mcp).toHaveBeenCalledWith([{ name: 'MCP A' }]);
+    expect(mocks.mcp).toHaveBeenCalledWith([{ name: 'MCP A' }], ['mcp-a']);
     expect(mocks.plugins).toHaveBeenCalledWith(['plugin-a']);
   });
   it('rejects stale menus and unknown tool IDs before persisting', async () => {

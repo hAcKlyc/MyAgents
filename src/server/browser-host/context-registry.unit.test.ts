@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import type { Browser, BrowserContext, BrowserType, Page } from 'playwright';
+import type { Browser, BrowserContext, Page } from 'playwright';
 
-import type { VerifiedBrowserCapability } from './capability-client';
 import {
   BrowserContextRegistry,
   type BrowserContextRegistryDependencies,
@@ -10,11 +9,10 @@ import {
 
 const EMPTY_STATE = { cookies: [], origins: [] };
 
-function binding(session: string): VerifiedBrowserCapability {
+function binding(session: string) {
   return {
     productSessionId: session,
     workspacePath: `/workspace/${session}`,
-    hostGeneration: 9,
   };
 }
 
@@ -46,7 +44,7 @@ function harness(
     once: vi.fn(),
     close: vi.fn(async () => {}),
   } as unknown as Browser;
-  const launch = vi.fn(async () => browser);
+  const connect = vi.fn(async () => browser);
   const checkpointIdentity = vi.fn(async (
     _session: string,
     _base: unknown,
@@ -56,14 +54,10 @@ function harness(
   const registry = new BrowserContextRegistry({
     readIdentity: vi.fn(async () => ({ revision: 1, state: EMPTY_STATE })),
     checkpointIdentity,
-    loadBrowserType: vi.fn(async () => ({ launch } as unknown as BrowserType)),
-    resolveResource: vi.fn(async () => ({
-      revision: 'chromium-1212',
-      executablePath: '/managed/chromium',
-    })),
+    connectBrowser: connect,
     ...overrides,
   });
-  return { registry, browser, launch, checkpointIdentity };
+  return { registry, browser, connect, checkpointIdentity };
 }
 
 function fakePage(name: string): Page {
@@ -108,7 +102,7 @@ describe('BrowserContextRegistry', () => {
     await registry.shutdown();
   });
 
-  it('releases the selected Page when it closes between MCP borrows', async () => {
+  it('drops listeners and reads the live pages when a tab closes between MCP borrows', async () => {
     const selected = Object.assign(new EventEmitter(), { url: () => 'selected' });
     const live = Object.assign(new EventEmitter(), { url: () => 'live' });
     let pages = [selected, live];
@@ -116,16 +110,12 @@ describe('BrowserContextRegistry', () => {
     vi.mocked(context.pages).mockImplementation(() => pages as unknown as Page[]);
     const { registry } = harness([context]);
     const first = await registry.getContext(binding('a'));
-    first.pages();
-    registry.reconcileTabAction('a', 'select', 0);
+    first.pages()[0].on('console', vi.fn());
     await first.close();
+    expect(selected.eventNames()).toEqual([]);
     pages = [live];
     selected.emit('close');
     await Promise.resolve();
-    const entry = (registry as unknown as { entries: Map<string, { selection: { page: unknown }; backendPageOrder: unknown[] }> }).entries.get('a')!;
-    // Visible pages alone would pass even while this closed object stayed rooted.
-    expect(entry.selection.page).toBe(live);
-    expect(entry.backendPageOrder).not.toContain(selected);
     expect((await registry.getContext(binding('a'))).pages().map(page => page.url())).toEqual(['live']);
     await registry.shutdown();
   });
@@ -154,21 +144,24 @@ describe('BrowserContextRegistry', () => {
     await registry.shutdown();
   });
 
-  it('keeps a queued checkpoint attached to its adopted owner', async () => {
+  it('coalesces scheduled saves and samples only after the latest change', async () => {
     vi.useFakeTimers();
     try {
       const { registry, checkpointIdentity } = harness([fakeContext()]);
-      registry.retainConnection('pending-a');
-      await registry.getContext(binding('pending-a'));
-      registry.scheduleCheckpoint('pending-a');
-      expect(registry.rekeyProductSession('pending-a', 'real-a')).toBe(true);
-      await vi.advanceTimersByTimeAsync(750);
-      expect(checkpointIdentity).toHaveBeenCalledWith('real-a', expect.anything(), expect.anything(), EMPTY_STATE);
+      await registry.getContext(binding('a'));
+      registry.scheduleCheckpoint('a');
+      await vi.advanceTimersByTimeAsync(500);
+      registry.scheduleCheckpoint('a');
+      await vi.advanceTimersByTimeAsync(500);
+      expect(checkpointIdentity).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(checkpointIdentity).toHaveBeenCalledOnce();
+      expect(checkpointIdentity).toHaveBeenCalledWith('a', expect.anything(), expect.anything(), EMPTY_STATE);
       await registry.shutdown();
     } finally { vi.useRealTimers(); }
   });
 
-  it('releases closed-page listeners and selection while another page stays live', async () => {
+  it('releases closed-page listeners while another page stays live', async () => {
     const page = Object.assign(new EventEmitter(), { url: () => 'closed' });
     const live = Object.assign(new EventEmitter(), { url: () => 'live' });
     let pages = [page, live];
@@ -177,7 +170,6 @@ describe('BrowserContextRegistry', () => {
     const { registry } = harness([context]);
     const borrowed = await registry.getContext(binding('a'));
     const [wrapped] = borrowed.pages();
-    registry.reconcileTabAction('a', 'select', 0);
     const closed = vi.fn();
     const once = vi.fn();
     wrapped.on('close', closed);
@@ -197,7 +189,7 @@ describe('BrowserContextRegistry', () => {
   });
 
   it('shares one managed Chromium process and isolates one Context per Product Session', async () => {
-    const { registry, browser, launch } = harness([
+    const { registry, browser, connect } = harness([
       fakeContext(),
       fakeContext(),
       fakeContext(),
@@ -214,13 +206,8 @@ describe('BrowserContextRegistry', () => {
     // borrow the same Product Session-owned Context.
     expect(a).not.toBe(sameA);
     expect(new Set([a, sameA, b, c]).size).toBe(4);
-    expect(launch).toHaveBeenCalledOnce();
-    expect(launch).toHaveBeenCalledWith(expect.objectContaining({
-      headless: false,
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      executablePath: '/managed/chromium',
-    }));
+    expect(connect).toHaveBeenCalledOnce();
+    expect(connect).toHaveBeenCalledWith(expect.any(AbortSignal));
     expect(browser.newContext).toHaveBeenCalledTimes(3);
   });
 
@@ -281,7 +268,7 @@ describe('BrowserContextRegistry', () => {
         ),
       ))
       .mockResolvedValueOnce({ revision: 'chromium-1212', executablePath: '/managed/chromium' });
-    const launch = vi.fn(async () => browser);
+    const connect = vi.fn(async () => browser);
     const registry = new BrowserContextRegistry({
       readIdentity: vi.fn(async () => ({ revision: 1, state: EMPTY_STATE })),
       checkpointIdentity: vi.fn(async (_session, _base, _observed, state) => ({
@@ -289,42 +276,34 @@ describe('BrowserContextRegistry', () => {
         state,
         conflictCount: 0,
       })),
-      loadBrowserType: vi.fn(async () => ({ launch } as unknown as BrowserType)),
-      resolveResource,
+      connectBrowser: async signal => { await resolveResource(signal); return connect(); },
     });
 
-    const waiting = registry.getContext(binding('a'));
+    const controller = new AbortController();
+    const waiting = registry.getContext(binding('a'), controller.signal);
     await vi.waitFor(() => expect(resolveResource).toHaveBeenCalledOnce());
-    registry.cancelPendingContext('a');
+    controller.abort();
     await expect(waiting).rejects.toThrow('BROWSER_RESOURCE_WAIT_CANCELLED');
     await expect(registry.getContext(binding('a'))).resolves.toBeDefined();
-    expect(launch).toHaveBeenCalledOnce();
+    expect(connect).toHaveBeenCalledOnce();
   });
 
-  it('keeps a disconnected MCP borrow for bounded reattach, then checkpoints and closes it', async () => {
+  it('leaves reconnect timing to Session and checkpoints only on explicit retirement', async () => {
     vi.useFakeTimers();
     try {
       const context = fakeContext();
       const { registry, browser, checkpointIdentity } = harness([context]);
-
-      registry.retainConnection('a');
       const borrowed = await registry.getContext(binding('a'));
       await borrowed.close();
+      await vi.advanceTimersByTimeAsync(45_000);
       expect(context.close).not.toHaveBeenCalled();
-
-      registry.releaseConnection('a');
-      await vi.advanceTimersByTimeAsync(14_000);
-      registry.retainConnection('a');
-      expect(context.close).not.toHaveBeenCalled();
-
-      registry.releaseConnection('a');
-      await vi.advanceTimersByTimeAsync(15_000);
+      expect(checkpointIdentity).not.toHaveBeenCalled();
+      await registry.shutdown();
       expect(checkpointIdentity).toHaveBeenCalledOnce();
       expect(context.close).toHaveBeenCalledOnce();
       expect(browser.close).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-    }
+      await expect(registry.getContext(binding('a'))).rejects.toThrow('BROWSER_CONTEXT_CANCELLED');
+    } finally { vi.useRealTimers(); }
   });
 
   it('reconciles one unknown checkpoint result before destructive close', async () => {
@@ -381,7 +360,7 @@ describe('BrowserContextRegistry', () => {
     expect(warning.mock.calls.flat().join(' ')).toContain('context=close-failed');
   });
 
-  it('does not recreate a release timer after checkpoint-only failure', async () => {
+  it('cancels a queued checkpoint after close even if the identity service is down', async () => {
     vi.useFakeTimers();
     try {
       const context = fakeContext();
@@ -389,9 +368,9 @@ describe('BrowserContextRegistry', () => {
       const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
       const { registry } = harness([context], { checkpointIdentity });
 
-      registry.retainConnection('a');
       await registry.getContext(binding('a'));
-      registry.releaseConnection('a');
+      registry.scheduleCheckpoint('a');
+      await registry.closeSessionContext('a');
       await vi.advanceTimersByTimeAsync(45_000);
 
       expect(checkpointIdentity).toHaveBeenCalledTimes(2);
@@ -454,13 +433,7 @@ describe('BrowserContextRegistry', () => {
     const registry = new BrowserContextRegistry({
       readIdentity: vi.fn(async () => ({ revision: 1, state: EMPTY_STATE })),
       checkpointIdentity,
-      loadBrowserType: vi.fn(async () => ({
-        launch: vi.fn(async () => browser),
-      } as unknown as BrowserType)),
-      resolveResource: vi.fn(async () => ({
-        revision: 'chromium-1212',
-        executablePath: '/managed/chromium',
-      })),
+      connectBrowser: async () => browser,
     });
 
     await registry.getContext(binding('a'));
@@ -486,43 +459,40 @@ describe('BrowserContextRegistry', () => {
     await vi.waitFor(() => expect(onContextClosed).toHaveBeenCalledWith('a'));
   });
 
-  it('preserves the selected tab and close-successor order across MCP reattach', async () => {
-    const a = fakePage('a');
-    const b = fakePage('b');
-    const c = fakePage('c');
-    let pages = [a, b, c];
+  it('keeps Playwright page order and cleans up routes when a borrow ends', async () => {
+    const pages = [fakePage('a'), fakePage('b'), fakePage('c')];
     const context = fakeContext();
     vi.mocked(context.pages).mockImplementation(() => pages);
     const { registry } = harness([context]);
-
-    const firstBackend = await registry.getContext(binding('a'));
-    expect(firstBackend.pages().map(candidate => candidate.url())).toEqual(['a', 'b', 'c']);
-    registry.reconcileTabAction('a', 'select', 1);
-    pages = [a, c];
-    registry.reconcileTabAction('a', 'close', undefined);
-
-    const afterClose = await registry.getContext(binding('a'));
-    expect(afterClose.pages().map(candidate => candidate.url())).toEqual(['c', 'a']);
+    const first = await registry.getContext(binding('a'));
+    const handler = vi.fn();
+    await first.route('**/*', handler);
+    expect(first.pages().map(page => page.url())).toEqual(['a', 'b', 'c']);
+    await first.close();
+    await first.close();
+    expect(context.unroute).toHaveBeenCalledExactlyOnceWith('**/*', handler);
+    pages.splice(1, 1);
+    const next = await registry.getContext(binding('a'));
+    expect(next.pages().map(page => page.url())).toEqual(['a', 'c']);
+    await registry.shutdown();
   });
 
-  it('moves a provisional Context and connection ownership to the canonical Session id', async () => {
-    vi.useFakeTimers();
-    try {
-      const context = fakeContext();
-      const { registry, browser } = harness([context]);
-
-      registry.retainConnection('pending-a');
-      await registry.getContext(binding('pending-a'));
-      expect(registry.rekeyProductSession('pending-a', 'real-a')).toBe(true);
-      await registry.getContext(binding('real-a'));
-      expect(browser.newContext).toHaveBeenCalledOnce();
-
-      registry.releaseConnection('real-a');
-      await vi.advanceTimersByTimeAsync(15_000);
-      expect(context.close).toHaveBeenCalledOnce();
-    } finally {
-      vi.useRealTimers();
-    }
+  it('joins simultaneous Context creation and releases only the active borrow listeners', async () => {
+    const context = fakeContext();
+    const { registry, browser } = harness([context]);
+    const [first, second] = await Promise.all([registry.getContext(binding('a')), registry.getContext(binding('a'))]);
+    expect(browser.newContext).toHaveBeenCalledOnce();
+    const ended = vi.fn();
+    const active = vi.fn();
+    first.on('page', ended);
+    second.on('page', active);
+    await first.close();
+    (context as unknown as EventEmitter).emit('page', fakePage('live'));
+    expect(ended).not.toHaveBeenCalled();
+    expect(active).toHaveBeenCalledOnce();
+    await second.close();
+    await registry.shutdown();
+    expect(context.close).toHaveBeenCalledOnce();
   });
 
   it('surfaces Context close failure without dropping the live owner', async () => {

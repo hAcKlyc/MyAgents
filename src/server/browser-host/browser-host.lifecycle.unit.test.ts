@@ -1,234 +1,855 @@
-import { EventEmitter } from 'node:events';
-import type { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import type { Browser, BrowserContext, BrowserType } from 'playwright';
-import { describe, expect, it, vi } from 'vitest';
+import { IncomingMessage, ServerResponse } from 'node:http';
+import { Socket } from 'node:net';
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  binding,
+  cancel,
+  execution,
+  gateway,
+  success,
+  tool,
+} from './gateway.test-support';
+import {
+  UnconfirmedBrowserAcquire,
+  type WorkerClient,
+  type WorkerReply,
+} from './worker-client';
+import { observeBrowserReceipt, settleBrowserTurn } from './execution';
 
-import { PlaywrightBrowserHost } from './browser-host';
-import { BrowserContextRegistry, type BrowserContextRegistryDependencies } from './context-registry';
-
-const AUTHORITY = '127.0.0.1:31415';
-const EMPTY_STATE = { cookies: [], origins: [] };
-
-class SyntheticContext extends EventEmitter {
-  closed = false;
-  pages() { return []; }
-  async cookies() { return []; }
-  async addCookies() {}
-  _setAllowedProtocols() {}
-  _setAllowedDirectories() {}
-  async close() { this.closed = true; this.emit('close'); }
-}
-
-function setup(overrides: Partial<BrowserContextRegistryDependencies> = {}) {
-  const contexts: SyntheticContext[] = [];
-  const browser = Object.assign(new EventEmitter(), {
-    isConnected: () => true,
-    newContext: async () => {
-      const context = new SyntheticContext();
-      contexts.push(context);
-      return context as unknown as BrowserContext;
-    },
-    close: async () => {},
-  }) as unknown as Browser;
-  const checkpointIdentity = vi.fn(async (_id, _base, _observed, state) => ({
-    revision: 2, state, conflictCount: 0,
-  }));
-  const registry = new BrowserContextRegistry({
-    readIdentity: async () => ({ revision: 1, state: EMPTY_STATE }),
-    checkpointIdentity,
-    resolveResource: async () => ({ revision: 'synthetic', executablePath: '/synthetic/chromium' }),
-    loadBrowserType: async () => ({ launch: async () => browser }) as unknown as BrowserType,
-    ...overrides,
-  });
-  let owner = 'session-a';
-  const host = new PlaywrightBrowserHost(31415, {
-    registry,
-    verifyCapability: async () => ({
-      productSessionId: owner, workspacePath: '/workspace/browser-lifecycle', hostGeneration: 1,
+const fixtures: ReturnType<typeof gateway>[] = [];
+function setup(stillSelected?: () => boolean) {
+  let owner = execution;
+  const marker = vi.fn(
+    async (_session: string, _root: string, _register: boolean) => true,
+  );
+  const acquire = vi.fn<WorkerClient['acquire']>(
+    async (productSessionId, headless) => ({
+      productSessionId,
+      workspacePath: execution.workspacePath,
+      headless,
+      assignmentId: 'test',
+      token: 't',
+      port: 5,
+      workerId: 'w',
     }),
+  );
+  const send = vi.fn<WorkerClient['send']>(async (_target, _kind, data) =>
+    data.name === 'browser_close'
+      ? { ...success, pageState: 'closed' }
+      : success,
+  );
+  const release = vi.fn<WorkerClient['release']>(async () => true);
+  const h = gateway({
+    stillSelected,
+    marker,
+    client: { acquire, send, release },
+    authorize: () => owner,
   });
-  function request(body: unknown, sessionId?: string, signal?: AbortSignal) {
-    return host.handleRequest(new Request(`http://${AUTHORITY}/mcp/playwright`, {
-      method: 'POST', signal,
-      headers: {
-        Authorization: `Bearer ${'a'.repeat(32)}`, Host: AUTHORITY,
-        'Content-Type': 'application/json', Accept: 'application/json, text/event-stream',
-        ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
-      },
-      body: JSON.stringify(body),
-    }));
-  }
-  async function initialize() {
-    const response = await request({
-      jsonrpc: '2.0', id: 1, method: 'initialize',
-      params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'synthetic', version: '1' } },
-    });
-    return String(response.headers.get('mcp-session-id'));
-  }
-  const call = (id: number, name = 'browser_cookie_list') => ({
-    jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: {} },
-  });
-  return { host, registry, contexts, checkpointIdentity, request, initialize, call, adopt: (id: string) => { owner = id; } };
+  fixtures.push(h);
+  return {
+    ...h,
+    marker,
+    acquire,
+    send,
+    release,
+    continueGoal: () => {
+      owner = { ...execution, turnId: 'next' };
+    },
+    next: () => {
+      owner = { ...execution, turnId: 'next', root: 'independent' };
+    },
+  };
 }
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(fixtures.splice(0).map((h) => h.host.shutdown()));
+});
 
-describe('managed Browser with the installed MCP protocol and transport', () => {
-  it('uses the adopted owner when the first tool follows provisional initialization', async () => {
+it('cancels only the second waiter, matching types and connection', async () => {
+  const h = setup();
+  const a = await h.init(),
+    b = await h.init();
+  const gate = Promise.withResolvers<WorkerReply>();
+  h.send.mockImplementationOnce(() => gate.promise);
+  const first = h.call(a, 'browser_snapshot', {}, 1);
+  await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
+  const second = h.call(a, 'browser_snapshot', {}, '1');
+  await h.post(cancel(1), b);
+  expect((await h.post(tool('browser_snapshot', 1), a)).status).toBe(409);
+  await h.post(cancel('1'), a);
+  expect(await second).toMatchObject({ isError: true });
+  gate.resolve(success);
+  expect(await first).toEqual(success.result);
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it.each(['notification', 'DELETE', 'abort', 'shutdown'] as const)(
+  'drains a resource waiter on %s',
+  async (action) => {
     const h = setup();
-    h.adopt('pending-a');
-    const sessionId = await h.initialize();
-    h.adopt('real-a');
-    try {
-      expect(await (await h.request(h.call(2), sessionId)).json()).not.toHaveProperty('result.isError', true);
-      await h.request(h.call(3, 'browser_close'), sessionId);
-      expect(h.contexts).toHaveLength(1);
-      expect(h.contexts[0].closed).toBe(true);
-      expect(h.checkpointIdentity).toHaveBeenCalledWith('real-a', expect.anything(), expect.anything(), EMPTY_STATE);
-    } finally { await h.host.shutdown(); }
-  });
+    const sid = await h.init();
+    h.acquire.mockImplementationOnce(
+      (_id, _mode, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {
+            once: true,
+          });
+        }),
+    );
+    const abort = new AbortController();
+    const first = h.call(sid, 'browser_snapshot', {}, 2, abort.signal);
+    await vi.waitFor(() => expect(h.acquire).toHaveBeenCalledOnce());
+    if (action === 'DELETE') expect((await h.close(sid)).ok).toBe(true);
+    if (action === 'abort') abort.abort();
+    if (action === 'shutdown') await h.host.shutdown();
+    if (action === 'notification') await h.post(cancel(2), sid);
+    expect(await first).toMatchObject({ isError: true });
+    expect(h.send).not.toHaveBeenCalled();
+    expect(h.marker).not.toHaveBeenCalled();
+  },
+);
 
-  it.each(['notification', 'batched notification', 'abort', 'replacement', 'retirement', 'shutdown'] as const)(
-    'drains actual resource acquisition on %s and releases the Host', async mode => {
-      let resourceSignal: AbortSignal | undefined;
-      const h = setup({ resolveResource: signal => {
-        if (resourceSignal) return Promise.resolve({ revision: 'synthetic', executablePath: '/synthetic/chromium' });
-        return new Promise((_resolve, reject) => {
-          resourceSignal = signal;
-          signal!.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
-        });
-      } });
-      const sessionId = await h.initialize();
-      const controller = new AbortController();
-      let settled = false;
-      const pending = h.request(h.call(2), sessionId, controller.signal).then(response => {
-        settled = true;
-        return response;
+it('keeps the current owner across discovery and long SSE, reconnects inside 15s and releases outside it', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const h = setup();
+  const a = await h.init();
+  const b = await h.init();
+  await h.call(a, 'browser_navigate', { url: 'about:blank', headless: true });
+  const sse = await h.post(
+    null,
+    a,
+    undefined,
+    { accept: 'text/event-stream' },
+    'GET',
+  );
+  await sse.body?.cancel();
+  await h.close(b);
+  await vi.advanceTimersByTimeAsync(17000);
+  expect(h.release).not.toHaveBeenCalled();
+  await h.close(a);
+  await vi.advanceTimersByTimeAsync(1000);
+  const c = await h.init();
+  expect(await h.call(c, 'browser_snapshot')).toEqual(success.result);
+  expect(h.acquire).toHaveBeenCalledOnce();
+  expect(h.host.browser.status().headless).toBe(true);
+  expect(
+    await h.call(c, 'browser_navigate', { headless: false }),
+  ).toMatchObject({ isError: true });
+  await h.close(c);
+  await vi.advanceTimersByTimeAsync(16000);
+  expect(h.release).toHaveBeenCalledOnce();
+});
+
+it('closes idempotently and reopens on the same outer connection', async () => {
+  const h = setup();
+  const id = await h.init();
+  for (const name of [
+    'browser_close',
+    'browser_snapshot',
+    'browser_close',
+    'browser_close',
+    'browser_navigate',
+  ]) {
+    expect((await h.call(id, name)).isError).not.toBe(true);
+  }
+  expect(h.acquire).toHaveBeenCalledTimes(2);
+  expect(h.release).toHaveBeenCalledOnce();
+});
+
+it('does not dispatch on a failed durable write, nor keep a dormant allocation', async () => {
+  const h = setup();
+  h.marker.mockRejectedValueOnce(new Error('disk full'));
+  const id = await h.init();
+  expect(JSON.stringify(await h.call(id, 'browser_click'))).toContain(
+    'BROWSER_NOT_EXECUTED',
+  );
+  expect(h.release).toHaveBeenCalledOnce();
+  expect(h.send).not.toHaveBeenCalled();
+  expect(h.host.browser.status().page).toBe('idle');
+});
+
+it('registers one fence per execution, retaining it when website or delivery is unconfirmed', async () => {
+  const h = setup();
+  const id = await h.init();
+  const request = h.request(tool('browser_click', 2), id);
+  const outgoing = new ServerResponse(new IncomingMessage(new Socket()));
+  const r = await h.host.handleRequest(request, outgoing);
+  expect((await r.json()).result).toEqual(success.result);
+  outgoing.emit('close');
+  expect(JSON.stringify(await h.call(id, 'browser_click'))).toContain(
+    'BROWSER_DELIVERY_UNCONFIRMED',
+  );
+  expect(h.host.browser.status().deliveryUnconfirmed).toBe(true);
+  expect(await h.call(id, 'browser_snapshot')).toEqual(success.result);
+  expect(h.marker).toHaveBeenCalledOnce();
+  h.next();
+  expect(await h.call(id, 'browser_click')).toEqual(success.result);
+  expect(h.host.browser.status().deliveryUnconfirmed).toBeUndefined();
+  expect(await h.call(id, 'browser_type')).toEqual(success.result);
+  expect(h.marker).toHaveBeenCalledTimes(2);
+  observeBrowserReceipt(
+    execution.sessionId,
+    'next',
+    'one',
+    'mcp__myagents-browser__browser_click',
+    false,
+  );
+  observeBrowserReceipt(
+    execution.sessionId,
+    'next',
+    'two',
+    'mcp__myagents-browser__browser_type',
+    false,
+  );
+  settleBrowserTurn({
+    ...execution,
+    turnId: 'next',
+    status: 'complete',
+  });
+  expect(h.marker).toHaveBeenLastCalledWith(
+    execution.sessionId,
+    'independent',
+    false,
+  );
+});
+
+it('prevents reissuing an interrupted operation after restart using the persisted original execution', async () => {
+  const h = setup();
+  const sid = await h.init();
+  h.send.mockRejectedValueOnce(new Error('response interrupted'));
+  expect(
+    JSON.stringify(await h.call(sid, 'browser_navigate', { headless: true })),
+  ).toContain('BROWSER_OUTCOME_UNKNOWN');
+  expect(JSON.stringify(await h.call(sid, 'browser_navigate'))).toContain(
+    'BROWSER_OUTCOME_UNKNOWN',
+  );
+  expect(h.acquire).toHaveBeenCalledOnce();
+  const other = setup();
+  other.marker.mockResolvedValueOnce(false);
+  expect(
+    JSON.stringify(await other.call(await other.init(), 'browser_navigate')),
+  ).toContain('BROWSER_OUTCOME_UNKNOWN');
+  expect(other.send).not.toHaveBeenCalled();
+  expect(other.release).toHaveBeenCalledOnce();
+  h.next();
+  expect(await h.call(sid, 'browser_navigate')).toEqual(success.result);
+  expect(h.acquire.mock.calls[1][1]).toBe(true);
+});
+
+it('does not acknowledge handoff before the running operation settles and rejects old controls', async () => {
+  const h = setup();
+  const id = await h.init();
+  await h.call(id, 'browser_snapshot');
+  const instance = h.host.browser.status().instance;
+  const gate = Promise.withResolvers<WorkerReply>();
+  h.send.mockImplementationOnce(() => gate.promise);
+  const op = h.call(id, 'browser_click');
+  await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(2));
+  const control = h.host.browser.control('takeover', instance);
+  expect(h.host.browser.status().page).toBe('stopping');
+  expect(JSON.stringify(await h.call(id, 'browser_click'))).toContain(
+    'BROWSER_MANUAL',
+  );
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  gate.resolve(success);
+  await op;
+  expect((await control).page).toBe('manual');
+  expect((await h.host.browser.control('close', 'old')).reason).toBe(
+    'BROWSER_STALE_TARGET',
+  );
+  expect((await h.host.browser.control('resume', instance)).page).toBe('open');
+});
+
+it('treats stale references as a rejected target, not an uncertain effect', async () => {
+  const h = setup();
+  const id = await h.init();
+  await h.call(id, 'browser_snapshot');
+  h.send.mockResolvedValueOnce({
+    ok: false,
+    pageState: 'open',
+    code: 'BROWSER_STALE_REFERENCE',
+  });
+  expect(JSON.stringify(await h.call(id, 'browser_click'))).toContain(
+    'BROWSER_STALE_REFERENCE',
+  );
+  expect(await h.call(id, 'browser_snapshot')).toEqual(success.result);
+  expect(h.acquire).toHaveBeenCalledWith(
+    binding.productSessionId,
+    false,
+    expect.any(AbortSignal),
+  );
+});
+
+it('keeps manual pages across disconnect, status timeout, idle discovery and reconnect until explicit close', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const h = setup();
+  const first = await h.init();
+  await h.call(first, 'browser_navigate', { url: 'about:blank' });
+  const instance = h.host.browser.status().instance;
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  expect((await h.host.browser.control('takeover', instance)).page).toBe(
+    'manual',
+  );
+  await h.close(first);
+  await vi.advanceTimersByTimeAsync(360_000);
+  const second = await h.init();
+  expect(JSON.stringify(await h.call(second, 'browser_click'))).toContain(
+    'BROWSER_MANUAL',
+  );
+  h.send.mockRejectedValueOnce(new Error('temporary timeout'));
+  expect((await h.host.browser.control('status')).page).toBe('manual');
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  expect((await h.host.browser.control('status')).reason).toBeUndefined();
+  expect(h.release).not.toHaveBeenCalled();
+  h.send.mockResolvedValueOnce({
+    ...success,
+    pageState: 'closed',
+    saveState: 'partial',
+  });
+  expect(await h.host.browser.control('close', instance)).toMatchObject({
+    page: 'idle',
+    saved: 'partial',
+  });
+  expect(h.release).toHaveBeenCalledOnce();
+});
+
+it('a late close of A cannot retire a reopened page B', async () => {
+  const h = setup();
+  const browser = h.host.browser;
+  const sid = await h.init();
+  await h.call(sid, 'browser_snapshot');
+  const old = browser.status().instance;
+  const gate = Promise.withResolvers<WorkerReply>();
+  h.send.mockImplementationOnce(() => gate.promise);
+  const first = browser.control('close', old);
+  await browser.control('close', old);
+  await h.call(sid, 'browser_navigate', { url: 'about:blank' });
+  const current = browser.status().instance;
+  expect(current).toBeDefined();
+  expect(current).not.toBe(old);
+  gate.reject(new Error('late timeout'));
+  expect(await first).toMatchObject({ page: 'open', instance: current });
+  expect(await h.call(sid, 'browser_snapshot')).toEqual(success.result);
+  expect(h.release).toHaveBeenCalledOnce();
+  expect(h.acquire).toHaveBeenCalledTimes(2);
+});
+
+it.each(['task', 'goal'] as const)(
+  'returns an unattended %s page and keeps the fence without DELETE',
+  async (kind) => {
+    const h = setup();
+    const sid = await h.init();
+    await h.call(sid, 'browser_navigate');
+    h.send.mockResolvedValueOnce({
+      ...success,
+      result: { ...success.result, isError: true },
+    });
+    expect((await h.call(sid, 'browser_click')).isError).toBe(true);
+    const terminal = {
+      ...execution,
+      turnOwner: { kind, id: 'owner' },
+      status: 'complete' as const,
+    };
+    settleBrowserTurn({ ...terminal, turnId: 'wrong' });
+    expect(h.release).not.toHaveBeenCalled();
+    settleBrowserTurn(terminal);
+    expect(h.release).toHaveBeenCalledOnce();
+    expect(h.host.browser.status()).toMatchObject({
+      page: 'idle',
+      unknown: true,
+    });
+    expect(h.marker.mock.calls).toEqual([
+      [execution.sessionId, execution.root, true],
+    ]);
+    h.next();
+    expect(await h.call(sid, 'browser_navigate')).toEqual(success.result);
+    settleBrowserTurn(terminal);
+    expect(h.host.browser.status().page).toBe('open');
+    expect(h.release).toHaveBeenCalledOnce();
+    expect(h.acquire).toHaveBeenCalledTimes(2);
+  },
+);
+
+it('a terminal Task preserves manual control across an idle interval', async () => {
+  const h = setup();
+  const sid = await h.init();
+  const browser = h.host.browser;
+  await h.call(sid, 'browser_snapshot');
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  await browser.control('takeover', browser.status().instance);
+  settleBrowserTurn({
+    ...execution,
+    turnOwner: { kind: 'task', id: 't' },
+    status: 'complete',
+  });
+  expect(h.release).not.toHaveBeenCalled();
+  expect(browser.status().page).toBe('manual');
+});
+
+it('task completion does not close an existing desktop page reused by the Task', async () => {
+  const h = setup();
+  const sid = await h.init();
+  await h.call(sid, 'browser_snapshot');
+  h.next();
+  await h.call(sid, 'browser_snapshot');
+  settleBrowserTurn({
+    ...execution,
+    turnId: 'next',
+    turnOwner: { kind: 'task', id: 't' },
+    status: 'complete',
+  });
+  expect(h.release).not.toHaveBeenCalled();
+  expect(h.host.browser.status().page).toBe('open');
+});
+
+it('retains a durable record on apparent success without the actual native tool receipt', async () => {
+  const h = setup();
+  const sid = await h.init();
+  await h.call(sid, 'browser_navigate');
+  await h.call(sid, 'browser_navigate');
+  observeBrowserReceipt(
+    execution.sessionId,
+    execution.turnId,
+    'one',
+    'mcp__myagents-browser__browser_navigate',
+    false,
+  );
+  observeBrowserReceipt(
+    execution.sessionId,
+    execution.turnId,
+    'one',
+    'mcp__myagents-browser__browser_navigate',
+    false,
+  );
+  observeBrowserReceipt(
+    'unrelated',
+    execution.turnId,
+    'two',
+    'mcp__myagents-browser__browser_navigate',
+    false,
+  );
+  settleBrowserTurn({
+    ...execution,
+    status: 'complete',
+  });
+  expect(h.marker).toHaveBeenCalledOnce();
+  expect(h.host.browser.status().deliveryUnconfirmed).toBe(true);
+  h.continueGoal();
+  h.marker.mockResolvedValueOnce(false);
+  const retry = await h.call(sid, 'browser_click');
+  expect(JSON.stringify(retry)).toContain('BROWSER_DELIVERY_UNCONFIRMED');
+  expect(h.send).toHaveBeenCalledTimes(2);
+  expect(h.host.browser.status().unknown).not.toBe(true);
+});
+it('cancels a suspended modal after the prompt POST has ended', async () => {
+  const h = setup();
+  const sid = await h.init();
+  await h.call(sid, 'browser_navigate');
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'modal' });
+  await h.call(sid, 'browser_run_code', {}, 'modal');
+  await h.post(cancel('modal'), sid);
+  expect(h.host.browser.status()).toMatchObject({
+    page: 'lost',
+    unknown: true,
+  });
+  expect(h.release).toHaveBeenCalledOnce();
+});
+
+it('returns cancellation while the marker is still pending and never dispatches on late completion', async () => {
+  const h = setup();
+  const id = await h.init();
+  const write = Promise.withResolvers<boolean>();
+  h.marker.mockImplementationOnce(() => write.promise);
+  const pending = h.call(id, 'browser_navigate', { url: 'about:blank' }, 31);
+  await vi.waitFor(() => expect(h.marker).toHaveBeenCalledOnce());
+  await h.post(cancel(31), id);
+  expect(JSON.stringify(await pending)).toContain('BROWSER_CANCELLED');
+  write.resolve(true);
+  await vi.waitFor(() => expect(h.release).toHaveBeenCalledOnce());
+  expect(h.send).not.toHaveBeenCalled();
+});
+
+it('does not invalidate a queued first navigation on an idle, idempotent close', async () => {
+  const h = setup();
+  const browser = h.host.browser;
+  const signal = new AbortController().signal;
+  const closed = browser.call('session', binding, 'browser_close', {}, signal);
+  const opening = browser.call(
+    'session',
+    binding,
+    'browser_navigate',
+    { url: 'about:blank' },
+    signal,
+  );
+  expect((await closed).isError).not.toBe(true);
+  expect((await opening).isError).not.toBe(true);
+  expect(h.acquire).toHaveBeenCalledOnce();
+  expect(h.send).toHaveBeenCalledOnce();
+});
+
+it('records phase durations without credentials, content, paths, or request identities', async () => {
+  const h = setup();
+  const sid = await h.init();
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    await h.call(
+      sid,
+      'browser_navigate',
+      { url: 'http://localhost/private-target' },
+      'sensitive-request',
+    );
+    const trace = log.mock.calls
+      .map((call) => call.join(' '))
+      .find((line) => line.includes('phase=browser_operation'));
+    expect(trace).toContain('detail.first=true');
+    for (const field of ['queuedMs', 'prepareMs', 'executeMs'])
+      expect(trace).toContain(field + '=');
+    for (const field of [
+      'private-target',
+      'sensitive-request',
+      sid,
+      execution.sessionId,
+      execution.workspacePath,
+    ])
+      expect(trace).not.toContain(field);
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it.each(['cancel', 'DELETE'])(
+  'keeps B queued across %s of the first caller A during registration',
+  async (method) => {
+    const h = setup();
+    const a = await h.init(),
+      b = await h.init();
+    const write = Promise.withResolvers<boolean>();
+    h.marker.mockImplementationOnce(() => write.promise);
+    const first = h.call(a, 'browser_navigate', { url: 'about:blank#A' }, 1);
+    await vi.waitFor(() => expect(h.marker).toHaveBeenCalledOnce());
+    const other = h.call(b, 'browser_navigate', { url: 'about:blank#B' }, 1);
+    if (method === 'cancel') await h.post(cancel(1), a);
+    else await h.close(a);
+    expect(JSON.stringify(await first)).toContain('BROWSER_CANCELLED');
+    write.resolve(true);
+    expect(await other).toEqual(success.result);
+    expect(h.send).toHaveBeenCalledOnce();
+    expect(h.send.mock.calls[0][2]).toMatchObject({
+      arguments: { url: 'about:blank#B' },
+    });
+    expect(h.host.browser.isBusinessConnection(b)).toBe(true);
+  },
+);
+
+it.each(['reopen', 'timer'])(
+  'releases the same orphaned slot on %s after losing a retirement request',
+  async (mode) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const h = setup();
+    const sid = await h.init();
+    await h.call(sid, 'browser_snapshot');
+    h.release.mockResolvedValueOnce(false);
+    const closed = await h.call(sid, 'browser_close');
+    expect(JSON.stringify(closed)).toContain('BROWSER_CLEANUP_PENDING');
+    expect(h.host.browser.status().reason).toBe('BROWSER_CLEANUP_PENDING');
+    if (mode === 'timer') {
+      await vi.advanceTimersByTimeAsync(5100);
+      expect(h.release).toHaveBeenCalledTimes(2);
+    }
+    expect(
+      await h.call(sid, 'browser_navigate', { url: 'about:blank' }),
+    ).toEqual(success.result);
+    expect(h.release).toHaveBeenCalledTimes(2);
+    expect(h.release.mock.calls[1][0]).toBe(h.release.mock.calls[0][0]);
+    expect(h.acquire.mock.invocationCallOrder[1]).toBeGreaterThan(
+      h.release.mock.invocationCallOrder[1],
+    );
+    expect(h.host.browser.status().reason).toBeUndefined();
+  },
+);
+
+it('reconciles a lost handback reply against the actual page epoch', async () => {
+  const h = setup();
+  const sid = await h.init();
+  await h.call(sid, 'browser_snapshot');
+  const browser = h.host.browser;
+  const instance = browser.status().instance;
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  await browser.control('takeover', instance);
+  h.send.mockRejectedValueOnce(new Error('reply lost'));
+  await browser.control('resume', instance);
+  expect(browser.manual).toBe(true);
+  h.send.mockResolvedValueOnce({ ...success, pageEpoch: 'refreshed' });
+  expect((await browser.control('status')).page).toBe('open');
+  expect(browser.manual).toBe(false);
+  expect(await h.call(sid, 'browser_press_key', { key: 'Escape' })).toEqual(
+    success.result,
+  );
+  expect(h.send.mock.calls.at(-1)?.[2]).toMatchObject({
+    pageEpoch: 'refreshed',
+  });
+});
+
+it('retires a window closed during hidden manual control without a UI poll', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  const h = setup();
+  const sid = await h.init();
+  await h.call(sid, 'browser_snapshot');
+  const browser = h.host.browser;
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  await browser.control('takeover', browser.status().instance);
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'closed' });
+  await vi.advanceTimersByTimeAsync(10100);
+  expect(h.release).toHaveBeenCalledOnce();
+  expect(browser.status().page).toBe('lost');
+});
+
+it('does not reacquire before cancelling a reservation with no known assignment ID', async () => {
+  const h = setup();
+  const sid = await h.init();
+  const cleanup = vi
+    .fn(async () => true)
+    .mockResolvedValueOnce(false)
+    .mockResolvedValueOnce(false);
+  h.acquire.mockRejectedValueOnce(new UnconfirmedBrowserAcquire(cleanup));
+  expect((await h.call(sid, 'browser_snapshot')).isError).toBe(true);
+  expect(JSON.stringify(await h.call(sid, 'browser_snapshot'))).toContain(
+    'BROWSER_CLEANUP_PENDING',
+  );
+  expect(h.acquire).toHaveBeenCalledOnce();
+  expect(await h.call(sid, 'browser_snapshot')).toEqual(success.result);
+  expect(cleanup).toHaveBeenCalledTimes(3);
+  expect(h.acquire).toHaveBeenCalledTimes(2);
+});
+
+it('refuses late dispatch in a new turn of the same Goal', async () => {
+  const h = setup();
+  const id = await h.init();
+  const write = Promise.withResolvers<boolean>();
+  h.marker.mockImplementationOnce(() => write.promise);
+  const pending = h.call(id, 'browser_click', {}, 31);
+  await vi.waitFor(() => expect(h.marker).toHaveBeenCalledOnce());
+  h.continueGoal();
+  write.resolve(true);
+  expect((await pending).isError).toBe(true);
+  expect(h.send).not.toHaveBeenCalled();
+  expect(h.release).toHaveBeenCalledOnce();
+});
+
+it.each(['flush-disconnect', 'failure', 'received'])(
+  'accounts for native consumption after HTTP completion (%s)',
+  async (mode) => {
+    const h = setup();
+    const id = await h.init();
+    await h.call(id, 'browser_click');
+    if (mode !== 'flush-disconnect')
+      observeBrowserReceipt(
+        execution.sessionId,
+        execution.turnId,
+        'receipt',
+        'mcp__myagents-browser__browser_click',
+        mode === 'failure',
+      );
+    await h.close(id);
+    const other = await h.init();
+    const retry = await h.call(other, 'browser_click');
+    if (mode === 'received') {
+      expect(retry).toEqual(success.result);
+      expect(h.send).toHaveBeenCalledTimes(2);
+    } else {
+      expect(JSON.stringify(retry)).toContain('BROWSER_DELIVERY_UNCONFIRMED');
+      expect(h.host.browser.status().deliveryUnconfirmed).toBe(true);
+      expect(h.send).toHaveBeenCalledOnce();
+      expect(await h.call(other, 'browser_snapshot')).toEqual(success.result);
+    }
+  },
+);
+it('does not grant a different connection or later execution access to an outstanding confirmation', async () => {
+  const h = setup();
+  const a = await h.init(),
+    b = await h.init();
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'modal' });
+  await h.call(a, 'browser_run_code');
+  const answer = () => h.call(a, 'browser_handle_dialog', { accept: true });
+  expect(
+    JSON.stringify(await h.call(b, 'browser_handle_dialog', { accept: true })),
+  ).toContain('BROWSER_STALE_TARGET');
+  h.continueGoal();
+  expect(JSON.stringify(await answer())).toContain('BROWSER_STALE_TARGET');
+  h.next();
+  expect(JSON.stringify(await answer())).toContain('BROWSER_STALE_TARGET');
+  expect(
+    h.send.mock.calls.some(
+      ([, , data]) => data.name === 'browser_handle_dialog',
+    ),
+  ).toBe(false);
+});
+it('expires after a failed takeover and ordinary completion with no remaining business connection', async () => {
+  const h = setup();
+  const id = await h.init();
+  await h.call(id, 'browser_snapshot');
+  const browser = h.host.browser;
+  const gate = Promise.withResolvers<WorkerReply>();
+  h.send.mockImplementationOnce(() => gate.promise);
+  const running = h.call(id, 'browser_run_code');
+  await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(2));
+  expect(
+    (await browser.control('takeover', browser.status().instance)).reason,
+  ).toBe('BROWSER_HANDOFF_BLOCKED');
+  expect(browser.manual).toBe(false);
+  gate.resolve(success);
+  await running;
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  await h.close(id);
+  await vi.advanceTimersByTimeAsync(17000);
+  expect(h.release).toHaveBeenCalledOnce();
+  expect(browser.status().page).toBe('lost');
+}, 10000);
+
+it.each([
+  ['terminal-first', 'manual'],
+  ['terminal-first', 'open'],
+  ['timeout-first', 'open'],
+] as const)(
+  'settles an interrupted Task handoff (%s, observed %s) with no DELETE',
+  async (order, pageState) => {
+    const h = setup();
+    const sid = await h.init();
+    const browser = h.host.browser;
+    await h.call(sid, 'browser_snapshot');
+    const gate = Promise.withResolvers<WorkerReply>();
+    h.send.mockImplementationOnce(() => gate.promise);
+    h.send.mockResolvedValueOnce({ ...success, pageState });
+    const takeover = browser.control('takeover', browser.status().instance);
+    const finish = () =>
+      settleBrowserTurn({
+        ...execution,
+        status: 'complete',
+        turnOwner: { kind: 'task', id: 'periodic' },
       });
-      await vi.waitFor(() => expect(resourceSignal).toBeDefined());
-      let retiring: Promise<unknown> | undefined;
-      if (mode === 'notification') {
-        await h.request({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 99 } }, sessionId);
-        expect(resourceSignal!.aborted).toBe(false);
-        await h.request({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } }, sessionId);
-      } else if (mode === 'batched notification') {
-        await h.request([{ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } }], sessionId);
-      } else if (mode === 'abort') controller.abort();
-      else if (mode === 'replacement') await h.initialize();
-      else if (mode === 'retirement') retiring = h.host.retireProductSession('session-a');
-      else retiring = h.host.shutdown();
-      try {
-        await vi.waitFor(() => expect(settled).toBe(true));
-        expect(resourceSignal!.aborted).toBe(true);
-        await pending;
-        await retiring;
-        if (mode === 'notification' || mode === 'batched notification' || mode === 'abort') {
-          const retry = await (await h.request(h.call(4), sessionId)).json();
-          expect(retry.result.isError).not.toBe(true);
-          expect(h.contexts).toHaveLength(1);
-        }
-        await h.host.shutdown();
-      } finally { void h.host.shutdown(); }
-    },
+    if (order === 'terminal-first') finish();
+    expect(h.release).not.toHaveBeenCalled();
+    gate.reject(new Error('lost control acknowledgement'));
+    await takeover;
+    if (order === 'timeout-first') finish();
+    await vi.waitFor(() =>
+      expect(browser.status().page).toBe(
+        pageState === 'manual' ? 'manual' : 'idle',
+      ),
+    );
+    if (pageState === 'manual') expect(h.release).not.toHaveBeenCalled();
+    else {
+      expect(h.release).toHaveBeenCalledOnce();
+      h.next();
+      expect(await h.call(sid, 'browser_navigate')).toEqual(success.result);
+    }
+  },
+);
+
+it('retires hidden manual pages when the global switch is disabled', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+  let selected = true;
+  const h = setup(() => selected);
+  const id = await h.init();
+  await h.call(id, 'browser_snapshot');
+  const browser = h.host.browser;
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'manual' });
+  await browser.control('takeover', browser.status().instance);
+  await h.close(id);
+  selected = false;
+  await vi.advanceTimersByTimeAsync(10100);
+  expect(h.release).toHaveBeenCalledOnce();
+  expect(browser.manual).toBe(false);
+  expect(browser.status().instance).toBeUndefined();
+});
+
+it.each(['before the old POST rejects', 'while cancellation is in flight'])(
+  'holds independent navigation behind cleanup %s',
+  async (timing) => {
+    const h = setup();
+    const current = Promise.withResolvers<WorkerReply>();
+    const cancelling = Promise.withResolvers<WorkerReply>();
+    const retired = Promise.withResolvers<boolean>();
+    h.send
+      .mockImplementationOnce(() => current.promise)
+      .mockImplementationOnce(() => cancelling.promise);
+    h.release.mockImplementationOnce(() => retired.promise);
+    const browser = h.host.browser;
+    const abort = new AbortController();
+    const original = browser.call(
+      'session',
+      binding,
+      'browser_run_code',
+      { code: 'async () => {}' },
+      abort.signal,
+    );
+    await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
+    const navigate = () =>
+      browser.call(
+        'session',
+        binding,
+        'browser_navigate',
+        { url: 'about:blank' },
+        new AbortController().signal,
+      );
+    const stale = navigate();
+    abort.abort();
+    expect(JSON.stringify(await original)).toContain('BROWSER_OUTCOME_UNKNOWN');
+    expect((await stale).isError).toBe(true);
+    if (timing === 'while cancellation is in flight') {
+      current.reject(Error('socket closed'));
+      await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(2));
+    }
+    expect(JSON.stringify(await navigate())).toContain('BROWSER_OUTCOME_UNKNOWN');
+    h.next();
+    const independent = navigate();
+    if (timing === 'before the old POST rejects') current.reject(Error('late close'));
+    await vi.waitFor(() => expect(h.send).toHaveBeenCalledTimes(2));
+    expect(h.send.mock.calls[1][1]).toBe('cancel');
+    expect(h.acquire).toHaveBeenCalledOnce();
+    cancelling.resolve(success);
+    await vi.waitFor(() => expect(h.release).toHaveBeenCalledOnce());
+    expect(h.acquire).toHaveBeenCalledOnce();
+    retired.resolve(true);
+    expect((await independent).isError).not.toBe(true);
+    expect(h.acquire).toHaveBeenCalledTimes(2);
+    expect(h.send.mock.calls.map(([, kind]) => kind)).toEqual([
+      'execute', 'cancel', 'execute',
+    ]);
+  },
+);
+
+it('ignores late HTTP delivery loss for a queued independent navigation', async () => {
+  const h = setup();
+  const sid = await h.init();
+  const old = Promise.withResolvers<WorkerReply>();
+  const cancellation = Promise.withResolvers<WorkerReply>();
+  h.send
+    .mockImplementationOnce(() => old.promise)
+    .mockImplementationOnce(() => cancellation.promise);
+  const outgoing = new ServerResponse(new IncomingMessage(new Socket()));
+  const response = h.host.handleRequest(
+    h.request(tool('browser_run_code', 17), sid),
+    outgoing,
   );
-
-  it.each(['retirement', 'shutdown'] as const)(
-    'fences acquisition when %s follows dispatch but precedes the lazy factory', async mode => {
-      const resolveResource = vi.fn(async () => ({ revision: 'synthetic', executablePath: '/synthetic/chromium' }));
-      const h = setup({ resolveResource });
-      const sessionId = await h.initialize();
-      const { transport } = (h.host as unknown as {
-        connections: Map<string, { transport: WebStandardStreamableHTTPServerTransport }>;
-      }).connections.get(sessionId)!;
-      const onmessage = transport.onmessage;
-      let retiring: Promise<void> | undefined;
-      transport.onmessage = (message, extra) => {
-        onmessage?.(message, extra);
-        // Real Protocol dispatch defers the tool handler. Retire synchronously
-        // here, before the Context factory can register a Registry waiter.
-        if ('method' in message && message.method === 'tools/call') {
-          retiring = mode === 'retirement' ? h.host.retireProductSession('session-a') : h.host.shutdown();
-        }
-      };
-      try {
-        const response = await (await h.request(h.call(2), sessionId)).json();
-        await retiring;
-        expect(response.result.isError).toBe(true);
-        expect(resolveResource).not.toHaveBeenCalled();
-        expect(h.contexts).toHaveLength(0);
-      } finally { await h.host.shutdown(); }
-    },
+  await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
+  await h.post(cancel(17), sid);
+  expect(await (await response).text()).toContain('BROWSER_OUTCOME_UNKNOWN');
+  h.next();
+  const navigation = h.host.browser.call(
+    'session',
+    binding,
+    'browser_navigate',
+    { url: 'about:blank' },
+    new AbortController().signal,
   );
-
-  it('drains a cancelled established tool before retiring its live Context', async () => {
-    const h = setup();
-    const sessionId = await h.initialize();
-    await h.request(h.call(2), sessionId);
-    const gate = Promise.withResolvers<never[]>();
-    const cookies = vi.spyOn(h.contexts[0], 'cookies').mockImplementationOnce(() => gate.promise);
-    const active = h.request(h.call(3), sessionId);
-    await vi.waitFor(() => expect(cookies).toHaveBeenCalled());
-    await h.request({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 3 } }, sessionId);
-    let retired = false;
-    const retiring = h.host.retireProductSession('session-a').then(() => { retired = true; });
-    expect(retired).toBe(false);
-    expect(h.contexts[0].closed).toBe(false);
-    gate.resolve([]);
-    let settled = false;
-    void active.then(() => { settled = true; });
-    await vi.waitFor(() => expect(settled).toBe(true));
-    await retiring;
-    expect(h.contexts[0].closed).toBe(true);
-    await h.host.shutdown();
-  });
-
-  it('preserves an HTTP abort that precedes lazy Context acquisition and permits retry', async () => {
-    const h = setup();
-    const sessionId = await h.initialize();
-    const controller = new AbortController();
-    controller.abort();
-    const cancelled = await (await h.request(h.call(2), sessionId, controller.signal)).json();
-    expect(cancelled.result.isError).toBe(true);
-    expect(h.contexts).toHaveLength(0);
-    const retry = await (await h.request(h.call(3), sessionId)).json();
-    expect(retry.result.isError).not.toBe(true);
-    expect(h.contexts).toHaveLength(1);
-    await h.host.shutdown();
-  });
-
-  it('remembers cancellation in the same batch before the lazy factory registers acquisition', async () => {
-    const resolveResource = vi.fn(async () => ({ revision: 'synthetic', executablePath: '/synthetic/chromium' }));
-    const h = setup({ resolveResource });
-    const sessionId = await h.initialize();
-    try {
-      const result = await (await h.request([
-        h.call(2), { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 2 } },
-      ], sessionId)).json();
-      const response = Array.isArray(result) ? result[0] : result;
-      expect(response.result.isError).toBe(true);
-      expect(resolveResource).not.toHaveBeenCalled();
-      expect(h.contexts).toHaveLength(0);
-      const retry = await (await h.request(h.call(3), sessionId)).json();
-      expect(retry.result.isError).not.toBe(true);
-      expect(h.contexts).toHaveLength(1);
-    } finally { await h.host.shutdown(); }
-  });
-
-  it('keeps code/file tools but excludes the non-product installer from listing and direct/batched calls', async () => {
-    const h = setup();
-    const sessionId = await h.initialize();
-    try {
-      const catalog = await (await h.request({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, sessionId)).json();
-      const names = catalog.result.tools.map((tool: { name: string }) => tool.name);
-      // Assert removal before issuing the call, so running against the old code cannot install anything.
-      expect(names).not.toContain('browser_install');
-      expect(names).toEqual(expect.arrayContaining(['browser_run_code', 'browser_storage_state', 'browser_set_storage_state', 'browser_file_upload']));
-      const direct = await (await h.request(h.call(3, 'browser_install'), sessionId)).json();
-      expect(direct.result.isError).toBe(true);
-      const batch = await (await h.request([
-        h.call(4, 'browser_install'), { jsonrpc: '2.0', id: 5, method: 'tools/list' },
-      ], sessionId)).json();
-      expect(batch.find((reply: { id: number }) => reply.id === 4).result.isError).toBe(true);
-      expect(batch.find((reply: { id: number }) => reply.id === 5).result.tools.map((tool: { name: string }) => tool.name)).not.toContain('browser_install');
-      expect(h.contexts).toHaveLength(0);
-    } finally { await h.host.shutdown(); }
-  });
+  outgoing.emit('close');
+  old.reject(Error('socket closed'));
+  cancellation.resolve(success);
+  expect((await navigation).isError).not.toBe(true);
+  expect(h.send.mock.calls.map(([, kind]) => kind)).toEqual([
+    'execute', 'cancel', 'execute',
+  ]);
+  expect(h.release).toHaveBeenCalledOnce();
+  expect(h.acquire).toHaveBeenCalledTimes(2);
 });

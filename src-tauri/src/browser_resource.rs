@@ -929,11 +929,23 @@ fn failure_projection(error: &str, updating: bool) -> (&'static str, bool) {
     }
 }
 
+// A live engine may still demand-load files beside the executable. Pin the
+// installed set through exact tree settlement. Only the atomic installation
+// phase is exclusive, never download, verification, or ordinary status reads.
+static RUNTIME_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn pin_runtime() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    RUNTIME_USE.try_read().ok()
+}
+
 fn publish_install(
     staging: &Path,
     platform: &str,
     artifact: &OfficialBrowserArtifact,
 ) -> Result<(), String> {
+    let _exclusive = RUNTIME_USE
+        .try_write()
+        .map_err(|_| "[browser-resource] Browser runtime still in use".to_string())?;
     let target = install_dir(platform)?;
     let backup = runtime_root()?.join(format!(".old-{}", Uuid::new_v4()));
     if let Some(parent) = target.parent() {

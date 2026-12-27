@@ -15,6 +15,38 @@ function metadata(partial: Partial<SessionMetadata> = {}): SessionMetadata {
 }
 
 describe('buildSessionSnapshotPatchUpdates', () => {
+  it('rejects newly introduced browser conflicts before storing a Session patch', () => {
+    const nowIso = '2026-06-24T01:00:00.000Z';
+    const both = ['playwright', 'myagents-browser'];
+    const payload = { mcpEnabledServers: [...both, 'files'] };
+    const baseSnapshot = { mcpEnabledServers: both };
+    for (const existing of [
+      metadata({ mcpEnabledServers: [] }),
+      metadata({ mcpEnabledServers: ['playwright'] }),
+      metadata({ configSnapshotAt: nowIso }),
+    ]) {
+      expect(() => buildSessionSnapshotPatchUpdates({ existing, payload, baseSnapshot, nowIso }))
+        .toThrow(expect.objectContaining({ status: 409 }));
+    }
+    expect(() => buildSessionSnapshotPatchUpdates({
+      existing: metadata(), nowIso, payload: { mcpEnabledServers: ['playwright', 123] as string[] },
+    })).toThrow(expect.objectContaining({ status: 400 }));
+  });
+
+  it('preserves inherited and saved conflicts until an explicit correction', () => {
+    const nowIso = '2026-06-24T01:00:00.000Z';
+    const both = ['myagents-browser', 'playwright'];
+    const baseSnapshot = { mcpEnabledServers: both };
+    const promoted = buildSessionSnapshotPatchUpdates({ existing: metadata(), baseSnapshot, payload: { model: 'new' }, nowIso });
+    expect(promoted.mcpEnabledServers).toEqual(both);
+    for (const existing of [metadata(), metadata(promoted)]) {
+      for (const next of [[...both, 'custom'], ['playwright'], [], null]) {
+        const updates = buildSessionSnapshotPatchUpdates({ existing, baseSnapshot, nowIso, payload: { mcpEnabledServers: next } });
+        expect(updates.mcpEnabledServers).toEqual(next ?? undefined);
+      }
+    }
+  });
+
   it('never imports a paid Agent tier when promoting an old Session and honors explicit resets', () => {
     const args = {
       existing: metadata({ runtime: 'codex', runtimeSource: 'system-cli' }),

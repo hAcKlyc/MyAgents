@@ -39,6 +39,18 @@ describe('buildCodexMcpToolCatalog', () => {
 });
 
 describe('listCodexMcpServerStatuses', () => {
+  it('keeps the active thread and native service on every page of a targeted read', async () => {
+    const name = 'myagents-browser';
+    const call = vi.fn()
+      .mockResolvedValueOnce({ data: [], nextCursor: 'next' })
+      .mockResolvedValueOnce({ data: [server(name, { browser_snapshot: {} })] });
+    await listCodexMcpServerStatuses({ call }, 'active-thread', name);
+    expect(call).toHaveBeenCalledTimes(2);
+    for (const [, params] of call.mock.calls) {
+      expect(params).toMatchObject({ threadId: 'active-thread', serverName: name, detail: 'toolsAndAuthOnly' });
+    }
+  });
+
   it('reads every page from the active thread with tool detail', async () => {
     const playwright = server('playwright', { browser_click: { name: 'browser_click' } });
     const search = server('search', { query: { name: 'query' } });

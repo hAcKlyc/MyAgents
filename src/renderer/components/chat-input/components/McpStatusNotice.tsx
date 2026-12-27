@@ -1,3 +1,4 @@
+import { isReservedBuiltinBrowserMcpId } from '../../../../shared/browserTools';
 import { useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { RedoIcon } from '@/components/icons';
@@ -21,6 +22,12 @@ export function McpStatusNotice({ server, stale, busy, onRetry }: {
   const unreported = server.state === 'unreported';
   const connecting = retrying || acceptedSnapshot === server
     || server.state === 'starting' || server.state === 'queued';
+  if (isReservedBuiltinBrowserMcpId(server.id) && (server.errorCode === 'MCP_DISABLE_PENDING' || server.state === 'ready')) {
+    return <p role="status" className="mt-0.5 text-xs text-[var(--ink-muted)]">
+      {t(server.errorCode === 'MCP_DISABLE_PENDING' ? 'managedBrowser.disabling'
+        : stale ? 'input.mcpStatus.stale' : 'managedBrowser.connected')}
+    </p>;
+  }
   if (server.state === 'ready' || server.state === 'disabled') return null;
   const reason = t(`input.mcpStatus.errors.${server.errorCode ?? 'MCP_STARTUP_FAILED'}`, {
     defaultValue: t('input.mcpStatus.errors.MCP_STARTUP_FAILED'),

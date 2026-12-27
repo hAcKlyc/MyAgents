@@ -4,6 +4,11 @@ import {
   MANAGED_BROWSER_MCP_ID,
   STANDARD_PLAYWRIGHT_MCP_ID,
   applyBuiltinBrowserExecutionToolToggle,
+  hasBrowserSelectionConflict,
+  introducesBrowserSelectionConflict,
+  projectBrowserSelection,
+  browserResultPreview,
+  isProductBrowserTool,
   hasUserEditableMcpSettings,
   isBrowserResourceReady,
   isReservedBuiltinBrowserMcpId,
@@ -54,6 +59,30 @@ describe('built-in browser tool policy', () => {
     expect(standardPlaywrightProfileArgs('persistent', '/tmp/profile')).toEqual([
       '--user-data-dir=/tmp/profile',
     ]);
+  });
+
+  it('replaces the complete split directory option without leaving stale arguments', () => {
+    const directory = 'C:\\Browser Data\\Profile 1';
+    const { mode, userDataDir, remainingArgs } = splitStandardPlaywrightProfileArgs([
+      '--headless', '--user-data-dir', directory, '--browser', 'chrome',
+    ]);
+    expect({ mode, userDataDir }).toEqual({ mode: 'persistent', userDataDir: directory });
+    expect([...standardPlaywrightProfileArgs(mode, '/new path'), ...remainingArgs]).toEqual([
+      '--user-data-dir=/new path', '--headless', '--browser', 'chrome',
+    ]);
+    expect([...standardPlaywrightProfileArgs('isolated', userDataDir), ...remainingArgs]).toEqual([
+      '--isolated', '--headless', '--browser', 'chrome',
+    ]);
+    expect(splitStandardPlaywrightProfileArgs(['--user-data-dir', '--headless', '--', '--isolated']).remainingArgs)
+      .toEqual(['--user-data-dir', '--headless', '--', '--isolated']);
+  });
+
+  it('prevents new conflicts but allows unrelated edits to an existing pair', () => {
+    const pair = ['playwright', 'myagents-browser'];
+    expect(introducesBrowserSelectionConflict(undefined, pair)).toBe(true);
+    expect(introducesBrowserSelectionConflict(['playwright'], pair)).toBe(true);
+    expect(introducesBrowserSelectionConflict(pair, ['custom', ...pair])).toBe(false);
+    expect(introducesBrowserSelectionConflict(pair, ['myagents-browser'])).toBe(false);
   });
 
   it('reserves only the two exact product-owned catalogue identities', () => {
@@ -139,4 +168,25 @@ describe('Browser resource policy', () => {
     expect(selectLatestBrowserResourceStatus(current, stale)).toBe(current);
     expect(selectLatestBrowserResourceStatus(stale, current)).toBe(current);
   });
+});
+
+it('pauses both historical presets without editing the saved selection or custom servers', () => {
+  const ids = ['playwright', 'files', 'myagents-browser', 'playwright-custom'];
+  expect(hasBrowserSelectionConflict(ids)).toBe(true);
+  expect(projectBrowserSelection(ids)).toEqual(['files', 'playwright-custom']);
+  expect(ids).toHaveLength(4);
+  expect(projectBrowserSelection(['playwright', 'files'])).toEqual(['playwright', 'files']);
+  expect(hasBrowserSelectionConflict(['myagents-browser', 'playwright-custom'])).toBe(false);
+});
+
+it('keeps only product references and bounded diagnostic codes in browser history', () => {
+  const file = '.myagents/browser-artifacts/a/snapshot-12345678-1234-1234-1234-123456789abc.md';
+  const result = browserResultPreview('[Output truncated. Full snapshot](' + file + ')\npage text');
+  expect(browserResultPreview(result)).toBe(result);
+  expect(result).toContain(file);
+  expect(result).not.toContain('page text');
+  expect(browserResultPreview('BROWSER_OUTCOME_UNKNOWN data')).toBe('[playwright_result_stripped] BROWSER_OUTCOME_UNKNOWN');
+  expect(isProductBrowserTool('mcp__myagents-browser__browser_snapshot')).toBe(true);
+  expect(isProductBrowserTool('mcp__playwright__browser_snapshot')).toBe(true);
+  expect(isProductBrowserTool('mcp__playwright-other__browser_snapshot')).toBe(false);
 });

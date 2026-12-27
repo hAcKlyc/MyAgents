@@ -161,7 +161,7 @@ pub fn find_node_executable_pub<R: Runtime>(app_handle: &AppHandle<R>) -> Option
 /// Build the canonical Node.js path relative to a given resources directory.
 /// macOS/Linux: <resources>/nodejs/bin/node
 /// Windows:     <resources>\nodejs\node.exe
-pub(super) fn node_path_in_resources(resources: &std::path::Path) -> PathBuf {
+pub(crate) fn node_path_in_resources(resources: &std::path::Path) -> PathBuf {
     #[cfg(target_os = "windows")]
     {
         resources.join("nodejs").join("node.exe")

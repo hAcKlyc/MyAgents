@@ -101,7 +101,9 @@ Provider 凭据由 Host 既有配置或认证模块保管，每个模型请求�
 
 完整扩展快照经 `DshAttachmentRegistry` 发布为不可变 JSON，`extension/replace` 仅传递摘要引用。Runtime 在进入扩展事务前通过绑定进程代次的 lease 校验大小、字节 SHA-256 与规范快照摘要并释放 lease，启动与热替换共用该路径，避免大体积技能正文塞入协议帧。stdio 与带凭据的远程 MCP 通过原生凭据环境变量名引用，真实密钥保留在 Host 反向端口侧。
 
-托管浏览器在编译前经 Rust 能力模块转换为认证 HTTP MCP（首次启动、恢复、热替换与后续轮次共用同一入口，临时地址与 token 不写回产品配置，获取失败降级为单组件诊断），详见 [托管浏览器 Runtime 接入](managed_browser.md#runtime-接入与侧栏边界)。该能力要求 DSH 产物允许 Host 声明本地与内网 HTTP MCP，同时保留同 origin 凭据、禁止重定向与资源释放约束。
+托管浏览器在编译前由当前 Session Sidecar 转换为认证 HTTP MCP。启动、恢复和热替换沿用会话入口，按原生实例换代凭据，临时地址与 token 不写回产品配置。Rust 在实际操作时校验来源并分配 Worker。获取失败时仅报告该组件不可用。详见 [托管浏览器 Runtime 接入](managed_browser.md#runtime-接入与侧栏边界)。该能力要求 DSH 产物允许 Host 声明本地与内网 HTTP MCP，同时保留同 origin 凭据、禁止重定向与资源释放约束。
+
+浏览器准备的恢复依赖配套 DSH 产物。两个产品预设各有 350 ms 的同步发现预算。慢连接在原生进程中继续准备，期间不发布浏览器工具。握手或目录失败后只释放对应候选。首个根轮次保留独立文件等工具，不等待第二次尝试。后续根轮次在已有扩展更新队列中复核当前代回执，对未修复的同一配置自动重新发现一次。准备成功仍需以新修订重新核验凭据、提交完整快照并回读目录。连续失败保留降级，配置变化后重新评估，避免每轮重建所有扩展。整个过程不重放已发出的工具或用户输入。
 
 Host 以结构化 `DshSystemContextSnapshot` 投送 global / root 分段（具体 ID 与顺序见 [`system_prompt_architecture.md`](system_prompt_architecture.md)），字面保留 Markdown 正文；主项目指令由 DSH 原生插件按每层目录 `CLAUDE.md` → `AGENTS.override.md` → `AGENTS.md` 互斥加载，Host 只补充 `.claude/CLAUDE.md` 与 `.claude/rules/`。
 

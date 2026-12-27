@@ -2789,6 +2789,7 @@ impl TaskStore {
         if input.execution_mode == TaskExecutionMode::Loop {
             return Err("Loop task mode is retired; use a Session Goal".to_string());
         }
+        validate_browser_selection(None, input.mcp_enabled_servers.as_deref())?;
         // Validate workspace_path + name up front so we don't half-write.
         let workspace_path = canonicalize_workspace_path(&input.workspace_path)?;
         validate_task_name(&input.name)?;
@@ -3812,6 +3813,10 @@ impl TaskStore {
                 "providerId 与 clearProviderOverride=true 冲突 — 调用方必须二选一".to_string(),
             );
         }
+        validate_browser_selection(
+            existing.mcp_enabled_servers.as_deref(),
+            input.mcp_enabled_servers.as_deref(),
+        )?;
         if input.clear_mcp_override && input.mcp_enabled_servers.is_some() {
             return Err(
                 "mcpEnabledServers 与 clearMcpOverride=true 冲突 — 调用方必须二选一".to_string(),
@@ -4958,6 +4963,21 @@ impl TaskStore {
 }
 
 // ================ Helpers ================
+
+// Mirror shared/browserTools.ts only at the explicit write boundary. Legacy
+// selections are retained and filtered at runtime by the Session projection.
+fn validate_browser_selection(
+    previous: Option<&[String]>,
+    selection: Option<&[String]>,
+) -> Result<(), String> {
+    let conflict = |ids: &[String]| {
+        ids.iter().any(|id| id == "myagents-browser") && ids.iter().any(|id| id == "playwright")
+    };
+    if selection.is_some_and(conflict) && !previous.is_some_and(conflict) {
+        return Err("同一任务只能选择一个浏览器工具".to_string());
+    }
+    Ok(())
+}
 
 /// Normalise the per-task `mcp_enabled_servers` override at storage time.
 ///
@@ -9169,6 +9189,48 @@ mod tests {
                 .unwrap_err()
                 .contains("root may not be a symlink")
         );
+    }
+
+    #[test]
+    fn browser_task_override_excludes_only_the_two_presets() {
+        assert!(validate_browser_selection(None, None).is_ok());
+        assert!(validate_browser_selection(None, Some(&[])).is_ok());
+        let custom = ["playwright".into(), "myagents-browser-custom".into()];
+        assert!(validate_browser_selection(None, Some(&custom)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn browser_task_override_allows_unrelated_edits_until_a_legacy_conflict_is_fixed() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(&ws);
+        let both = vec!["playwright".to_string(), "myagents-browser".to_string()];
+        input.mcp_enabled_servers = Some(both.clone());
+        assert!(store.create_direct(input).await.is_err());
+        let mut legacy = sample_direct_input(&ws);
+        legacy.mcp_enabled_servers = Some(both.clone());
+        let task = store
+            .create_migrated(legacy, TaskStatus::Todo, "historical fixture".into())
+            .await
+            .unwrap();
+        let mut update = empty_update_input(&task.id);
+        let mut with_custom = both.clone();
+        with_custom.push("custom".into());
+        update.mcp_enabled_servers = Some(with_custom.clone());
+        let saved = store.update(update).await.unwrap();
+        assert_eq!(saved.mcp_enabled_servers, Some(with_custom));
+
+        let mut repair = empty_update_input(&task.id);
+        repair.mcp_enabled_servers = Some(vec!["playwright".into()]);
+        store.update(repair).await.unwrap();
+        let mut reintroduce = empty_update_input(&task.id);
+        reintroduce.mcp_enabled_servers = Some(both);
+        assert!(store.update(reintroduce).await.is_err());
+        let saved = store.get(&task.id).await.unwrap();
+        assert_eq!(saved.mcp_enabled_servers, Some(vec!["playwright".into()]));
     }
 
     #[test]

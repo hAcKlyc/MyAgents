@@ -105,7 +105,7 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
       "--port",
       String(port),
       "--sidecar-role",
-      "global",
+      "session",
       "--no-pre-warm",
     ],
     {
@@ -115,7 +115,7 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
         HOME: homeDir,
         USERPROFILE: homeDir,
         MYAGENTS_MANAGEMENT_PORT: String(management.address().port),
-        MYAGENTS_SIDECAR_ID: "__global__",
+        MYAGENTS_SIDECAR_ID: "browser-smoke",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -203,9 +203,10 @@ test("the release Sidecar can lazily load Browser Host from its packaged runtime
       }),
     });
     const result = await initialized.json();
-    assert.equal(initialized.status, 200, JSON.stringify(result));
-    assert.ok(initialized.headers.get("mcp-session-id"));
-    assert.ok(result.result?.capabilities);
+    // A Global capability can no longer initialize the Session endpoint.
+    assert.equal(initialized.status, 401, JSON.stringify(result));
+    assert.equal(result.error.data.code, "BROWSER_CAPABILITY_INVALID");
+    assert.equal(initialized.headers.get("mcp-session-id"), null);
   } finally {
     management.close();
     await stopChild(child);

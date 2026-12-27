@@ -550,7 +550,7 @@ export function getToolBadgeConfig(toolName: string): ToolBadgeConfig {
       }
 
       // Playwright browser tools - Sky blue
-      if (toolName.startsWith('mcp__playwright__')) {
+      if (toolName.startsWith('mcp__playwright__') || toolName.startsWith('mcp__myagents-browser__')) {
         return {
           icon: <GlobeIcon className="size-4" />,
           colors: {

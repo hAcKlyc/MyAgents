@@ -1,3 +1,8 @@
+import { isProductBrowserTool, browserResultPreview } from '../../shared/browserTools';
+import { browserRoot, observeBrowserReceipt, settleBrowserTurn, storedBrowserRoot } from '../browser-host/execution';
+import { authorizedBrowserProjection } from '../utils/browser-mcp-authorization';
+import { markRetiringBrowserServers, usesBrowserHost } from '../session-core/browser-mcp-policy';
+import { retireBrowserRuntime } from '../browser-host/capability-client';
 import { parseLeadingSystemReminder } from '../../shared/systemReminder';
 import { legacyHistoryRestriction, retrySourceFailure } from '../session-engine/retry';
 import { appendWorkspaceWorkersUpdate, createWorkspaceWorkersCursor, type WorkspaceWorkersCursor } from '../session-engine/workspace-workers-cursor';
@@ -456,6 +461,8 @@ import {
   finishExternalTurnPromotion,
   bindExternalTurn,
   externalRetryHistoryScope,
+  boundBrowserExecution,
+  boundBrowserTurnOwner,
   getExternalTurnTerminalGeneration,
   getExternalCurrentTurnContextUsage,
   getExternalCurrentTurnPlan,
@@ -533,6 +540,8 @@ import {
   flushExternalPendingToolInputsForTurn,
   finalizeExternalProviderToolsForTurn,
   getExternalAssistantText,
+  findExternalToolBlockById,
+  findExternalSubagentCall,
   getExternalChildToolParent,
   getExternalOutputCounts,
   getExternalContentBlockText,
@@ -4338,7 +4347,7 @@ function buildCurrentManagedCodexExtensionSnapshot(input?: {
       getProductExtensionSessionEnabledPluginIds() ??
       metadata?.enabledPluginIds ??
       null,
-    mcpServers,
+    mcpServers: authorizedBrowserProjection(mcpServers),
     capabilitySnapshot: skillAdmission.capabilitySnapshot,
     globalSkillInventory: skillAdmission.globalSkillInventory,
     unavailableSkillNames: skillAdmission.unavailableSkillNames,
@@ -4635,6 +4644,17 @@ export async function handleExternalMcpServersChange(
       mcpServerIds: cliMcp ? cliMcpSelectionOverride(metadata, requestedIds, getExternalLifecycleScenario()) : undefined,
     });
     const authoritative = resolved.mcpServers;
+    if (!usesBrowserHost(authoritative)) retireBrowserRuntime(undefined, true);
+    const activeSnapshot = getExternalMcpEffectiveSnapshot();
+    if (activeSnapshot) {
+      const projected = markRetiringBrowserServers(activeSnapshot.servers, authoritative.map(server => server.id));
+      if (projected.some((server, index) => server !== activeSnapshot.servers[index])) {
+        const snapshot = setExternalMcpEffectiveSnapshot({
+          ...activeSnapshot, servers: projected, observedAt: Date.now(),
+        }, getCurrentRuntimeType(), getCurrentRuntimeSource());
+        broadcast('chat:mcp-effective-snapshot', snapshot);
+      }
+    }
     if (cliMcp) {
       cliSessionMcpIds = [...(resolved.selectedMcpServerIds ?? [])];
       const process = getExternalActiveProcess();
@@ -5276,8 +5296,8 @@ async function _doStartExternalSession(options: {
         mcpServerIds: cliMcpSelectionOverride(existingMetadataAtStart, cliSessionMcpIds, options.scenario, runtimeType),
       })
     : undefined;
-  const sessionMcpServers = cliMcpConfig ? cliMcpConfig.mcpServers : runtimeType === 'codex' && runtimeSource === 'managed-provider'
-      ? (getProductExtensionSessionMcpServers() ??
+  const sessionMcpServers = cliMcpConfig ? authorizedBrowserProjection(cliMcpConfig.mcpServers) : runtimeType === 'codex' && runtimeSource === 'managed-provider'
+      ? authorizedBrowserProjection(getProductExtensionSessionMcpServers() ??
         resolveWorkspaceConfig(options.workspacePath, existingMetadataAtStart, {
           includeMcp: true,
         }).mcpServers)
@@ -5477,6 +5497,7 @@ async function _doStartExternalSession(options: {
             options.turnBinding.owner,
             options.turnBinding.onTerminal,
             options.turnBinding.retryHistoryScope,
+            options.messageOperation && storedBrowserRoot(options.messageOperation.userProjection.message),
           );
         }
         if (!lateGuard && runtimeType !== 'antigravity' && !projectAfterDispatch) {
@@ -6006,6 +6027,7 @@ async function _doStartExternalSession(options: {
             options.turnBinding.owner,
             options.turnBinding.onTerminal,
             options.turnBinding.retryHistoryScope,
+            options.messageOperation && storedBrowserRoot(options.messageOperation.userProjection.message),
           );
         }
         if (options.dispatchPromotion) {
@@ -6573,6 +6595,12 @@ async function dispatchExternalMessageOperation(
     }
   }
 
+  // DSH keeps its extension plane across turns. Reuse the process
+  // invalidation boundary if a global disable arrived without a Tab update.
+  if (isDshProductRuntime() && dshDesiredExtensionSnapshot && getExternalActiveProcess()) {
+    const applied = dshDesiredExtensionSnapshot.mcpServers;
+    if (authorizedBrowserProjection(applied).length !== applied.length) pendingExternalCapabilityRestart = true;
+  }
   const cliProcess = usesCliSessionMcp() && getExternalActiveProcess();
   if (cliProcess && !cliProcess.exited && cliProcess.sessionMcpFingerprint) {
     const workspacePath = operation.context.workspacePath ?? getExternalLifecycleWorkspacePath();
@@ -6581,7 +6609,7 @@ async function dispatchExternalMessageOperation(
       includeMcp: true,
       mcpServerIds: cliMcpSelectionOverride(metadata, cliSessionMcpIds, getExternalLifecycleScenario()),
     });
-    pendingCliSessionMcpRestart = fingerprintSessionMcp(config.mcpServers) !== cliProcess.sessionMcpFingerprint;
+    pendingCliSessionMcpRestart = fingerprintSessionMcp(authorizedBrowserProjection(config.mcpServers)) !== cliProcess.sessionMcpFingerprint;
   }
   // A previous config change may have reached a terminal boundary while the
   // old process could not be stopped. Never let a later send silently reuse
@@ -6959,7 +6987,8 @@ async function dispatchExternalMessageOperation(
         getExternalLifecycleSessionId(),
       );
       if (context?.queueId) {
-        bindExternalTurn(context.queueId, context.turnOwner, context.onTerminal, context.retryHistoryScope);
+        bindExternalTurn(context.queueId, context.turnOwner, context.onTerminal, context.retryHistoryScope,
+          storedBrowserRoot(operation.userProjection.message));
       }
       if (dispatchPromotion) {
         finishExternalTurnPromotion(dispatchPromotion, { status: 'dispatched' });
@@ -9001,11 +9030,11 @@ export async function retryExternalMcpServer(
   const workspacePath = getExternalLifecycleWorkspacePath();
   const scenario = getExternalLifecycleScenario();
   const getDesiredServers = () => {
-    if (!cliMcp) return getManagedCodexDesiredSnapshot()?.mcpServers ?? [];
+    if (!cliMcp) return authorizedBrowserProjection(getManagedCodexDesiredSnapshot()?.mcpServers ?? []);
     const metadata = getExternalSessionMetadata(sessionId);
-    return resolveWorkspaceConfig(workspacePath, metadata, {
+    return authorizedBrowserProjection(resolveWorkspaceConfig(workspacePath, metadata, {
       includeMcp: true, mcpServerIds: cliMcpSelectionOverride(metadata, cliSessionMcpIds, scenario),
-    }).mcpServers;
+    }).mcpServers);
   };
   if (
     !failed?.desired ||
@@ -9208,6 +9237,7 @@ export function hasExternalRuntimeProcess(): boolean {
 
 export type ExternalConversationOperationResult = {
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   conversationCommitted?: boolean;
   retryQueued?: boolean;
   success: boolean;
@@ -9666,6 +9696,7 @@ async function rewindDshConversation(
       clientMutationId,
     });
     if (!begun.success) return dshStoreFailureResult(begun);
+    const retryBrowserRoot = storedBrowserRoot(begun.value.targetUserMessage, begun.value.targetMessages);
 
     let prepared;
     try {
@@ -9731,7 +9762,7 @@ async function rewindDshConversation(
       return {
         success: true,
         content: begun.value.targetUserMessage.content,
-        desktopQuery: begun.value.targetUserMessage.desktopQuery, retryHistoryScope: begun.value.targetUserMessage.metadata?.historyScope,
+        desktopQuery: begun.value.targetUserMessage.desktopQuery, retryHistoryScope: begun.value.targetUserMessage.metadata?.historyScope, retryBrowserRoot,
         attachments: begun.value.targetUserMessage.attachments,
         fileRewindStatus: 'complete',
         errorCode: 'restore_failed',
@@ -9746,7 +9777,7 @@ async function rewindDshConversation(
     return {
       success: true,
       content: begun.value.targetUserMessage.content,
-      desktopQuery: begun.value.targetUserMessage.desktopQuery, retryHistoryScope: begun.value.targetUserMessage.metadata?.historyScope,
+      desktopQuery: begun.value.targetUserMessage.desktopQuery, retryHistoryScope: begun.value.targetUserMessage.metadata?.historyScope, retryBrowserRoot,
       attachments: begun.value.targetUserMessage.attachments,
       fileRewindStatus: 'complete',
     };
@@ -9862,6 +9893,7 @@ export async function rewindExternalConversation(
     }
 
     const targetMessages = data.messages.slice(0, targetUserIndex);
+    const retryBrowserRoot = storedBrowserRoot(targetUser, targetMessages);
     const commitRewind = commitCodexConversationRewindForTests ?? commitCodexConversationRewind;
     const committed = await commitRewind({
       sessionId,
@@ -9905,7 +9937,7 @@ export async function rewindExternalConversation(
         restartSidecarForConversationMutation('source-stop-unconfirmed');
         return {
           success: true,
-          content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope,
+          content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope, retryBrowserRoot,
           attachments: targetUser.attachments,
           rewindScope: 'conversation-only',
           errorCode: 'restore_failed',
@@ -9928,7 +9960,7 @@ export async function rewindExternalConversation(
       }
       return {
         success: true,
-        content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope,
+        content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope, retryBrowserRoot,
         attachments: targetUser.attachments,
         rewindScope: 'conversation-only',
         ...(!restored.success ? {
@@ -9937,7 +9969,7 @@ export async function rewindExternalConversation(
         } : {}),
       };
     } catch (error) {
-      return { success: true, conversationCommitted: true, content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope, attachments: targetUser.attachments,
+      return { success: true, conversationCommitted: true, content: targetUser.content, desktopQuery: targetUser.desktopQuery, retryHistoryScope: targetUser.metadata?.historyScope, retryBrowserRoot, attachments: targetUser.attachments,
         rewindScope: 'conversation-only', errorCode: 'restore_failed', error: String(error) };
     }
   }, afterCommit);
@@ -11011,6 +11043,16 @@ async function persistTurnResult(
     }
     const completionStatus =
       turnSucceededAtTerminal && !persistFailed ? 'complete' : 'error';
+    if (runtimeType === 'dsh' && clientOperationId) {
+      // A resumed native root has no JS queue terminal. Only release its
+      // browser marker after the transcript and DSH journal both settled.
+      settleBrowserTurn({
+        sessionId: lifecycleSessionId,
+        turnId: dshBrowserTurnId(clientOperationId),
+        turnOwner: boundBrowserTurnOwner(clientOperationId),
+        status: deferredCancelled || deferringForBackgroundWork ? 'error' : completionStatus,
+      });
+    }
     const completionTerminal =
       deferredCancelled || deferringForBackgroundWork
         ? null
@@ -11617,6 +11659,30 @@ function handleUnifiedEvent(event: UnifiedEvent): void {
 function applyUnifiedEvent(event: UnifiedEvent): void {
   const eventExecutionTurnId = getExternalExecutionTurnId() ?? undefined;
   const presentation = getTranscriptPresentation();
+  if (event.kind === 'tool_result' || event.kind === 'tool_result_update' || event.kind === 'tool_result_delta') {
+    const product = getExternalProductContent();
+    const target = product?.tool(event.toolUseId);
+    const parent = !product && getExternalChildToolParent(event.toolUseId);
+    const name = product
+      ? target && product.readTool(target)?.name
+      : parent ? findExternalSubagentCall(parent, event.toolUseId)?.name
+        : findExternalToolBlockById(event.toolUseId)?.tool?.name;
+    if (isProductBrowserTool(name)) {
+      // Product presentation only. Native clients retain their complete response.
+      // Leave native-only CLI servers with a coincident name untouched.
+      const preset = name.split('__')[1];
+      const projected = isManagedCodexProductRuntime() || isDshProductRuntime()
+        || (usesCliSessionMcp() && cliSessionMcpIds?.includes(preset));
+      if (projected) {
+        if (event.kind !== 'tool_result') return;
+        const operationId = getExternalRuntimeTurnAnchor()?.clientOperationId;
+        const browserTurnId = getCurrentRuntimeType() === 'dsh'
+          ? operationId && dshBrowserTurnId(operationId) : eventExecutionTurnId;
+        observeBrowserReceipt(getExternalSessionId(), browserTurnId, event.toolUseId, name, !!event.isError);
+        event = { ...event, content: browserResultPreview(event.content) };
+      }
+    }
+  }
   const source =
     event.nativeSource ??
     (presentation &&
@@ -11784,6 +11850,7 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
           setExternalRuntimeTurnAnchor({
             turnId: event.runtimeTurnId,
             rootUserMessageId: event.clientUserMessageId,
+            ...(event.clientOperationId ? { clientOperationId: event.clientOperationId } : {}),
           });
         }
       }
@@ -12494,9 +12561,13 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
 
     case 'mcp_effective_update': {
       const { kind: _kind, ...runtimeSnapshot } = event;
+      const selected = usesCliSessionMcp() ? cliSessionMcpIds
+        : getProductExtensionSessionMcpServers()?.map(server => server.id);
+      const granted = selected && authorizedBrowserProjection(selected.map(id => ({ id }))).map(server => server.id);
       const snapshot = setExternalMcpEffectiveSnapshot(
         {
           ...runtimeSnapshot,
+          servers: markRetiringBrowserServers(runtimeSnapshot.servers, granted),
           observedAt: Date.now(),
         },
         getCurrentRuntimeType(),
@@ -12658,6 +12729,11 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
       const terminalGeneration = getExternalTurnTerminalGeneration();
 
       if (turnPlan.kind !== 'persist-success') {
+        if (getCurrentRuntimeType() === 'dsh' && event.clientOperationId) {
+          settleBrowserTurn({ sessionId: getExternalLifecycleSessionId(),
+            turnId: dshBrowserTurnId(event.clientOperationId),
+            turnOwner: boundBrowserTurnOwner(event.clientOperationId), status: 'error' });
+        }
         const output = partialExternalOutputCounts();
         const failedDeferred =
           turnPlan.kind === 'defer-to-stop'
@@ -13347,34 +13423,68 @@ function applyUnifiedEvent(event: UnifiedEvent): void {
 // Frozen current-turn projection exposed through the runtime facade.
 export { getExternalChannelSnapshot } from './external-session/turn-lifecycle';
 
+function dshBrowserTurnId(clientOperationId: string): string {
+  return 'dsh:' + clientOperationId;
+}
+
+export function getExternalBrowserExecution() {
+  if (getCurrentRuntimeType() !== 'dsh') return boundBrowserExecution();
+  if (isExternalTurnCompleted()) return null;
+  const current = dshProductRoot();
+  if (!current || current === 'deny') return null;
+  const { owner, root } = current;
+  const turnId = dshBrowserTurnId(owner.clientOperationId);
+  const anchor = getExternalRuntimeTurnAnchor();
+  if (anchor?.clientOperationId && anchor.clientOperationId !== owner.clientOperationId) return null;
+  if (!root) return { turnId, root: browserRoot(owner.clientOperationId) }; // Native collaboration.
+  if (anchor?.rootUserMessageId && anchor.rootUserMessageId !== root.id) return null;
+  return { turnId, root: storedBrowserRoot(root) };
+}
+
 import { inboxHistoryRestrictions as activeRestrictions } from './external-session/interactive';
 
 // A recovered DSH operation may run before any new JS queue item is bound.
 // Re-read its journal and the exact Product turn, including consumed steers.
 // No replayed tool call can obtain authority from the next queued input.
-function dshHistoryRestrictions(): string[] {
-  if (getCurrentRuntimeType() !== 'dsh') return [];
+function dshProductRoot() {
+  if (getCurrentRuntimeType() !== 'dsh') return null;
   const metadata = getBoundDshMetadata();
   const pending = metadata?.pendingDshRootOperation;
   const pair = getExternalActivePair();
   const active = pair?.runtime.getActiveRootOperation?.(pair.process);
   // Native resume can start producing events before the process handle
   // and exact operation ID are published to this Sidecar.
-  if (!pair && isExternalLifecycleStarting()) return ['deny'];
-  if (!pending && !active) return [];
-  if (active && pending && active.clientOperationId !== pending.clientOperationId) return ['deny'];
-  const owner = active ?? pending;
+  if (!pair && isExternalLifecycleStarting() && !pending) return 'deny';
+  if (!pending && !active) return null;
   const runtimeSessionId = metadata?.runtimeSessionId;
-  if (!owner?.clientUserMessageId || !owner.clientOperationId || !runtimeSessionId) return ['deny'];
+  if (!runtimeSessionId || (getExternalRuntimeSessionId() && getExternalRuntimeSessionId() !== runtimeSessionId)
+    || (pending && pending.sourceRuntimeSessionId !== runtimeSessionId)
+    || (active && pending && (active.clientOperationId !== pending.clientOperationId
+      || active.clientUserMessageId !== pending.clientUserMessageId))) return 'deny';
+  if (active?.origin === 'collaboration' && !pending) return { owner: active, root: null };
+  const owner = active ?? pending;
+  if (!owner?.clientUserMessageId || !owner.clientOperationId) return 'deny';
   const id = owner.clientUserMessageId;
   const writer = getExternalProductContent()?.writer;
   // A read-only prefix can contain the root yet omit consumed inputs. Native
   // execution can continue, but the prefix cannot prove its read authority.
-  if (writer?.status.reason === 'invalid-history' || (metadata.transcriptFormat === 2 && !writer)) return ['deny'];
+  if (writer?.status.reason === 'invalid-history' || (metadata.transcriptFormat === 2 && !writer)) return 'deny';
   const messages = writer?.projection.messages;
   const legacy = messages ? undefined : getExternalSessionMessagesSnapshot();
   const root = messages?.get(id) ?? legacy?.find(m => m.id === id) ?? pending?.userMessage;
-  if (!root || root.id !== id || root.role !== 'user') return ['deny'];
+  if (!root || root.id !== id || root.role !== 'user') return 'deny';
+  const anchor = root.runtimeOperationAnchor;
+  if (anchor && (anchor.clientOperationId !== owner.clientOperationId
+    || anchor.runtimeSessionId !== runtimeSessionId)) return 'deny';
+  return { owner, root, metadata, runtimeSessionId, messages, legacy };
+}
+
+function dshHistoryRestrictions(): string[] {
+  const current = dshProductRoot();
+  if (!current) return [];
+  if (current === 'deny' || !current.root || (!getExternalActivePair() && isExternalLifecycleStarting())) return ['deny'];
+  const { root, owner, metadata, runtimeSessionId, messages, legacy } = current;
+  const id = root.id;
   const scopes = new Set<string>();
   const include = (row: Pick<SessionMessage, 'metadata' | 'desktopQuery'> & {content:unknown}) => {
     const scope = row.metadata?.historyScope ?? (!row.desktopQuery && typeof row.content === 'string'

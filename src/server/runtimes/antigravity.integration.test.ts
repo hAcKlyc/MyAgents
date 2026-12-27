@@ -11,6 +11,8 @@ import {
   type UnifiedEvent,
 } from "./types";
 import { AntigravityRuntime } from "./antigravity";
+import { PLAYWRIGHT_MCP_PACKAGE_SPEC } from "../../shared/mcpPackages";
+import { fingerprintSessionMcp } from "../session-core/mcp-sync-policy";
 import { computeAntigravityBinaryFingerprint, readAntigravityModelCache } from "./antigravity-model-cache";
 
 // Keep real SDK framing, pipes and process teardown. Only substitute the external executable.
@@ -1428,6 +1430,136 @@ it("propagates session-scoped internal myagents CLI env and bin PATH precedence 
     setSidecarPort(0);
     vi.unstubAllEnvs();
   }
+});
+
+it.each([
+  ['session/new', 'available'], ['session/resume', 'available'],
+  ['session/new', 'no-http'], ['session/new', 'conflict'], ['session/new', 'uncertain'],
+] as const)('projects the Browser on %s only with confirmed ACP HTTP and name availability (%s)', async (method, mode) => {
+  const { options, receive, spawn, events } = await setup();
+  const expected = mode === 'available';
+  await mkdir(join(directory, '.myagents'), { recursive: true });
+  await writeFile(join(directory, '.myagents', 'config.json'), JSON.stringify({ mcpEnabledServers: ['myagents-browser'] }));
+  const code = fixture
+    .replace('agentCapabilities:{', `agentCapabilities:{mcpCapabilities:{http:${mode !== 'no-http'}},`)
+    .replace("  if (f.method === 'session/new')", `  if (f.method === '${method}') {
+      const servers = f.params.mcpServers;
+      const server = servers[0];
+      if (${expected} ? servers.length !== 1 || server.name !== 'myagents-browser' ||
+        server.type !== 'http' || !server.headers.some(h => h.name === 'Authorization' && h.value.startsWith('Bearer '))
+        : servers.length !== 0) return send({id:f.id,error:{code:-32602,message:'incorrect browser projection'}});
+      return reply({sessionId:'native',configOptions:configOptions()});
+    }
+    if (f.method === 'session/new')`);
+  vi.stubEnv('MYAGENTS_SIDECAR_ID', 'product');
+  setSidecarPort(31337);
+  spawn.mockImplementation((argv, config) => {
+    if (argv[1] === 'mcp' || argv[1] === 'plugin') {
+      const output = argv[1] === 'plugin' ? (mode === 'uncertain' ? 'invalid' : '[]')
+        : mode === 'conflict' ? 'NAME TYPE STATUS COMMAND/URL\nmyagents-browser http active loopback'
+        : 'No MCP servers configured.';
+      return { stdout: new Response(output).body, exited: Promise.resolve(0), kill: () => {} } as unknown as subprocess.Subprocess;
+    }
+    return originalSpawn([process.execPath, '-e', code], config);
+  });
+  try {
+    processHandle = await runtime.startSession({
+      ...options,
+      ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+      mcpServers: [{ id: 'myagents-browser', name: 'Browser', type: 'stdio', isBuiltin: true, command: '__browser_host__' }],
+    }, receive);
+    expect(events.find(e => e.kind === 'mcp_effective_update')).toMatchObject({
+      servers: [{ id: 'myagents-browser', state: expected ? 'unreported' : 'failed', toolCount: 0 }],
+      tools: [],
+    });
+  } finally {
+    setSidecarPort(0);
+  }
+});
+
+it.each(['session/new', 'session/resume'])('rechecks the browser grant before ACP %s after inventory', async method => {
+  const { options, receive, spawn, events } = await setup();
+  const config = join(directory, '.myagents', 'config.json');
+  await mkdir(join(directory, '.myagents'), { recursive: true });
+  await writeFile(config, JSON.stringify({ mcpEnabledServers: ['playwright', 'fixture'] }));
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<number>();
+  const code = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === '${method}') {
+    if (f.params.mcpServers.map(s => s.name).join(',') !== 'fixture')
+      return send({id:f.id,error:{code:-32602,message:'revoked browser or missing ordinary tool'}});
+    return reply({sessionId:'native',configOptions:configOptions()});
+  }
+  if (f.method === 'session/new')`);
+  spawn.mockImplementation((argv, opts) => {
+    if (argv[1] === 'mcp' || argv[1] === 'plugin') {
+      const list = argv[1] === 'mcp';
+      if (list) reached.resolve();
+      return { stdout: new Response(list ? 'No MCP servers configured.' : '[]').body,
+        exited: list ? release.promise : Promise.resolve(0), kill: vi.fn() } as unknown as subprocess.Subprocess;
+    }
+    return originalSpawn([process.execPath, '-e', code], opts);
+  });
+  const ordinary = { id:'fixture', name:'Fixture', type:'stdio' as const, command:'node', isBuiltin:false };
+  const starting = runtime.startSession({
+    ...options, ...(method === 'session/resume' ? { resumeSessionId:'native' } : {}),
+    mcpServers: [ordinary, { id:'playwright', name:'Playwright', type:'stdio', isBuiltin:true,
+      command:'npx', args:[PLAYWRIGHT_MCP_PACKAGE_SPEC, '--isolated'] }],
+  }, receive);
+  await reached.promise;
+  try {
+    await writeFile(config, JSON.stringify({ mcpEnabledServers:['fixture'] }));
+  } finally { release.resolve(0); }
+  processHandle = await starting;
+  expect(processHandle.sessionMcpFingerprint).toBe(fingerprintSessionMcp([ordinary]));
+  expect(events.find(e => e.kind === 'mcp_effective_update')).toMatchObject({
+    servers: [{ id:'fixture', state:'unreported' }],
+  });
+});
+
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+  'keeps mixed ACP startup independent of Playwright (queued=%s, denied=%s)', async (queued, denied) => {
+  const { options, receive, spawn, events } = await setup();
+  vi.stubEnv('MYAGENTS_SIDECAR_ID', 'mixed-acp');
+  await mkdir(join(directory,'.myagents'), { recursive:true });
+  await writeFile(join(directory,'.myagents','config.json'), JSON.stringify({mcpEnabledServers:['playwright','fixture']}));
+  const client = await import('../utils/mcp-startup-admission-client');
+  const grant = Promise.withResolvers<void>();
+  const lease = { requestId:'browser', executableIdentity:'browser', runtimeGeneration:1, configGeneration:1, leaseEpoch:1 };
+  const demand = vi.spyOn(client, 'startMcpStartupDemand').mockReturnValue({
+    ...lease, cancel:vi.fn(), ready:queued ? grant.promise.then(() => denied ? null : lease) : Promise.resolve(denied ? null : lease),
+  });
+  const settle = vi.spyOn(client, 'settleMcpStartupLease').mockResolvedValue(true);
+  const code = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new') {
+    if (f.params.mcpServers.map(s => s.name).join(',') !== '${queued || denied ? 'fixture' : 'fixture,playwright'}')
+      return send({id:f.id,error:{code:-32602,message:'incorrect MCP admission'}});
+    return reply({sessionId:'native',configOptions:configOptions()});
+  }
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, opts) => originalSpawn([process.execPath, '-e', code], opts));
+  processHandle = await runtime.startSession({
+    ...options, mcpServers:[
+      { id:'fixture', name:'Files', type:'stdio', command:'node', isBuiltin:false },
+      { id:'playwright', name:'Playwright', type:'stdio', isBuiltin:true, command:'npx', args:[PLAYWRIGHT_MCP_PACKAGE_SPEC,'--isolated'] },
+    ],
+  }, receive);
+  expect(demand.mock.calls.map(([d]) => [d.priority,d.executables.length])).toEqual([['browser',1]]);
+  expect(settle).not.toHaveBeenCalled();
+  if (denied) {
+    grant.resolve();
+    await vi.waitFor(() => expect(events.findLast(e => e.kind === 'mcp_effective_update')).toMatchObject({
+      servers:[{ id:'fixture',state:'unreported' },{ id:'playwright',state:'failed',errorCode:'MCP_STARTUP_FAILED' }],
+    }));
+    expect(events.some(e => e.kind === 'mcp_runtime_replacement_required')).toBe(false);
+    return;
+  }
+  expect(events.find(e => e.kind === 'mcp_effective_update')).toMatchObject({
+    servers:[{ id:'fixture',state:'unreported' },{ id:'playwright',state:queued ? 'queued' : 'unreported' }],
+  });
+  await runtime.stopSession(processHandle);
+  processHandle = undefined;
+  grant.resolve();
+  await vi.waitFor(() => expect(settle).toHaveBeenCalledExactlyOnceWith(lease,'released'));
+  expect(events.some(e => e.kind === 'mcp_runtime_replacement_required')).toBe(false);
 });
 
 it("emits accurate MCP dispatch semantics instead of status_read_failed", async () => {

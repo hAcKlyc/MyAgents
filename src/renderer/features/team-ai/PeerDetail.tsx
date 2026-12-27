@@ -1,3 +1,5 @@
+import { applyBuiltinBrowserExecutionToolToggle, browserPresetUnavailableReason, hasBrowserSelectionConflict } from '@/../shared/browserTools';
+import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import { GroupedModelList, groupModelRows } from '@/components/GroupedModelList';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -145,6 +147,7 @@ function ConfigSection({ agentId, row, editable, note, run }: {
   run: RunTeamAction;
 }) {
   const { t } = useTranslation('app');
+  const { t: tSettings } = useTranslation('settings');
   const { channel, peer, current } = row;
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<TeamPeerConfig | null>(null);
@@ -195,6 +198,7 @@ function ConfigSection({ agentId, row, editable, note, run }: {
   const effort = config?.reasoningEffort ?? 'default';
   const effortLabel = t(`teamAi.efforts.${effort}`, { defaultValue: effort });
   const canManage = view?.tools.canManageExtensions ?? false;
+  const browserConflict = hasBrowserSelectionConflict(config?.mcpEnabledServers ?? []);
   const summary = config ? [runtimeName, model?.name ?? config.model ?? t('teamAi.defaultModel'), effortLabel,
     canManage ? t('teamAi.toolsCount', { count: toolTotal(config) }) : t('teamAi.toolsExternal', { runtime: runtimeName })].join(' · ') : '';
 
@@ -277,7 +281,9 @@ function ConfigSection({ agentId, row, editable, note, run }: {
               <PropRow
                 label={t('teamAi.tools')}
                 disabled={!editable}
-                value={canManage
+                value={canManage && browserConflict
+                  ? <span className="text-[var(--warning)]">{tSettings('toolbox.browserSelection.paused')}</span>
+                  : canManage
                   ? <>{t('teamAi.toolsCount', { count: toolTotal(config) })}<span className="truncate text-xs text-[var(--ink-subtle)]">{t('teamAi.toolsBreakdown', { mcp: config.mcpEnabledServers?.length ?? 0, plugins: config.enabledPluginIds?.length ?? 0, official: config.enabledOfficialToolIds?.length ?? 0 })}</span></>
                   : <span className="text-[var(--ink-muted)]">{t('teamAi.toolsExternal', { runtime: runtimeName })}</span>}
               >
@@ -353,6 +359,10 @@ function PropRow({ label, value, disabled, children, menuClassName = '' }: { men
 
 function ToolsPanel({ view, runtimeName, edit, saving }: { saving: boolean; view: TeamPeerConfig; runtimeName: string; edit: RunTeamAction }) {
   const { t } = useTranslation('app');
+  const { t: tSettings } = useTranslation('settings');
+  const { config } = useConfigData();
+  const globalMcp = config.mcpEnabledServers ?? [];
+  const browserReady = useBrowserResourceReady();
   const canManage = view.tools.canManageExtensions;
   const selected = {
     mcpEnabledServers: view.config.mcpEnabledServers ?? [],
@@ -360,7 +370,9 @@ function ToolsPanel({ view, runtimeName, edit, saving }: { saving: boolean; view
     enabledOfficialToolIds: (view.config.enabledOfficialToolIds ?? []) as string[],
   };
   const toggle = async (field: keyof typeof selected, id: string) => {
-    const next = { ...selected, [field]: selected[field].includes(id) ? selected[field].filter(item => item !== id) : [...selected[field], id] };
+    const next = { ...selected, [field]: field === 'mcpEnabledServers'
+      ? applyBuiltinBrowserExecutionToolToggle(selected[field], id, !selected[field].includes(id), browserReady)
+      : selected[field].includes(id) ? selected[field].filter(item => item !== id) : [...selected[field], id] };
     await edit({
       kind: 'updateConfig',
       change: { tools: { ...(canManage ? { mcpEnabledServers: next.mcpEnabledServers, enabledPluginIds: next.enabledPluginIds } : {}), enabledOfficialToolIds: next.enabledOfficialToolIds } },
@@ -373,21 +385,32 @@ function ToolsPanel({ view, runtimeName, edit, saving }: { saving: boolean; view
   ] as const;
   return (
     <div className="w-[280px]" role="group" aria-busy={saving}>
+      {canManage && hasBrowserSelectionConflict(selected.mcpEnabledServers) && (
+        <p role="status" className="px-2.5 pt-2 text-xs text-[var(--warning)]">{tSettings('toolbox.browserSelection.conflict')}</p>
+      )}
       {sections.map(([items, field, title]) => (
         <div key={field}>
           <div className="px-2.5 pt-2 pb-1 text-xs font-medium text-[var(--ink-subtle)]">{title}</div>
           {view.tools[items].length === 0 && <div className="px-2.5 py-1 text-xs text-[var(--ink-subtle)]">{t('teamAi.none')}</div>}
-          {view.tools[items].map(item => (
-            <div key={item.id} className="flex min-h-9 items-center gap-2 px-2.5">
-              <span className="min-w-0 flex-1 truncate text-sm">{item.name}</span>
-              <Toggle
-                checked={selected[field].includes(item.id)}
-                ariaLabel={item.name}
-                disabled={saving || (field !== 'enabledOfficialToolIds' && !canManage)}
-                onChange={() => { void toggle(field, item.id); }}
-              />
-            </div>
-          ))}
+          {view.tools[items].map(item => {
+            const checked = selected[field].includes(item.id);
+            const reason = field === 'mcpEnabledServers' && canManage
+              ? browserPresetUnavailableReason(item.id, globalMcp, browserReady) : undefined;
+            return (
+              <div key={item.id} className="flex min-h-9 items-center gap-2 px-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm">{item.name}</div>
+                  {reason && <p className="text-xs text-[var(--ink-muted)]">{tSettings(`toolbox.browserSelection.${reason}`)}</p>}
+                </div>
+                <Toggle
+                  checked={checked}
+                  ariaLabel={item.name}
+                  disabled={saving || (field !== 'enabledOfficialToolIds' && !canManage) || (!checked && !!reason)}
+                  onChange={() => { void toggle(field, item.id); }}
+                />
+              </div>
+            );
+          })}
         </div>
       ))}
       <p className="mt-1 border-t border-[var(--line-subtle)] px-2.5 pt-2 pb-1.5 text-xs text-[var(--ink-muted)]">

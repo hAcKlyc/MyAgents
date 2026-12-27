@@ -85,6 +85,7 @@ export interface SimpleChatInputProps {
   inputRef?: React.RefObject<HTMLTextAreaElement | null>;
   workspaceMcpEnabled?: string[];
   globalMcpEnabled?: string[];
+  managedBrowserReady?: boolean;
   mcpServers?: Array<{ id: string; name: string; description?: string }>;
   /** MCP tools reported ready by the active external runtime. Read-only in this UI. */
   runtimeMcpTools?: string[];
@@ -162,6 +163,7 @@ export interface SimpleChatInputProps {
   onCancelQueued?: (queueId: string) => void;
   onForceExecuteQueued?: (queueId: string) => void;
   agentStatusSlot?: React.ReactNode;
+  browserControlsSlot?: React.ReactNode;
   onOverlayHeightChange?: (height: number) => void;
 }
 

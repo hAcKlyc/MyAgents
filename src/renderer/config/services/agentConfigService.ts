@@ -1,6 +1,7 @@
 import { MAX_WORKER_AGENTS, normalizeWorkerAgent, type WorkerAgentDraft } from '../../../shared/workerAgents';
 import { getDefaultRuntimePermissionMode, resolveEffectiveRuntime, runtimeSourceForRuntimeType } from '../../../shared/types/runtime';
 import { resolveAgentConfigMutation, type AgentConfigMutation, type ReasoningEffortSource } from '../../../shared/agentConfigMutation';
+import { applyBuiltinBrowserExecutionToolToggle, hasBrowserSelectionConflict, introducesBrowserSelectionConflict, projectBrowserSelection } from '../../../shared/browserTools';
 // Agent config service — CRUD helpers, migration from ImBotConfigs
 import type { AppConfig, McpServerDefinition, Project, WorkspaceTemplateAgentDefaults } from '../types';
 import { applyProviderEnablementAndOrder, applyProviderModelOverrides, CODEX_SUBSCRIPTION_PROVIDER_ID, getEffectiveModelAliases, isProjectArchived, isProjectVisibleToUser } from '../types';
@@ -28,6 +29,7 @@ import {
   loadProjects,
   patchProjectInIntent,
   type ProjectAgentReconciliation,
+  type ProjectPatch,
   reconcileProjectAgentMode,
   openProjectsForUpdate,
 } from './projectService';
@@ -476,11 +478,11 @@ export function resolveAgentMcpSelectionForConfig(
     nextConfig = { ...nextConfig, mcpEnabledServers: Array.from(globalEnabled) };
   }
 
-  const allServers = getAllMcpServersFromConfig(nextConfig);
-  const enabledDefs = allServers.filter(server => globalEnabled.has(server.id) && requested.has(server.id));
   return {
     config: nextConfig,
-    mcpServersJson: enabledDefs.length > 0 ? JSON.stringify(enabledDefs) : undefined,
+    mcpServersJson: resolveAgentRuntimeMcpServersJson(
+      getAllMcpServersFromConfig(nextConfig), [...globalEnabled], requestedIds,
+    ) ?? undefined,
   };
 }
 
@@ -490,7 +492,7 @@ export function resolveAgentRuntimeMcpServersJson(
   agentEnabledServerIds: readonly string[] | undefined,
 ): string | null {
   const globalEnabled = new Set(globalEnabledServerIds);
-  const agentEnabled = new Set(agentEnabledServerIds ?? []);
+  const agentEnabled = new Set(projectBrowserSelection(agentEnabledServerIds ?? []));
   const enabledMcpDefs = allServers.filter(
     server => globalEnabled.has(server.id) && agentEnabled.has(server.id),
   );
@@ -572,6 +574,7 @@ async function persistAgentConfigPatch(
   patch: AgentConfigMutation,
   notification: ConfigChangeNotification = 'immediate',
   modeIntent: 'edit' | 'restore' = 'edit',
+  mcpServerToggle?: ProjectPatch['mcpServerToggle'],
 ): Promise<AgentConfigDiskPatchResult> {
   if (patch.enabled === true) {
     const currentConfig = await loadAppConfig();
@@ -635,7 +638,17 @@ async function persistAgentConfigPatch(
     const source = patch.reasoningEffortSource;
     const changesProductModel = 'model' in patch || 'providerId' in patch;
     if (source && !await matchesReasoningEffortSource(agents[idx], config, source)) return config;
+    if (mcpServerToggle && (!patch.mcpEnabledServers || hasBrowserSelectionConflict(agents[idx].mcpEnabledServers ?? []))) {
+      const { serverId, enabled } = mcpServerToggle;
+      patch = {
+        ...patch,
+        mcpEnabledServers: applyBuiltinBrowserExecutionToolToggle(agents[idx].mcpEnabledServers ?? [], serverId, enabled, true),
+      };
+    }
     if ('mcpEnabledServers' in patch) {
+      if (introducesBrowserSelectionConflict(agents[idx].mcpEnabledServers, patch.mcpEnabledServers ?? [])) {
+        throw new Error('Select either playwright or myagents-browser for this Agent.');
+      }
       const mcpResolution = resolveAgentMcpSelectionForConfig(
         nextConfig,
         agents[idx],
@@ -736,7 +749,7 @@ async function projectLiveAgentConfigPatch(
 
 interface AgentProjectIntentTarget {
   agentId: string;
-  mirror?: { projectId: string; projectPatch: Partial<Omit<Project, 'id'>> };
+  mirror?: { projectId: string; projectPatch: ProjectPatch };
 }
 
 async function persistAgentProjectIntent(
@@ -753,10 +766,13 @@ async function persistAgentProjectIntent(
       const target = await resolveTarget();
       if (!target) return;
       const { agentId, mirror } = target;
+      const { mcpServerToggle, ...projectPatch } = mirror?.projectPatch ?? {};
       result = await persistAgentConfigPatch(
         agentId,
         agentPatch,
         mirror ? 'deferred' : 'immediate',
+        'edit',
+        mcpServerToggle,
       );
       const { previous, updated, defaultIntegratedRuntime } = result;
       if (!updated) return;
@@ -765,7 +781,7 @@ async function persistAgentProjectIntent(
         return;
       }
       try {
-        const change = await patchProjectInIntent(mirror.projectId, { ...mirror.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
+        const change = await patchProjectInIntent(mirror.projectId, { ...projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
         if (!change.project) throw new Error(`Project '${mirror.projectId}' not found`);
         projectCommitted = true;
         reconcileMode = change.reconcileMode;
@@ -928,7 +944,7 @@ export async function patchAgentProjectConfig(
   agentId: string,
   agentPatch: AgentConfigMutation,
   projectId: string,
-  projectPatch: Partial<Omit<Project, 'id'>>,
+  projectPatch: ProjectPatch,
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   return persistAgentProjectIntent(

@@ -50,6 +50,7 @@ export type DesktopMessageRequest = {
   ) => Promise<DispatchGuard>;
   /** Only the rewind owner can supply this restriction. */
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   desktopQuery?: import("../../shared/agentMentions").DesktopQueryDraft;
   sessionQuotes?: import("../../shared/sessionQuotes").SessionQuote[];
   agentMentions?: import("../../shared/agentMentions").AgentMentionSnapshot[]; primaryContext?: import("../../shared/agentMentions").DesktopPrimaryContext;
@@ -371,6 +372,7 @@ export type SessionEngineLiveOverlay = {
 
 export type CapabilityOperationResult = {
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   desktopQuery?: import("../../shared/agentMentions").DesktopQueryDraft;
   conversationCommitted?: boolean;
   retryQueued?: boolean;
@@ -428,6 +430,14 @@ export interface SessionEngine {
   getLatestAssistantResult(): Promise<SessionEngineLatestResult>;
   getStreamReplaySnapshot(options?: { includeHistory?: boolean }): SessionEngineStreamReplaySnapshot;
   getSessionConfigSnapshot(): SessionEngineConfigSnapshot;
+  /** Live selection for dispatch and handback, without provider routing or persisted chat metadata. */
+  getBrowserContext(): {
+    sessionId: string | null;
+    workspacePath: string | null;
+    mcpServerIds: readonly string[] | null;
+  };
+  /** Dispatched execution only. DSH may resume without any JS queue binding. */
+  getBrowserExecution(): { turnId: string; root: string } | null;
   inspectRuntime?(runtime: RuntimeType): Promise<import('../../shared/types/runtime').RuntimeInspection | null>;
   getCurrentSessionContext(): SessionEngineCurrentContext;
   getSessionOrigin(sessionId: string): SessionOrigin | undefined;

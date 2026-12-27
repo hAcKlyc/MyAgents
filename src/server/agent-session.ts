@@ -107,6 +107,7 @@ import { resolveManagedOAuthCredential, type ManagedOAuthPurpose } from './utils
 import {
   acquireBrowserCapability,
   adoptBrowserProductSession,
+  retireBrowserRuntime,
 } from './browser-host/capability-client';
 import {
   mcpStartupExecutableIdentity,
@@ -132,7 +133,10 @@ import { deriveSessionTitle } from '../shared/sessionTitle';
 import { TOKENDANCE_APP_URL, TOKENDANCE_PROVIDER_ID } from '../shared/tokendance';
 import { createLiveUserMessageReplay } from '../shared/chatMessageReplay';
 import { isPendingSessionId } from '../shared/constants';
-import { MANAGED_BROWSER_MCP_ID } from '../shared/browserTools';
+import { browserRoot, observeBrowserReceipt, storedBrowserRoot } from './browser-host/execution';
+import { browserResultPreview, isProductBrowserTool, hasBrowserSelectionConflict, isReservedBuiltinBrowserMcpId, MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from '../shared/browserTools';
+import { authorizedBrowserProjection } from './utils/browser-mcp-authorization';
+import { BROWSER_DISCOVERY_BUDGET_MS, isBrowserPreset, markRetiringBrowserServers, usesBrowserHost } from './session-core/browser-mcp-policy';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import { normalizeReasoningEffort, isSdkEffortLevel } from '../shared/reasoningEffort';
 import { BUILTIN_AUTO_COMPACT_PERCENT, computeContextUsage } from '../shared/contextUsage';
@@ -504,7 +508,6 @@ import {
   transcriptState,
 } from './builtin-session/transcript';
 import {
-  PLAYWRIGHT_RESULT_SENTINEL,
   applyTranscriptRetractionToPersistence,
   loadTranscriptFromSessionMessages,
   messageWireToSessionMessage,
@@ -2742,7 +2745,9 @@ type StagedBuiltinStdio = {
   command: string;
   args: string[];
 };
+type BuiltinStdioWave = 'ordinary' | 'browser';
 type BuiltinMcpAdmissionOwner = {
+  wave: BuiltinStdioWave;
   runtimeGeneration: number;
   configGeneration: number;
   desiredKey: string;
@@ -2750,30 +2755,36 @@ type BuiltinMcpAdmissionOwner = {
   startedAt: number;
   demand: McpStartupDemand;
   lease: McpStartupLease | null;
-  state: 'queued' | 'granted' | 'settled' | 'unmanaged';
+  state: 'queued' | 'granted' | 'settled' | 'unmanaged' | 'denied';
 };
 let builtinMcpStartupRuntimeGeneration = 0;
 let builtinMcpStartupConfigGeneration = 0;
-let builtinMcpAdmissionOwner: BuiltinMcpAdmissionOwner | null = null;
+// One recovery Query only. A retry, a changed selection or a later Runtime
+// generation starts a normal attempt. Never write this to session preferences.
+let stalledPlaywright: { sessionId: string; generation: number; fingerprint: string } | undefined;
+const builtinMcpAdmissions = new Map<BuiltinStdioWave, BuiltinMcpAdmissionOwner>();
 
-function releaseBuiltinMcpAdmissionOwner(): void {
-  const owner = builtinMcpAdmissionOwner;
-  builtinMcpAdmissionOwner = null;
-  owner?.demand.cancel();
-  if (owner?.lease) void settleMcpStartupLease(owner.lease, 'released');
+function releaseBuiltinMcpAdmissionOwner(wave?: BuiltinStdioWave): void {
+  for (const [key, owner] of builtinMcpAdmissions) {
+    if (wave && key !== wave) continue;
+    builtinMcpAdmissions.delete(key);
+    owner.demand.cancel();
+    if (owner.lease) void settleMcpStartupLease(owner.lease, 'released');
+  }
 }
 
 function beginBuiltinMcpStartupGeneration(): void {
   releaseBuiltinMcpAdmissionOwner();
   builtinMcpStartupRuntimeGeneration += 1;
   builtinMcpStartupConfigGeneration = 0;
+  if (stalledPlaywright?.generation !== builtinMcpStartupRuntimeGeneration) stalledPlaywright = undefined;
 }
 
 function scheduleGrantedBuiltinMcpInstall(owner: BuiltinMcpAdmissionOwner): void {
   const attempt = async () => {
     while (true) {
       if (
-        builtinMcpAdmissionOwner !== owner
+        builtinMcpAdmissions.get(owner.wave) !== owner
         || (owner.state !== 'granted' && owner.state !== 'unmanaged')
       ) return;
       if (lifecycleState.query && !lifecycleState.abortRequested) {
@@ -2789,26 +2800,32 @@ function scheduleGrantedBuiltinMcpInstall(owner: BuiltinMcpAdmissionOwner): void
   void attempt().catch(() => {});
 }
 
-async function shouldInstallBuiltinStdioWave(staged: readonly StagedBuiltinStdio[]): Promise<boolean> {
+function beginBuiltinStdioWave(
+  wave: BuiltinStdioWave,
+  staged: readonly StagedBuiltinStdio[],
+): BuiltinMcpAdmissionOwner | undefined {
   if (staged.length === 0) {
-    releaseBuiltinMcpAdmissionOwner();
-    return true;
+    releaseBuiltinMcpAdmissionOwner(wave);
+    return;
   }
   const executableIdentity = mcpStartupExecutableIdentity(
     staged.map(entry => ({ command: entry.command, args: entry.args })),
   );
   const desiredKey = `${executableIdentity}:${staged.map(entry => entry.id).sort().join(',')}`;
-  let owner = builtinMcpAdmissionOwner;
+  let owner = builtinMcpAdmissions.get(wave);
   if (!owner || owner.desiredKey !== desiredKey) {
-    releaseBuiltinMcpAdmissionOwner();
+    releaseBuiltinMcpAdmissionOwner(wave);
     builtinMcpStartupConfigGeneration += 1;
+    const needsLease = !!process.env.MYAGENTS_SIDECAR_ID?.trim();
     const demand = startMcpStartupDemand({
       executables: staged.map(entry => ({ command: entry.command, args: entry.args })),
       runtimeGeneration: Math.max(1, builtinMcpStartupRuntimeGeneration),
       configGeneration: builtinMcpStartupConfigGeneration,
-      priority: lifecycleState.preWarming ? 'background' : 'interactive',
+      priority: wave === 'browser' ? 'browser'
+        : lifecycleState.preWarming ? 'background' : 'interactive',
     });
     const createdOwner: BuiltinMcpAdmissionOwner = {
+      wave,
       runtimeGeneration: Math.max(1, builtinMcpStartupRuntimeGeneration),
       configGeneration: builtinMcpStartupConfigGeneration,
       desiredKey,
@@ -2819,28 +2836,25 @@ async function shouldInstallBuiltinStdioWave(staged: readonly StagedBuiltinStdio
       state: 'queued',
     };
     owner = createdOwner;
-    builtinMcpAdmissionOwner = createdOwner;
+    builtinMcpAdmissions.set(wave, createdOwner);
     void demand.ready.then(lease => {
-      if (builtinMcpAdmissionOwner !== createdOwner) {
+      if (builtinMcpAdmissions.get(wave) !== createdOwner) {
         if (lease) void settleMcpStartupLease(lease, 'released');
         return;
       }
-      if (!lease) {
-        createdOwner.state = 'unmanaged';
-        scheduleGrantedBuiltinMcpInstall(createdOwner);
-        return;
-      }
       createdOwner.lease = lease;
-      createdOwner.state = 'granted';
+      createdOwner.state = lease ? 'granted' : needsLease ? 'denied' : 'unmanaged';
       publishBuiltinMcpEffectiveSnapshot();
-      scheduleGrantedBuiltinMcpInstall(createdOwner);
     });
   }
-  if (owner.state === 'granted' || owner.state === 'settled' || owner.state === 'unmanaged') {
-    return true;
-  }
-  const remainingMs = owner.startedAt + MCP_PREWARM_GRACE_MS - Date.now();
-  if (remainingMs <= 0) return false;
+  return owner;
+}
+
+async function waitForBuiltinStdioWave(owner: BuiltinMcpAdmissionOwner): Promise<void> {
+  if (owner.state !== 'queued') return;
+  const budget = owner.wave === 'browser' ? BROWSER_DISCOVERY_BUDGET_MS : MCP_PREWARM_GRACE_MS;
+  const remainingMs = owner.startedAt + budget - Date.now();
+  if (remainingMs <= 0) return;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     owner.demand.ready,
@@ -2850,24 +2864,22 @@ async function shouldInstallBuiltinStdioWave(staged: readonly StagedBuiltinStdio
     }),
   ]);
   if (timeout) clearTimeout(timeout);
-  const current = builtinMcpAdmissionOwner;
-  return current === owner
-    && (current.state === 'granted' || current.state === 'settled' || current.state === 'unmanaged');
 }
 
 function maybeSettleBuiltinMcpStartup(statuses: Awaited<ReturnType<Query['mcpServerStatus']>>): void {
-  const owner = builtinMcpAdmissionOwner;
-  if (!owner?.lease || owner.state !== 'granted') return;
   const byName = new Map(statuses.map(status => [status.name, status.status]));
-  if (!owner.serverIds.every(id => {
-    const status = byName.get(id);
-    return status === 'connected' || status === 'failed' || status === 'needs-auth' || status === 'disabled';
-  })) return;
-  const ready = owner.serverIds.every(id => byName.get(id) === 'connected');
-  const lease = owner.lease;
-  owner.lease = null;
-  owner.state = 'settled';
-  void settleMcpStartupLease(lease, ready ? 'ready' : 'failed');
+  for (const owner of builtinMcpAdmissions.values()) {
+    if (!owner.lease || owner.state !== 'granted') continue;
+    if (!owner.serverIds.every(id => {
+      const status = byName.get(id);
+      return status === 'connected' || status === 'failed' || status === 'needs-auth' || status === 'disabled';
+    })) continue;
+    const ready = owner.serverIds.every(id => byName.get(id) === 'connected');
+    const lease = owner.lease;
+    owner.lease = null;
+    owner.state = 'settled';
+    void settleMcpStartupLease(lease, ready ? 'ready' : 'failed');
+  }
 }
 
 export function getBuiltinMcpEffectiveSnapshot(): McpEffectiveSnapshot | null {
@@ -2904,14 +2916,17 @@ function projectBuiltinMcpStatuses(
   const now = Date.now();
   const servers = owner.requiredServerIds.map((id): McpEffectiveServerSnapshot => {
     const status = byName.get(id);
-    const buildFailure = owner.buildFailures && Object.hasOwn(owner.buildFailures, id)
-      ? owner.buildFailures[id] : undefined;
-    const admissionOwnsServer = builtinMcpAdmissionOwner?.serverIds.includes(id) === true;
+    const admission = [...builtinMcpAdmissions.values()].find(entry => entry.serverIds.includes(id));
+    const buildFailure = admission?.state === 'denied' ? 'MCP_STARTUP_FAILED'
+      : owner.buildFailures && Object.hasOwn(owner.buildFailures, id) ? owner.buildFailures[id] : undefined;
     const serverTools = !buildFailure && status?.status === 'connected'
       ? (status.tools ?? []).map(tool => sdkMcpToolName(id, tool.name))
       : [];
     tools.push(...serverTools);
-    const state: McpEffectiveServerSnapshot['state'] = buildFailure ? 'failed' : status?.status === 'connected'
+    const connectedBrowser = status?.status === 'connected'
+      && configState.currentMcpServers?.some(server => server.id === id && isBrowserPreset(server));
+    const state: McpEffectiveServerSnapshot['state'] = buildFailure || (connectedBrowser && status.tools?.length === 0) ? 'failed'
+      : connectedBrowser && !status.tools ? 'unreported' : status?.status === 'connected'
       ? 'ready'
       : status?.status === 'needs-auth'
         ? 'needs_auth'
@@ -2919,7 +2934,7 @@ function projectBuiltinMcpStatuses(
           ? 'failed'
           : status?.status === 'disabled'
             ? 'disabled'
-            : admissionOwnsServer && builtinMcpAdmissionOwner?.state === 'queued'
+            : admission?.state === 'queued'
               ? 'queued'
               : 'starting';
     return {
@@ -2936,7 +2951,20 @@ function projectBuiltinMcpStatuses(
   return { servers, tools: [...new Set(tools)].sort() };
 }
 
-function publishBuiltinMcpEffectiveSnapshot(options: { observationStale?: boolean } = {}): void {
+// The global switch is independent of the Session selection. Keep the latter
+// intact for snapshot persistence and for a later explicit re-enable.
+function selectedBuiltinMcps() {
+  return authorizedBrowserProjection(configState.currentMcpServers ?? []);
+}
+
+function builtinBrowserRevoked(selected = selectedBuiltinMcps()): boolean {
+  const installed = getQueryMcpPrewarmOwner();
+  if (!installed?.requiredServerIds.some(isReservedBuiltinBrowserMcpId)) return false;
+  return installed.requiredServerIds.some(id => isReservedBuiltinBrowserMcpId(id)
+    && !installed.buildFailures?.[id] && !selected.some(server => server.id === id));
+}
+
+function publishBuiltinMcpEffectiveSnapshot(options: { observationStale?: boolean } = {}, selected = selectedBuiltinMcps()): void {
   const owner = getQueryMcpPrewarmOwner();
   if (!owner) return;
   const projected = projectBuiltinMcpStatuses(owner, builtinMcpLastStatuses);
@@ -2965,7 +2993,7 @@ function publishBuiltinMcpEffectiveSnapshot(options: { observationStale?: boolea
     observedAt: Date.now(),
     ...(builtBrowserHostGeneration > 0 ? { browserHostGeneration: builtBrowserHostGeneration } : {}),
     dispatch: builtinDispatchProjection(owner),
-    servers: projected.servers,
+    servers: markRetiringBrowserServers(projected.servers, selected.map(server => server.id)),
     tools: projected.tools,
     ...(options.observationStale ? { observationStale: true } : {}),
   };
@@ -2996,6 +3024,7 @@ function installQueryMcpOwner(params: Parameters<typeof setQueryMcpPrewarmOwner>
   const owner = getQueryMcpPrewarmOwner();
   if (!owner) return false;
   const controller = new AbortController();
+  let reconnectAttempted = false;
   builtinMcpObserverAbort = controller;
   builtinMcpLastStatuses = [];
   publishBuiltinMcpEffectiveSnapshot();
@@ -3027,19 +3056,57 @@ function installQueryMcpOwner(params: Parameters<typeof setQueryMcpPrewarmOwner>
         if (result.kind === 'statuses') {
           builtinMcpLastStatuses = [...result.statuses];
           maybeSettleBuiltinMcpStartup(builtinMcpLastStatuses);
-          publishBuiltinMcpEffectiveSnapshot();
+          const selected = selectedBuiltinMcps();
+          publishBuiltinMcpEffectiveSnapshot({}, selected);
+          // Reuse the existing SDK status observer for idle IM owners. No
+          // foreground Tab is required to retire a revoked stdio server.
+          if (builtinBrowserRevoked(selected)) {
+            scheduleDeferredRestart('mcp');
+            applyDeferredRestartIfNeeded();
+            if (!isCurrent()) return;
+          }
           const playwrightStatus = builtinMcpLastStatuses.find(status => status.name === MANAGED_BROWSER_MCP_ID);
-          const playwrightDesired = configState.currentMcpServers?.some(
-            server => server.id === MANAGED_BROWSER_MCP_ID && server.command === '__browser_host__',
-          ) === true;
+          const playwrightDesired = usesBrowserHost(selected);
+          const emptyBrowser = playwrightStatus?.status === 'connected' && playwrightStatus.tools?.length === 0;
+          if (playwrightStatus?.status === 'connected' && !emptyBrowser) reconnectAttempted = false;
           const playwrightNeedsTransport = playwrightDesired
-            && (!playwrightStatus || playwrightStatus.status === 'failed');
+            && (!playwrightStatus || playwrightStatus.status === 'failed' || emptyBrowser);
           if (playwrightNeedsTransport && !builtinBrowserHostRecovery) {
             builtinBrowserHostRecovery = (async () => {
               const capability = await acquireBrowserCapability();
               if (!isCurrent()) return;
               const previousHostGeneration = builtBrowserHostGeneration;
-              if (!observeBuiltinBrowserCapability(capability)) return;
+              if (!observeBuiltinBrowserCapability(capability)) {
+                // Missing during initial discovery is normal. Repair a confirmed
+                // failure once per outage, under the existing Query mutation fence.
+                if ((!emptyBrowser && playwrightStatus?.status !== 'failed') || reconnectAttempted || isSessionBusy()
+                  || hasQueryBackgroundWork(owner.query) || getQueryMcpMutation()
+                  || typeof owner.query.reconnectMcpServer !== 'function') return;
+                await claimQueryMcpMutation(owner.query, async () => {
+                  reconnectAttempted = true;
+                  let deadline: ReturnType<typeof setTimeout> | undefined;
+                  try {
+                    const statuses = await Promise.race([
+                      owner.query.reconnectMcpServer(MANAGED_BROWSER_MCP_ID).then(() => readQueryMcpStatuses(owner.query)),
+                      new Promise<null>(resolve => {
+                        deadline = setTimeout(() => resolve(null), 2_000);
+                        deadline.unref?.();
+                      }),
+                    ]);
+                    if (isCurrent() && statuses) {
+                      builtinMcpLastStatuses = [...statuses];
+                      publishBuiltinMcpEffectiveSnapshot();
+                    }
+                  } catch {
+                    if (isCurrent()) publishBuiltinMcpEffectiveSnapshot({ observationStale: true });
+                  } finally {
+                    if (deadline) clearTimeout(deadline);
+                  }
+                  // This optional server must never cancel a queued user turn.
+                  return { ok: true };
+                }).promise;
+                return;
+              }
               console.warn(
                 `[agent] Browser Host transport refreshed generation=${previousHostGeneration}->${capability.hostGeneration}`,
               );
@@ -3091,7 +3158,7 @@ export function retryBuiltinMcpServer(serverId: string): McpRetryResult {
   }
   const failed = builtinMcpEffectiveSnapshot?.servers.find(server => server.id === serverId);
   if (!failed?.desired || failed.state !== 'failed'
-    || !configState.currentMcpServers?.some(server => server.id === serverId)) {
+    || !selectedBuiltinMcps().some(server => server.id === serverId)) {
     return { success: false, status: 409, errorCode: 'server_not_failed' };
   }
   // processing describes the persistent Query, not a foreground turn. The
@@ -3276,6 +3343,7 @@ export async function initSocksBridgeFromEnv(): Promise<void> {
 export async function applyMcpOverrideAndAwaitReady(servers: McpServerDefinition[]): Promise<void> {
   const before = mcpConfigFingerprint(configState.currentMcpServers ?? []);
   const after = mcpConfigFingerprint(servers);
+  if (usesBrowserHost(configState.currentMcpServers ?? []) && !usesBrowserHost(servers)) retireBrowserRuntime(undefined, true);
   setCurrentMcpServers(servers);
   if (before === after) return;
   if (!lifecycleState.query) return; // no live session — next enqueueUserMessage starts one with the current fingerprint
@@ -3323,6 +3391,9 @@ export function setMcpServers(servers: McpServerDefinition[]): void {
   const effectiveServers = meta?.configSnapshotAt
     ? resolveWorkspaceConfig(agentDir ?? '', meta, { includeMcp: true }).mcpServers
     : servers;
+  if (usesBrowserHost(configState.currentMcpServers ?? []) && !usesBrowserHost(effectiveServers)) {
+    retireBrowserRuntime(undefined, true);
+  }
   const mcpDecision = configApplyMcpServersUpdate(effectiveServers, {
     hasQuerySession: Boolean(lifecycleState.query),
   });
@@ -3342,6 +3413,9 @@ export function setMcpServers(servers: McpServerDefinition[]): void {
   // subprocess + all stdio MCP servers repeatedly, destroying in-process state.
   // The timer in schedulePreWarm() batches these into a single abort+restart.
   if (mcpDecision.changed && lifecycleState.query) {
+    if (getQueryMcpPrewarmOwner()?.requiredServerIds.some(isReservedBuiltinBrowserMcpId)) {
+      publishBuiltinMcpEffectiveSnapshot();
+    }
     if (mcpDecision.shouldRestart) {
       const ids = effectiveServers.map(s => s.id).join(', ') || 'none';
       console.log(`[agent] MCP config changed → [${ids}], deferring restart to pre-warm debounce`);
@@ -4070,6 +4144,12 @@ function checkMcpToolPermission(toolName: string, server?: McpServerProvenance):
   // permission/plan checks; it does not grant SDK-builtin trust.
   if (server?.source === 'plugin') return { allowed: true };
 
+  // PreToolUse also runs in bypass mode. A live SDK Query may retain its
+  // startup stdio map until the next safe retirement boundary.
+  if (isReservedBuiltinBrowserMcpId(serverId) && !selectedBuiltinMcps().some(s => s.id === serverId)) {
+    return { allowed: false, reason: `MCP 服务「${serverId}」未启用` };
+  }
+
   // Case 1: MCP not set (null) - allow all (backward compatible)
   if (configState.currentMcpServers === null) {
     return { allowed: true };
@@ -4159,8 +4239,11 @@ async function buildSdkMcpServers(
   // A pending Tab without an explicit configuration can still have no user MCPs.
   // Filter out SDK reserved names to prevent fatal crash:
   // "Invalid MCP configuration: X is a reserved MCP name." → exit code 1
-  const allServers: McpServerDefinition[] = configState.currentMcpServers ?? [];
+  const configured = configState.currentMcpServers ?? [];
+  const browserConflict = hasBrowserSelectionConflict(configured.map(server => server.id));
+  const allServers = browserConflict ? configured : selectedBuiltinMcps();
   const servers = allServers.filter(s => {
+    if (browserConflict && isReservedBuiltinBrowserMcpId(s.id)) { failures[s.id] = 'MCP_CONFIG_INVALID'; return false; }
     if (isRetiredBundledMcpServer(s)) { failures[s.id] = 'MCP_CONFIG_INVALID'; return false; }
     const normalized = s.id.replace(/[^a-zA-Z0-9_-]/g, '_');
     if (SDK_RESERVED_MCP_NAMES.includes(normalized)) {
@@ -4182,6 +4265,7 @@ async function buildSdkMcpServers(
 
   const result: Record<string, McpServerEntry> = Object.create(null);
   const stagedStdio: StagedBuiltinStdio[] = [];
+  const stagedBrowser: StagedBuiltinStdio[] = [];
 
   // --- Pattern 1: Context-injected MCPs (always present based on sidecar context) ---
   // Add Bridge tools if we're in an IM context with a plugin bridge that has tools.
@@ -4223,7 +4307,7 @@ async function buildSdkMcpServers(
 
   // Return early if no user MCP servers (but may have cron-tools)
   if (externalServers.length === 0) {
-    await shouldInstallBuiltinStdioWave([]);
+    releaseBuiltinMcpAdmissionOwner();
     if (Object.keys(result).length > 0) {
       console.log(`[agent] Built SDK MCP servers: ${Object.keys(result).join(', ')}`);
     }
@@ -4263,11 +4347,18 @@ async function buildSdkMcpServers(
     }
 
     if (server.type === 'stdio' && server.command) {
+      if (server.id === STANDARD_PLAYWRIGHT_MCP_ID && isBrowserPreset(server)
+        && stalledPlaywright?.sessionId === sessionId && stalledPlaywright.generation === builtinMcpStartupRuntimeGeneration
+        && stalledPlaywright.fingerprint === mcpConfigFingerprint([server])) {
+        failures[server.id] = 'MCP_CONNECTION_TIMEOUT';
+        continue;
+      }
       const mcpConfig = buildMcpStdioLaunchConfig(server);
       const { command, args } = mcpConfig;
       console.log(`[agent] MCP ${server.id}: transport=stdio argvCount=${args.length}`);
 
-      stagedStdio.push({ id: server.id, config: mcpConfig, command, args });
+      const wave = isBrowserPreset(server) ? stagedBrowser : stagedStdio;
+      wave.push({ id: server.id, config: mcpConfig, command, args });
     } else if ((server.type === 'sse' || server.type === 'http') && server.url) {
       const remote = resolveRemoteMcpTransportConfig(server);
 
@@ -4304,14 +4395,33 @@ async function buildSdkMcpServers(
   }
 
   if (!isCurrent()) return { servers: {}, failures: {} };
-  if (await shouldInstallBuiltinStdioWave(stagedStdio)) {
-    for (const entry of stagedStdio) result[entry.id] = entry.config;
-  } else if (stagedStdio.length > 0) {
-    console.log(
-      `[agent] MCP startup admission queued generation=${builtinMcpAdmissionOwner?.runtimeGeneration ?? 0}`
-        + ` configGeneration=${builtinMcpAdmissionOwner?.configGeneration ?? 0}`
-        + ` servers=${stagedStdio.length}`,
-    );
+  // Split before computing either executable identity. A queued browser
+  // must neither share the files' circuit breaker nor borrow their permit.
+  const ordinary = beginBuiltinStdioWave('ordinary', stagedStdio);
+  const browser = beginBuiltinStdioWave('browser', stagedBrowser);
+  if (ordinary) await waitForBuiltinStdioWave(ordinary);
+  else if (browser && lifecycleState.preWarming && servers.length === 1) await waitForBuiltinStdioWave(browser);
+  if (!isCurrent()) return { servers: {}, failures: {} };
+  for (const [owner, entries] of [[ordinary, stagedStdio], [browser, stagedBrowser]] as const) {
+    if (!owner || builtinMcpAdmissions.get(owner.wave) !== owner) continue;
+    // An initial Query keeps its full desired fingerprint. Only launchMcpServers
+    // crosses into the SDK; a delayed Playwright is added under its own fence.
+    if ((owner.state === 'queued' || owner.state === 'denied') && (owner.wave === 'ordinary' || targetQuery)) {
+      if (owner.wave === 'browser' && targetQuery) {
+        // An IM sync while the initial install is deferred must compare the
+        // same desired map, never remove/re-add the unchanged file servers.
+        const desired = { ...result, [STANDARD_PLAYWRIGHT_MCP_ID]: entries[0]!.config };
+        if (sdkMcpMapFingerprint(desired, failures) === configState.frozenSdkMcpFingerprint) {
+          return { servers: desired, failures };
+        }
+      }
+      if (owner.state === 'denied') continue;
+      console.log(`[agent] MCP startup admission queued generation=${owner.runtimeGeneration}`
+        + ` configGeneration=${owner.configGeneration} wave=${owner.wave} servers=${entries.length}`);
+      void owner.demand.ready.then(() => scheduleGrantedBuiltinMcpInstall(owner));
+      continue;
+    }
+    for (const entry of entries) result[entry.id] = entry.config;
   }
 
   console.log(`[agent] Built SDK MCP servers: ${Object.keys(result).join(', ') || 'none'}`);
@@ -4349,6 +4459,7 @@ export function isCurrentImBridgeToolSurfaceInstalled(): boolean {
 function getMcpPrewarmWindowForMap(
   servers: Record<string, unknown>,
 ): { startedAt: number; deadlineAt: number } | null {
+  const builtinMcpAdmissionOwner = builtinMcpAdmissions.get('ordinary');
   if (builtinMcpAdmissionOwner) {
     return {
       startedAt: builtinMcpAdmissionOwner.startedAt,
@@ -4363,7 +4474,7 @@ function getDesiredMcpServerIdsForMap(servers: Record<string, unknown>, failures
   return [...new Set([
     ...Object.keys(servers),
     ...Object.keys(failures),
-    ...(builtinMcpAdmissionOwner?.serverIds ?? []),
+    ...[...builtinMcpAdmissions.values()].flatMap(owner => owner.serverIds),
   ])].sort();
 }
 
@@ -4411,6 +4522,19 @@ function latchMcpMutationRecovery(targetQuery: Query): void {
 }
 
 async function mutateSdkMcpForQuery(targetQuery: Query): Promise<QueryMcpMutationResult> {
+  const installed = getQueryMcpPrewarmOwner();
+  const selected = selectedBuiltinMcps().map(server => server.id);
+  // SDK 0.3.341 can retain startup servers omitted from setMcpServers().
+  // toggleMcpServer persists CLI settings. Retire the owning Query at idle
+  // before handing a replacement preset to any native client.
+  if (installed?.query === targetQuery && installed.requiredServerIds.some(id =>
+    isReservedBuiltinBrowserMcpId(id) && !installed.buildFailures?.[id]
+      && (!selected.includes(id) || hasBrowserSelectionConflict(selected)))) {
+    publishBuiltinMcpEffectiveSnapshot();
+    scheduleDeferredRestart('mcp');
+    applyDeferredRestartIfNeeded();
+    return { ok: true, deferred: true };
+  }
   let newServers: Record<string, McpServerEntry>;
   let buildFailures: Record<string, McpFailureCode>;
   try {
@@ -4530,6 +4654,59 @@ async function mutateSdkMcpForQuery(targetQuery: Query): Promise<QueryMcpMutatio
   }
 }
 
+/** Cold stdio discovery can block the SDK's first model request. The first
+ * system/init proves the user input was consumed. Hot-add the one optional
+ * preset then, preserving the entire map (SDK servers omitted here are lost).
+ * This addition has no authority to restart the Query or replay any input. */
+function addColdPlaywright(
+  target: Query,
+  servers: Record<string, McpServerEntry>,
+  fingerprint: string,
+): void {
+  const owner = getQueryMcpPrewarmOwner();
+  if (owner?.query !== target || owner.fingerprint !== fingerprint || lifecycleState.abortRequested
+    || !selectedBuiltinMcps().some(server => server.id === STANDARD_PLAYWRIGHT_MCP_ID && isBrowserPreset(server))) return;
+  const isCurrent = () => {
+    const current = getQueryMcpPrewarmOwner();
+    return !lifecycleState.abortRequested && current?.query === target
+      && current.generation === owner.generation && current.revision === owner.revision;
+  };
+  const mutation = claimQueryMcpMutation(target, async () => {
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const statuses = await Promise.race([
+        target.setMcpServers(servers).then(result => {
+          if (!isCurrent()) return null;
+          if (Object.keys(result.errors).length || result.removed.length) throw new Error('MCP registration incomplete');
+          return readQueryMcpStatuses(target);
+        }),
+        new Promise<never>((_, reject) => {
+          deadline = setTimeout(() => reject(new Error('Playwright discovery timed out')), SDK_MCP_MUTATION_TIMEOUT_MS);
+          deadline.unref?.();
+        }),
+      ]);
+      if (statuses && isCurrent()) {
+        builtinMcpLastStatuses = [...statuses];
+        maybeSettleBuiltinMcpStartup(statuses);
+        publishBuiltinMcpEffectiveSnapshot();
+      }
+    } catch {
+      if (isCurrent()) {
+        builtinMcpLastStatuses = [
+          ...builtinMcpLastStatuses.filter(status => status.name !== STANDARD_PLAYWRIGHT_MCP_ID),
+          { name: STANDARD_PLAYWRIGHT_MCP_ID, status: 'failed', error: 'Playwright registration failed' },
+        ];
+        maybeSettleBuiltinMcpStartup(builtinMcpLastStatuses);
+        publishBuiltinMcpEffectiveSnapshot();
+      }
+    } finally {
+      if (deadline) clearTimeout(deadline);
+    }
+    return { ok: true };
+  }, { addingBrowser: true });
+  if (!mutation.claimed && isCurrent()) scheduleDeferredRestart('mcp');
+}
+
 export async function ensureSdkMcpInSync(): Promise<boolean> {
   // Callers that overlap an existing sync must recompute after it settles:
   // the later IM request may have changed bridge context while the first
@@ -4538,6 +4715,15 @@ export async function ensureSdkMcpInSync(): Promise<boolean> {
   while (true) {
     const targetQuery = lifecycleState.query;
     if (!targetQuery || lifecycleState.abortRequested) return false;
+    if (getQueryMcpMutation(targetQuery)?.addingBrowser) {
+      // Only an unrelated configuration change requires an idle replacement.
+      // Never join an unresponsive optional browser handshake on the send path.
+      const desired = await buildSdkMcpServers(undefined, targetQuery);
+      if (lifecycleState.query !== targetQuery || lifecycleState.abortRequested) return false;
+      if (sdkMcpMapFingerprint(desired.servers, desired.failures) === configState.frozenSdkMcpFingerprint) return true;
+      scheduleDeferredRestart('mcp');
+      return false;
+    }
     // Promotion and live transport mutation are mutually exclusive owners.
     // This check and the mutation claim below are synchronous in one event-loop
     // turn: if promotion won first, rebuild after that turn; if this claim wins
@@ -4570,7 +4756,9 @@ function getCurrentQueryMcpPrewarmOwner(): McpPrewarmOwner | null {
     generation: owner.generation,
     revision: owner.revision,
     fingerprint: owner.fingerprint,
-    requiredServerIds: owner.requiredServerIds,
+    requiredServerIds: owner.requiredServerIds.filter(id =>
+      !configState.currentMcpServers?.some(server => server.id === id && isBrowserPreset(server))
+      && ![...builtinMcpAdmissions.values()].some(entry => entry.state === 'denied' && entry.serverIds.includes(id))),
     startedAt: owner.startedAt,
     deadlineAt: owner.deadlineAt,
     readStatuses: () => readQueryMcpStatuses(owner.query),
@@ -7265,6 +7453,8 @@ function handleToolResultStart(toolUseId: string, content: string, isError: bool
 
 function handleToolResultComplete(toolUseId: string, content: string, isError?: boolean): void {
   emitBuiltinToolEndTrace(toolUseId, isError);
+  observeBrowserReceipt(getSessionId(), getDispatchedTurnIdentity()?.queueId,
+    toolUseId, findToolBlockById(toolUseId)?.tool.name, !!isError);
   const product = getBuiltinProductContent();
   if (product) {
     const target = product.tool(toolUseId);
@@ -7433,7 +7623,7 @@ const strippedToolResultIds = new Set<string>();
 
 function isPlaywrightTool(toolUseId: string): boolean {
   const toolBlock = findToolBlockById(toolUseId);
-  return toolBlock?.tool.name.startsWith('mcp__playwright__') ?? false;
+  return isProductBrowserTool(toolBlock?.tool.name);
 }
 
 function appendToolResultDelta(toolUseId: string, delta: string): void {
@@ -7561,7 +7751,7 @@ function setToolResult(toolUseId: string, content: string, isError?: boolean): v
   if (product) {
     const target = product.tool(toolUseId);
     if (!target) return;
-    product.confirmText(target, 'result', isPlaywrightTool(toolUseId) ? PLAYWRIGHT_RESULT_SENTINEL : content);
+    product.confirmText(target, 'result', isPlaywrightTool(toolUseId) ? browserResultPreview(content) : content);
     if (typeof isError === 'boolean') product.updateTool(target, { isError });
     const tool = findToolBlockById(toolUseId)?.tool;
     const display = tool && buildFilePatchDisplayDescriptor(tool);
@@ -9053,6 +9243,9 @@ export async function enqueueUserMessage(
   }
 
   const queueId = options?.queueId ?? randomUUID();
+  if (options?.turnOwner && !metadata?.browserExecutionRoot) {
+    metadata = { source: 'desktop', ...metadata, browserExecutionRoot: browserRoot(queueId, options.turnOwner) };
+  }
   const deferVisibleAdmission = options?.beforeUserPersistence !== undefined;
   let settleDispatchAcceptance: ((result: { accepted: boolean; error?: string }) => void) | undefined;
   const dispatchAcceptance = options?.beforeDispatch
@@ -10652,6 +10845,7 @@ export async function rewindSession(userMessageId: string): Promise<{
   attachments?: MessageWire['attachments'];
   desktopQuery?: import("../shared/agentMentions").DesktopQueryDraft;
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   skippedLinks?: number;
   fileRewindStatus?: FileRewindStatus;
 }> {
@@ -10790,6 +10984,7 @@ export async function rewindSession(userMessageId: string): Promise<{
       content: removedContent,
       desktopQuery: targetMessage.desktopQuery,
       retryHistoryScope: targetMessage.metadata?.historyScope,
+      retryBrowserRoot: storedBrowserRoot(targetMessage, prefix),
       attachments: removedAttachments,
       fileRewindStatus,
       ...(skippedLinks > 0 ? { skippedLinks } : {}),
@@ -11137,6 +11332,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   // Declared outside try so hooks, iterator events and finally share the exact
   // Query identity without falling back to mutable lifecycleState.query.
   let activeQuery: Query | null = null;
+  let browserStartupGeneration = 0;
   let activeQueryAuthority: BuiltinQueryAuthority | null = null;
   const queryInitialCompletionTerminal = getLastSessionCompletionTerminal();
   const queryProductSessionId = sessionId;
@@ -11505,6 +11701,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     // diff the live SDK set against newly-arriving context-injected MCPs (im-media,
     // im-bridge-tools) without rebuilding fingerprint twice.
     beginBuiltinMcpStartupGeneration();
+    browserStartupGeneration = builtinMcpStartupRuntimeGeneration;
+    if (usesBrowserHost(configState.currentMcpServers ?? [])) retireBrowserRuntime();
     // A fresh builtin query already owns its final UUID before SDK system_init.
     // Bind Browser Host to that canonical Product Session now; otherwise the
     // first Context is stranded under the renderer's pending-* placeholder and
@@ -11513,6 +11711,19 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       ? effectiveSdkSessionId
       : queryProductSessionId;
     const { servers: sdkMcpServersInitial, failures: initialMcpBuildFailures } = await buildSdkMcpServers(browserProductSessionId);
+    const browserAdmission = builtinMcpAdmissions.get('browser');
+    const deferPlaywright = browserAdmission && (!preWarm || browserAdmission.state === 'queued' || browserAdmission.state === 'denied');
+    const browserCapability = Object.hasOwn(sdkMcpServersInitial, MANAGED_BROWSER_MCP_ID)
+      ? { hostGeneration: builtBrowserHostGeneration, token: builtBrowserCapabilityToken } : undefined;
+    const attachPlaywright = (target: Query) => {
+      if (!deferPlaywright || !browserAdmission) return;
+      const install = () => {
+        if (builtinMcpAdmissions.get('browser') !== browserAdmission || browserAdmission.state === 'denied') return;
+        addColdPlaywright(target, sdkMcpServersInitial, sdkMcpMapFingerprint(sdkMcpServersInitial, initialMcpBuildFailures));
+      };
+      if (browserAdmission.state === 'queued') void browserAdmission.demand.ready.then(install);
+      else install();
+    };
 
     // Claude default follows the selected model. OpenAI bridge retains its
     // existing SDK-side high setting and resolves upstream effort per request.
@@ -11664,7 +11875,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         askUserQuestion: { previewFormat: 'html' as const },
       },
       ...(workerUnattended ? { permissionPrompts: 'none' as const } : {}),
-      mcpServers: sdkMcpServersInitial,
       // Keep server credentials and large configurations off the native command line.
       mcpServersDelivery: 'initialize' as const,
       // Product visibility boundary. Permission policy remains separately
@@ -12011,6 +12221,11 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         );
         console.debug(`[permission] canUseTool result for ${toolName}: ${decision}`);
         if (decision === 'allow') {
+          // Authorization can change while a desktop approval is open.
+          if (isProductBrowserTool(toolName)) {
+            const current = checkMcpToolPermission(toolName, options.mcpServer);
+            if (!current.allowed) return { behavior: 'deny' as const, message: current.reason };
+          }
           // Must include updatedInput for SDK to properly process the tool call
           return {
             behavior: 'allow' as const,
@@ -12220,12 +12435,31 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       );
     }
 
+    const launchQuery = (session: typeof sessionOption) => createGuardedSdkQuery(claudeCodeExecutable, () => {
+      // File admission and the SDK child guard can both outlive a global
+      // disable. Revalidate inside each launch callback, including resume.
+      // Narrow the frozen map too so the observer cannot resurrect a grant.
+      if (browserAdmission || browserCapability) {
+        const selected = selectedBuiltinMcps();
+        if (browserAdmission && !selected.some(server => server.id === STANDARD_PLAYWRIGHT_MCP_ID && isBrowserPreset(server))) {
+          delete sdkMcpServersInitial[STANDARD_PLAYWRIGHT_MCP_ID];
+          if (builtinMcpAdmissions.get('browser') === browserAdmission) releaseBuiltinMcpAdmissionOwner('browser');
+        }
+        if (browserCapability && !usesBrowserHost(selected)) {
+          delete sdkMcpServersInitial[MANAGED_BROWSER_MCP_ID];
+          retireBrowserRuntime(browserCapability, true);
+        }
+      }
+      const launchMcpServers = { ...sdkMcpServersInitial };
+      if (deferPlaywright) delete launchMcpServers[STANDARD_PLAYWRIGHT_MCP_ID];
+      return query({
+        prompt: promptGen,
+        options: { ...session, ...commonQueryOptions, mcpServers: launchMcpServers },
+      });
+    });
     let sdkQueryResumed = Boolean(resumeFrom);
     try {
-      activeQuery = await createGuardedSdkQuery(claudeCodeExecutable, () => query({
-        prompt: promptGen,
-        options: { ...sessionOption, ...commonQueryOptions },
-      }));
+      activeQuery = await launchQuery(sessionOption);
       activeQueryAuthority = setQuerySessionWithAuthority(activeQuery, {
         productSessionId: queryProductSessionId,
         expectedSdkSessionId: effectiveSdkSessionId,
@@ -12242,14 +12476,10 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         console.warn(`[agent] Session ${effectiveSdkSessionId} already exists on disk, switching to resume`);
         sessionRegistered = true;
         sdkQueryResumed = true;
-        activeQuery = await createGuardedSdkQuery(claudeCodeExecutable, () => query({
-          prompt: promptGen,
-          options: {
-            resume: effectiveSdkSessionId,
-            ...(rewindResumeAt ? { resumeSessionAt: rewindResumeAt } : {}),
-            ...commonQueryOptions,
-          },
-        }));
+        activeQuery = await launchQuery({
+          resume: effectiveSdkSessionId,
+          ...(rewindResumeAt ? { resumeSessionAt: rewindResumeAt } : {}),
+        });
         activeQueryAuthority = setQuerySessionWithAuthority(activeQuery, {
           productSessionId: queryProductSessionId,
           expectedSdkSessionId: effectiveSdkSessionId,
@@ -12290,6 +12520,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         buildFailures: initialMcpBuildFailures,
         ...(prewarmWindow ?? {}),
       });
+      if (preWarm) attachPlaywright(activeQuery);
     }
 
     console.log('[agent] session started');
@@ -12667,6 +12898,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         if (!systemInitReceived) {
           systemInitReceived = true;
           clearTimeout(startupTimeoutId);
+          if (!preWarm && activeQuery) attachPlaywright(activeQuery);
         }
         const canonicalSessionId = !lifecycleState.preWarming
           ? await ensureSessionMetadataForSdkSystemInit(nextSystemInit, activeQueryAuthority)
@@ -13239,7 +13471,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
                 );
                 broadcast('chat:tool-result-start', {
                   toolUseId: toolResultBlock.tool_use_id,
-                  content: shouldStripResult ? PLAYWRIGHT_RESULT_SENTINEL : contentStr,
+                  content: shouldStripResult ? browserResultPreview(contentStr) : contentStr,
                   isError: toolResultBlock.is_error || false
                 });
               }
@@ -13416,7 +13648,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
             ) {
               const toolResultBlock = block as {
                 tool_use_id: string;
-                content: string | unknown;
+                content: unknown;
+                is_error?: boolean;
               };
 
               // #293 — split image-bearing blocks out of the raw content BEFORE any
@@ -13436,13 +13669,14 @@ async function startStreamingSession(preWarm = false): Promise<void> {
                 if (!childToolToParent.has(toolResultBlock.tool_use_id)) {
                   ensureSubagentToolPlaceholder(parentToolUseId, toolResultBlock.tool_use_id);
                 }
-                handleToolResultComplete(toolResultBlock.tool_use_id, contentStr);
+                handleToolResultComplete(toolResultBlock.tool_use_id, contentStr, toolResultBlock.is_error);
                 broadcast('chat:subagent-tool-result-complete', {
                   parentToolUseId,
                   toolUseId: toolResultBlock.tool_use_id,
                   // Subagent media is not yet attached (pipeline doc §10 residual) —
                   // leave an honest text trace instead of silently dropping the image.
-                  content: appendOmittedImageNote(contentStr, renderParts.attachments.length)
+                  content: appendOmittedImageNote(contentStr, renderParts.attachments.length),
+                  ...(toolResultBlock.is_error && { isError: true }),
                 });
               } else {
                 // Top-level tool result (e.g., WebSearch without parent)
@@ -13457,10 +13691,11 @@ async function startStreamingSession(preWarm = false): Promise<void> {
                   if (attachments && getBuiltinProductContent()?.writer === product.writer) publishBuiltinUiEvent('chat:tool-result-complete', { toolUseId: toolResultBlock.tool_use_id, attachments });
                 });
                 if (!isCurrentQueryAuthority(activeQueryAuthority)) continue;
-                handleToolResultComplete(toolResultBlock.tool_use_id, contentStr);
+                handleToolResultComplete(toolResultBlock.tool_use_id, contentStr, toolResultBlock.is_error);
                 broadcast('chat:tool-result-complete', {
                   toolUseId: toolResultBlock.tool_use_id,
-                  content: stripped ? PLAYWRIGHT_RESULT_SENTINEL : contentStr,
+                  content: stripped ? browserResultPreview(contentStr) : contentStr,
+                  ...(toolResultBlock.is_error && { isError: true }),
                   ...(attachments ? { attachments } : {}),
                 });
                 inFlightToolCount = Math.max(0, inFlightToolCount - 1);
@@ -13626,7 +13861,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
             const stripped = strippedToolResultIds.has(sdkMessage.parent_tool_use_id) || isPlaywrightTool(sdkMessage.parent_tool_use_id);
             broadcast('chat:tool-result-complete', {
               toolUseId: sdkMessage.parent_tool_use_id,
-              content: stripped ? PLAYWRIGHT_RESULT_SENTINEL : next
+              content: stripped ? browserResultPreview(next) : next
             });
           }
         }
@@ -13694,7 +13929,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
                 );
                 broadcast('chat:tool-result-complete', {
                   toolUseId: toolResultBlock.tool_use_id,
-                  content: stripped ? PLAYWRIGHT_RESULT_SENTINEL : contentStr,
+                  content: stripped ? browserResultPreview(contentStr) : contentStr,
                   isError: toolResultBlock.is_error || false,
                   ...(attachments ? { attachments } : {}),
                 });
@@ -14047,6 +14282,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const session = lifecycleState.query as Query | null;
     setQuerySession(null);
     if (activeQuery) rewoundQueryInputGates.delete(activeQuery);
+    if (browserStartupGeneration === builtinMcpStartupRuntimeGeneration && builtBrowserCapabilityToken) {
+      retireBrowserRuntime({ hostGeneration: builtBrowserHostGeneration, token: builtBrowserCapabilityToken });
+    }
     clearBuiltinQueryMcpOwner(session ?? undefined);
     releaseBuiltinMcpAdmissionOwner();
     configState.currentCapabilitySnapshot = null;
@@ -14410,9 +14648,65 @@ async function* messageGenerator(
       traceBuiltinInputProgress('input-retired', inputTrace);
       return;
     }
+    if (promotedQuery && builtinBrowserRevoked()) {
+      publishBuiltinMcpEffectiveSnapshot();
+      scheduleDeferredRestart('mcp');
+      if (!isTurnInFlight() && !hasQueryBackgroundWork(promotedQuery)) {
+        // Nothing has been handed to this Query. Return only this local
+        // item and preserve its IM/Task dispatch observer across replacement.
+        requestInputReplay?.();
+        requeuePromotedItemBeforeSdkDispatch(item);
+        applyDeferredRestartIfNeeded();
+        return;
+      }
+    }
     traceBuiltinInputProgress('mcp-wait', inputTrace);
     const activeMcpMutation = getQueryMcpMutation();
-    if (activeMcpMutation) {
+    const warmOwner = !activeMcpMutation && builtinMcpLastStatuses.some(status =>
+      status.name === STANDARD_PLAYWRIGHT_MCP_ID && status.status === 'pending')
+      ? getQueryMcpPrewarmOwner() : undefined;
+    const pendingWarm = warmOwner && !warmOwner.outcome && warmOwner.query === promotedQuery
+      && configState.currentMcpServers?.some(server => server.id === STANDARD_PLAYWRIGHT_MCP_ID && isBrowserPreset(server));
+    if ((activeMcpMutation?.addingBrowser || pendingWarm) && promotedQuery
+      && !isTurnInFlight() && !hasQueryBackgroundWork(promotedQuery)) {
+      // Both a native pending prewarm and an outstanding setMcpServers can
+      // hold the SDK input stream even though this generator is free to yield.
+      // Replace only an idle owner *before* handing off this local item.
+      const cancellation = getPromotedItemCancellation(item.id);
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let stalled = false;
+      try {
+        stalled = await Promise.race([
+          activeMcpMutation ? activeMcpMutation.promise.then(() => false)
+            : readQueryMcpStatuses(promotedQuery).then(statuses => statuses.some(status =>
+              status.name === STANDARD_PLAYWRIGHT_MCP_ID && status.status === 'pending'), () => true),
+          ...(cancellation ? [cancellation.then(() => false)] : []),
+          new Promise<boolean>(resolve => {
+            deadline = setTimeout(() => resolve(true), pendingWarm ? BROWSER_DISCOVERY_BUDGET_MS : 2_000);
+          }),
+        ]);
+      } finally {
+        if (deadline) clearTimeout(deadline);
+      }
+      const browser = configState.currentMcpServers?.find(server =>
+        server.id === STANDARD_PLAYWRIGHT_MCP_ID && isBrowserPreset(server));
+      if (stalled && browser && !lifecycleState.abortRequested && !isPromotedItemCanceled(item.id)
+        && lifecycleState.query === promotedQuery
+        && getQueryMcpMutation(promotedQuery)?.promise === activeMcpMutation?.promise
+        && (!warmOwner || getQueryMcpPrewarmOwner()?.revision === warmOwner.revision)
+        && !isTurnInFlight() && !hasQueryBackgroundWork(promotedQuery)
+        && (!getInFlightQueueId() || getInFlightQueueId() === item.id)) {
+        stalledPlaywright = { sessionId, generation: builtinMcpStartupRuntimeGeneration + 1, fingerprint: mcpConfigFingerprint([browser]) };
+        requestInputReplay?.();
+        requeuePromotedItemBeforeSdkDispatch(item);
+        // The sole unsent item retains its admission and IM observers. A
+        // queued interrupt would sit behind the same unresponsive control RPC.
+        requestAbort();
+        promotedQuery.close();
+        schedulePreWarm(0);
+        return;
+      }
+    } else if (activeMcpMutation && !activeMcpMutation.addingBrowser) {
       const cancellation = getPromotedItemCancellation(item.id);
       const mutationOutcome = await Promise.race([
         activeMcpMutation.promise.then(result => ({ kind: 'mutation' as const, result })),
@@ -15042,3 +15336,12 @@ async function* messageGenerator(
 }
 
 export { inboxHistoryRestrictions } from './builtin-session/turn';
+
+export function getBuiltinBrowserExecution() {
+  const item = getCurrentTurnSourceItem();
+  return item && {
+    turnId: item.id,
+    root: item.metadata?.browserExecutionRoot
+      ?? browserRoot(item.id, item.turnOwner, item.transientProviderRetry?.rootQueueId),
+  };
+}

@@ -72,6 +72,7 @@ import {
   getAllMcpServers,
   getEnabledMcpServerIds,
   getEffectiveMcpServers,
+  getWorkspaceMcpSelection,
   findProjectAgentByWorkspacePath,
   loadProjects,
   atomicModifyProjects,
@@ -115,8 +116,14 @@ import {
 import { buildProactiveAgentTogglePatch, heartbeatOnTeamEntry, teamMemorySettings } from '../shared/proactiveAgentPolicy';
 import { DEFAULT_HEARTBEAT_CONFIG } from '../shared/types/im';
 import {
+  applyBuiltinBrowserExecutionToolToggle,
+  hasBrowserSelectionConflict,
+  introducesBrowserSelectionConflict,
+  isBrowserResourceReady,
   isReservedBuiltinBrowserMcpId,
   MANAGED_BROWSER_MCP_ID,
+  projectBrowserSelection,
+  type BrowserResourceStatus,
 } from '../shared/browserTools';
 
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
@@ -387,11 +394,8 @@ export async function handleMcpShow(payload: {
   const workspacePath = getCurrentWorkspacePath();
   let projectEnabled: boolean | null = null;
   if (workspacePath) {
-    const projects = loadProjects();
-    const project = projects.find((p) =>
-      workspacePathsEqual(p.path, workspacePath),
-    );
-    projectEnabled = new Set(project?.mcpEnabledServers ?? []).has(id);
+    const selection = getWorkspaceMcpSelection(workspacePath, config) ?? [];
+    projectEnabled = projectBrowserSelection(selection).includes(id);
   }
 
   // Redact env values — mirrors what `model list` does for provider api keys.
@@ -561,6 +565,20 @@ export async function handleMcpEnable(payload: {
   const allServers = getAllMcpServers();
   if (!allServers.find((s) => s.id === id)) {
     return { success: false, error: `MCP server '${id}' not found` };
+  }
+
+  if (scope === 'project' && isReservedBuiltinBrowserMcpId(id) && !getEnabledMcpServerIds().includes(id)) {
+    return { success: false, error: `Enable ${id} globally in Skills & Tools before selecting it for this workspace.` };
+  }
+  if (id === MANAGED_BROWSER_MCP_ID) {
+    const result = await managementApi('/api/browser/resource/status', 'GET', undefined, { timeoutMs: 3000 });
+    const status = result.status as BrowserResourceStatus | undefined;
+    if (!result.ok || !status?.requiredRevision || !isBrowserResourceReady(status)) {
+      return {
+        success: false,
+        error: 'Managed browser resources are not ready. Open Skills & Tools > Tools to install or check the browser, then enable it again.',
+      };
+    }
   }
 
   if (scope === 'global' || scope === 'both') {
@@ -759,48 +777,21 @@ export async function handleMcpTest(payload: {
     };
   }
 
-  // Application Browser Host: __browser_host__ is a product-owned projection
-  // sentinel, never an executable. A generic stdio handshake would therefore
-  // produce the misleading `spawn __browser_host__ ENOENT`. Acquiring the
-  // current Session's capability is the non-disruptive readiness check: opening
-  // a second MCP connection here would retire the live Session connection.
-  if (
-    server.id === MANAGED_BROWSER_MCP_ID &&
-    server.command === '__browser_host__'
-  ) {
-    try {
-      const { acquireBrowserCapability } = await import(
-        './browser-host/capability-client'
-      );
-      const capability = await acquireBrowserCapability();
-      return {
-        success: true,
-        data: {
-          id,
-          type: 'application-host',
-          state: 'ready',
-          sessionScoped: true,
-          hostGeneration: capability.hostGeneration,
-        },
-        hint: 'MyAgents Browser Host is ready for the current Product Session. __browser_host__ is an internal projection marker, not a PATH executable.',
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `MyAgents Browser Host is unavailable for the current Product Session: ${error instanceof Error ? error.message : String(error)}`,
-        data: {
-          id,
-          type: 'application-host',
-          state: 'unavailable',
-          sessionScoped: true,
-        },
-        recoveryHint: {
-          recoveryCommand: 'myagents mcp test myagents-browser',
-          message:
-            'Run this check from an active MyAgents Agent Session after the application Browser Host is ready.',
-        },
-      };
-    }
+  if (isReservedBuiltinBrowserMcpId(server.id)) {
+    const { inspectBrowser } = await import('./browser-host/diagnostic');
+    const result = await inspectBrowser(server);
+    const configurationOnly = result.code === 'BROWSER_CONFIGURATION_ONLY';
+    return {
+      success: result.success,
+      data: {
+        id, type: server.id === MANAGED_BROWSER_MCP_ID ? 'application-host' : 'stdio',
+        state: configurationOnly ? 'configuration_only' : result.success ? 'verified' : 'unavailable',
+      },
+      ...(result.success ? {
+        hint: configurationOnly ? 'Only configuration was checked. No external or persistent browser was opened.'
+          : 'An isolated browser opened, read and closed a local test page.',
+      } : { error: result.code }),
+    };
   }
 
   // Built-in MCP: delegate to registry.
@@ -3424,15 +3415,19 @@ export async function handleStatus(): Promise<AdminResponse> {
   const snapshot = replay.mcpEffectiveSnapshot;
   const current = snapshot && snapshot.sessionId === replay.sessionId && !snapshot.observationStale ? snapshot : null;
   const workspacePath = engine.getCurrentSessionContext().workspacePath;
-  const project = workspacePath ? loadProjects().find(p => workspacePathsEqual(p.path, workspacePath)) : undefined;
-  const selected = project ? [...(project.mcpEnabledServers ?? [])] : null;
+  const selected = workspacePath ? getWorkspaceMcpSelection(workspacePath, config) ?? null : null;
+  const browserConflict = selected && hasBrowserSelectionConflict(selected);
 
   return {
     success: true,
     data: {
       mcpServers: { total: allServers.length, enabled: enabledIds.length },
-      workspaceMcp: { selection: selected, enabled: selected?.filter(id => enabledIds.includes(id)) ?? null },
-      activeMcpInSession: current ? current.servers.filter(server => server.state === 'ready').length : null,
+      workspaceMcp: {
+        selection: selected,
+        enabled: selected ? projectBrowserSelection(selected).filter(id => enabledIds.includes(id)) : null,
+        ...(browserConflict ? { browserConflict: true } : {}),
+      },
+      activeMcpInSession: current ? current.servers.filter(server => server.state === 'ready' && server.errorCode !== 'MCP_DISABLE_PENDING').length : null,
       sessionMcp: { scope: 'current-session', sessionId: replay.sessionId || null, observation: current ? 'current' : snapshot ? 'stale' : 'unavailable', snapshot: current },
       defaultProvider: config.defaultProviderId ?? 'not set',
       defaultProviderScope: 'global-fallback',
@@ -10134,13 +10129,11 @@ async function mutateMcpForCurrentProject(serverId: string, enabled: boolean): P
       if (!project || !workspacePathsEqual(project.path, workspacePath)) {
         return { ok: false, response: { success: false, error: 'Workspace ownership changed; retry the MCP command' } };
       }
-      const selection = new Set(current.mcpEnabledServers ?? []);
+      const selection = applyBuiltinBrowserExecutionToolToggle(current.mcpEnabledServers ?? [], serverId, enabled, true);
       if (enabled && !getAllMcpServers(config).some(server => server.id === serverId)) {
         return { ok: false, response: { success: false, error: `MCP server '${serverId}' is no longer available` } };
       }
-      if (enabled) selection.add(serverId);
-      else selection.delete(serverId);
-      return agentMcpSelectionIntent(current, config, [...selection]);
+      return agentMcpSelectionIntent(current, config, selection);
     }, enabled ? 'mcp-enable' : 'mcp-disable');
     return response.success ? { status: 'updated', workspacePath }
       : { status: 'failed', workspacePath, error: response.error ?? 'Agent MCP configuration failed' };
@@ -10157,9 +10150,7 @@ async function mutateMcpForCurrentProject(serverId: string, enabled: boolean): P
         .filter(({ project }) => workspacePathsEqual(project.path, workspacePath));
       if (matches.length !== 1) return projects;
       const { project, index } = matches[0];
-      const selection = new Set(project.mcpEnabledServers ?? []);
-      if (enabled) selection.add(serverId);
-      else selection.delete(serverId);
+      const selection = applyBuiltinBrowserExecutionToolToggle(project.mcpEnabledServers ?? [], serverId, enabled, true);
       const next = [...projects];
       next[index] = { ...project, mcpEnabledServers: [...selection] };
       result = { status: 'updated', workspacePath };
@@ -10216,10 +10207,19 @@ type AgentConfigIntentResolution =
   | { ok: false; response: AdminResponse };
 
 function agentMcpSelectionIntent(agent: AgentConfigSlim, config: AdminAppConfig, selection: readonly string[]): AgentConfigIntentResolution {
+  if (introducesBrowserSelectionConflict(agent.mcpEnabledServers, selection)) {
+    return { ok: false, response: { success: false, error: 'Select either playwright or myagents-browser for this Agent.' } };
+  }
   const ids = [...new Set(selection)];
   const catalogue = getAllMcpServers(config);
   const globalEnabled = new Set(getEnabledMcpServerIds(config));
-  const servers = catalogue.filter(server => ids.includes(server.id) && globalEnabled.has(server.id));
+  const unavailable = ids.find(id => isReservedBuiltinBrowserMcpId(id)
+    && !agent.mcpEnabledServers?.includes(id) && !globalEnabled.has(id));
+  if (unavailable) {
+    return { ok: false, response: { success: false, error: `Enable ${unavailable} globally in Skills & Tools before selecting it for this Agent.` } };
+  }
+  const active = projectBrowserSelection(ids);
+  const servers = catalogue.filter(server => active.includes(server.id) && globalEnabled.has(server.id));
   const mcpServersJson = servers.length ? JSON.stringify(servers) : undefined;
   return {
     ok: true,

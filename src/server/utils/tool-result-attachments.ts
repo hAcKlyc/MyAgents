@@ -61,7 +61,7 @@ const DATA_URL_RE = /^data:([^;,]+);base64,(.*)$/is;
  * is the failure mode this distinction exists to prevent.
  */
 // Keep legacy Cuse tool results and user-configured MCP screenshots folded.
-const PROCESS_TOOL_PREFIXES = ['mcp__playwright__', 'mcp__computer-use__', 'mcp__cuse__'];
+const PROCESS_TOOL_PREFIXES = ['mcp__playwright__', 'mcp__myagents-browser__', 'mcp__computer-use__', 'mcp__cuse__'];
 
 export function classifyToolAttachmentPresentation(
   toolName: string | undefined | null,

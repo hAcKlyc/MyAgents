@@ -178,6 +178,7 @@ describe('DshRuntimeEventProjector', () => {
 
     expect(events).toContainEqual({
       kind: 'root_turn_admitted',
+      clientOperationId: 'operation-1',
       runtimeTurnId: 'turn-1',
       clientUserMessageId: 'user-message-1',
     });

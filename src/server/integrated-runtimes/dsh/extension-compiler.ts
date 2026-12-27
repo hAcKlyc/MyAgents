@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 import type { McpServerDefinition } from '../../../shared/config-types';
-import { MANAGED_BROWSER_MCP_ID } from '../../../shared/browserTools';
+import { MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from '../../../shared/browserTools';
 import type { RuntimeExtensionComponentStatus } from '../../../shared/types/runtime';
 import type {
   ProductAgentRoleSpec,
@@ -318,7 +318,8 @@ function stdioMcpComponent(
       'mcp-launch',
       stableJson({ id: server.id, argv: [launch.command, ...launch.args], cwd }),
     );
-    const material = Object.freeze(buildMcpSubprocessEnv(process.env, server.env));
+    const material = Object.freeze(server.id === STANDARD_PLAYWRIGHT_MCP_ID && server.isBuiltin
+      ? launch.env : buildMcpSubprocessEnv(process.env, server.env));
     const credentialRevision = opaqueMcpEnvironmentRevision(material, server.runtimeConfigRevision);
     // The native credential owner requires a POSIX environment-variable name.
     const credentialRef = `mcp_env_${digest(server.id)}`;

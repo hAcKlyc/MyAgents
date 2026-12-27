@@ -1091,29 +1091,53 @@ describe('SimpleChatInput send paths', () => {
     expect(onSend).toHaveBeenCalledWith('chat hello', undefined, undefined, undefined, expect.any(Function));
   });
 
-  it('shows external runtime MCP servers as a read-only discovered catalog', async () => {
+  it('does not count product browsers as native Claude Code tools before launch', async () => {
+    await i18n.changeLanguage('en-US');
+    renderInput({
+      mode: 'launcher', runtime: 'claude-code', managedBrowserReady: true,
+      mcpServers: [{ id: 'myagents-browser', name: 'Managed Browser' }, { id: 'playwright', name: 'Playwright' }],
+      globalMcpEnabled: ['playwright', 'myagents-browser'], workspaceMcpEnabled: ['playwright'],
+    });
+    const tools = screen.getByTitle('Use tools');
+    expect(tools).not.toHaveTextContent(/\d/);
+    fireEvent.click(tools);
+    expect(await screen.findByText(/Enable official CLI tools/)).toBeVisible();
+    expect(screen.queryByText(/Native CLI MCP|Managed Browser|Playwright/)).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+  });
+
+  it('keeps Claude Code native MCP names read-only even when they match product IDs', async () => {
     await i18n.changeLanguage('en-US');
     const user = userEvent.setup();
     renderInput({
-      runtime: 'claude-code',
+      mode: 'chat', runtime: 'claude-code',
       runtimeMcpTools: [
-        'mcp__playwright__browser_click',
-        'mcp__playwright__browser_navigate',
+        'mcp__playwright__delayed_echo',
+        'mcp__playwright__second_tool',
+        'mcp__myagents-browser__delayed_echo',
         'mcp__tavily-search__search',
       ],
       mcpServers: [
         { id: 'playwright', name: 'Playwright', description: 'Browser automation' },
+        { id: 'myagents-browser', name: 'Managed Browser' },
+        { id: 'tavily-search', name: 'Product Search' },
       ],
+      globalMcpEnabled: ['playwright', 'myagents-browser', 'tavily-search'],
+      workspaceMcpEnabled: ['myagents-browser'],
+      browserControlsSlot: <button>Take over page</button>,
     });
 
     const toolsButton = screen.getByTitle('Use tools');
     await user.click(toolsButton);
 
-    expect(screen.getByText('Playwright')).toBeInTheDocument();
-    expect(screen.getByText('Browser automation')).toBeInTheDocument();
-    expect(screen.getByText('tavily-search')).toBeInTheDocument();
-    expect(toolsButton).toHaveTextContent('2');
-    expect(screen.queryByText('browser_click')).not.toBeInTheDocument();
+    expect(screen.getByText('Native CLI MCP')).toBeVisible();
+    expect(screen.getByText('playwright')).toBeVisible();
+    expect(screen.getByText('myagents-browser')).toBeVisible();
+    expect(screen.getByText('tavily-search')).toBeVisible();
+    expect(toolsButton).toHaveTextContent('3');
+    expect(screen.getByText(/Switch to a runtime that supports browser selection/)).toBeVisible();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Playwright|Browser automation|Managed Browser|Product Search|delayed_echo|Take over page/)).toBeNull();
   });
 
   it('keeps a native Codex MCP service read-only alongside the skipped MyAgents selection', async () => {
@@ -1252,6 +1276,63 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText('Configured only')).toBeInTheDocument();
     expect(screen.queryByText('39 tools ready')).not.toBeInTheDocument();
     expect(screen.getByText('Unavailable')).toBeInTheDocument();
+  });
+
+  it.each(['launcher', 'chat'] as const)('shows a removable browser conflict and ignores late readiness on %s', async mode => {
+    await i18n.changeLanguage('en-US');
+    const onWorkspaceMcpToggle = vi.fn();
+    renderInput({
+      mode, runtime: 'builtin', onWorkspaceMcpToggle,
+      mcpServers: [
+        { id: 'myagents-browser', name: 'Managed' },
+        { id: 'playwright', name: 'Playwright' },
+        { id: 'playwright-custom', name: 'Custom' },
+      ],
+      globalMcpEnabled: ['playwright', 'playwright-custom'],
+      workspaceMcpEnabled: ['myagents-browser', 'playwright', 'playwright-custom'],
+      mcpEffectiveSnapshot: {
+        sessionId: 'session-a', runtime: 'builtin', runtimeGeneration: 1, configGeneration: 1,
+        configFingerprint: 'old', catalogGeneration: 1, revision: 1, observedAt: 1,
+        dispatch: { state: 'released', releaseReason: 'ready' },
+        servers: [{ id: 'playwright', desired: true, state: 'ready', toolCount: 39, attemptGeneration: 1, updatedAt: 1 }],
+        tools: ['mcp__playwright__browser_click'],
+      },
+    });
+    const tools = screen.getByTitle('Use tools');
+    expect(tools).toHaveTextContent('1');
+    const notice = screen.getByText(/Both browsers/);
+    fireEvent.click(within(notice).getByRole('button'));
+    expect(await screen.findByText('Browser selection conflict')).toBeInTheDocument();
+    expect(screen.queryByText(/Tool connected/)).toBeNull();
+    expect(screen.getByText(/Off globally/)).toBeInTheDocument();
+    expect(onWorkspaceMcpToggle).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('switch', { name: 'Managed', checked: true }));
+    expect(onWorkspaceMcpToggle).toHaveBeenCalledExactlyOnceWith('myagents-browser', false);
+  });
+
+  it('waits for native disconnection before showing the next browser controls or readiness', async () => {
+    await i18n.changeLanguage('en-US');
+    renderInput({
+      runtime: 'builtin', managedBrowserReady: true,
+      browserControlsSlot: <button>Take over page</button>,
+      mcpServers: [{ id: 'myagents-browser', name: 'Managed' }, { id: 'playwright', name: 'Playwright' }],
+      globalMcpEnabled: ['myagents-browser'], workspaceMcpEnabled: ['myagents-browser'],
+      mcpEffectiveSnapshot: {
+        sessionId: 'session-a', runtime: 'builtin', runtimeGeneration: 1, configGeneration: 2,
+        configFingerprint: 'new', catalogGeneration: 2, revision: 2, observedAt: 2,
+        dispatch: { state: 'released', releaseReason: 'ready' },
+        servers: [
+          { id: 'playwright', desired: false, state: 'stopped', errorCode: 'MCP_DISABLE_PENDING', toolCount: 0, attemptGeneration: 1, updatedAt: 2 },
+          { id: 'myagents-browser', desired: true, state: 'ready', toolCount: 39, attemptGeneration: 1, updatedAt: 1 },
+        ],
+        tools: [],
+      },
+    });
+    expect(screen.getByText(/Disconnecting browser/)).toBeInTheDocument();
+    expect(screen.queryByText('Take over page')).toBeNull();
+    fireEvent.click(screen.getByTitle('Use tools'));
+    expect(await screen.findByRole('switch', { name: 'Managed' })).toBeChecked();
+    expect(screen.queryByText(/Tool connected/)).toBeNull();
   });
 
   it('does not expose generic MCP settings for the fixed managed Browser', async () => {

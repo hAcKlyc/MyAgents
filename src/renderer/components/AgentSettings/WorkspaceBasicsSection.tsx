@@ -5,18 +5,23 @@ import type { AgentConfigMutation } from '../../../shared/agentConfigMutation';
 // Defaults for new sessions only.
 // AI config (model/provider/permission/mcp) reads from AgentConfig (source of truth).
 
-import { useState, useCallback, useEffect, useRef } from 'react';
+import { useState, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import './WorkspaceDefaults.css';
 import { CheckIcon, ChevronDownIcon, InfoIcon } from '@/components/icons';
 import { useConfig } from '@/hooks/useConfig';
 import { useAvailableProviders } from '@/hooks/useAvailableProviders';
-import { getAllMcpServers, getEnabledMcpServerIds } from '@/config/configService';
+import { getAllMcpServersFromConfig } from '@/config/services/mcpService';
 import { patchAgentConfig, patchAgentProjectConfig } from '@/config/services/agentConfigService';
 import { isProviderAvailable } from '@/config/services/providerService';
-import { applyBuiltinBrowserExecutionToolToggle } from '@/../shared/browserTools';
+import {
+  applyBuiltinBrowserExecutionToolToggle,
+  browserPresetUnavailableReason,
+  hasBrowserSelectionConflict,
+  isReservedBuiltinBrowserMcpId,
+} from '@/../shared/browserTools';
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
-import { PERMISSION_MODES, type Project, type McpServerDefinition } from '@/config/types';
+import { PERMISSION_MODES, type Project } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
 import { reasoningEffortAfterModelChange, reasoningEffortChoices } from '@/../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '@/../shared/antigravityModelCatalog';
@@ -31,7 +36,6 @@ import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
 import { useToast } from '@/components/Toast';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
-import { MANAGED_BROWSER_MCP_ID } from '@/../shared/browserTools';
 import {
   isProviderModelCompatibleWithRuntime,
   ordinaryProviderDefaults, projectProvidersForRuntime,
@@ -56,9 +60,8 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const managedBrowserReady = useBrowserResourceReady();
   const [openPopup, setOpenPopup] = useState<'model' | 'effort' | 'speed' | 'mcp' | 'runtimeHelp' | 'proxy' | null>(null);
   useCloseLayer(() => { if (!openPopup) return false; setOpenPopup(null); return true; }, openPopup ? 260 : -1);
-  const [mcpServers, setMcpServers] = useState<McpServerDefinition[]>([]);
-  const [globalEnabledMcp, setGlobalEnabledMcp] = useState<string[]>([]);
-  const isMountedRef = useRef(true);
+  const mcpServers = useMemo(() => getAllMcpServersFromConfig(config), [config]);
+  const globalEnabledMcp = config.mcpEnabledServers ?? [];
   const modelButtonRef = useRef<HTMLButtonElement>(null);
   const speedOptionsRef = useRef<HTMLButtonElement>(null);
   const speedButtonRef = useRef<HTMLButtonElement>(null);
@@ -124,11 +127,6 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
     : t('agentSettings.basics.defaultModel');
   const availableProviders = projectProvidersForRuntime(credentialedProviders, selectedRuntime, effectiveProviderId);
 
-  useEffect(() => {
-    isMountedRef.current = true;
-    return () => { isMountedRef.current = false; };
-  }, []);
-
   const handleRuntimeChange = useCallback(async (option: RuntimeOption) => {
     if (!agent) return;
     try {
@@ -145,22 +143,10 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
     }
   }, [agent, refreshConfig, t, toast]);
 
-  // Load globally available MCP servers
-  useEffect(() => {
-    void (async () => {
-      const [servers, enabled] = await Promise.all([
-        getAllMcpServers(),
-        getEnabledMcpServerIds(),
-      ]);
-      if (isMountedRef.current) {
-        setMcpServers(servers);
-        setGlobalEnabledMcp(enabled);
-      }
-    })();
-  }, []);
-
-  const availableMcpServers = mcpServers.filter(s => globalEnabledMcp.includes(s.id));
   const effectiveMcpServers = resolveDefaultMcpSelection(agent, project);
+  const visibleMcpServers = mcpServers.filter(s => globalEnabledMcp.includes(s.id)
+    || (isReservedBuiltinBrowserMcpId(s.id) && effectiveMcpServers.includes(s.id)));
+  const browserConflict = hasBrowserSelectionConflict(effectiveMcpServers);
 
   // Save AI config (model, provider, permission, mcp).
   // AgentConfig is the single source of truth when available; fallback to Project for non-agent workspaces.
@@ -218,12 +204,9 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
     setOpenPopup(null);
   };
 
-  const handleMcpToggle = useCallback((serverId: string) => {
+  const handleMcpToggle = (serverId: string) => {
     const enabled = !effectiveMcpServers.includes(serverId);
-    if (serverId === MANAGED_BROWSER_MCP_ID && enabled && !managedBrowserReady) {
-      toast.warning(t('toolbox.browserResource.installFirst'));
-      return;
-    }
+    if (enabled && browserPresetUnavailableReason(serverId, globalEnabledMcp, managedBrowserReady)) return;
     const newEnabled = applyBuiltinBrowserExecutionToolToggle(
       effectiveMcpServers,
       serverId,
@@ -231,7 +214,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
       managedBrowserReady,
     );
     void saveAgentConfig({ mcpEnabledServers: newEnabled }).catch(() => toast.warning(tChat('shell.toasts.configPartiallySaved')));
-  }, [effectiveMcpServers, managedBrowserReady, saveAgentConfig, t, tChat, toast]);
+  };
 
   // Derived display values — read from AgentConfig (source of truth), fallback to Project.
   //
@@ -297,10 +280,10 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
     ? (effectiveReasoningEffortChoices ?? [])
     : effectiveReasoningEffortChoices;
 
-  const enabledMcpNames = availableMcpServers
+  const enabledMcpNames = visibleMcpServers
     .filter(s => effectiveMcpServers.includes(s.id))
     .map(s => s.name);
-  const mcpSummary = enabledMcpNames.length === 0
+  const mcpSummary = browserConflict ? t('toolbox.browserSelection.paused') : enabledMcpNames.length === 0
     ? t('agentSettings.basics.noToolsSummary')
     : enabledMcpNames.length <= 2
       ? enabledMcpNames.join(' / ')
@@ -462,7 +445,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
               className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
               onClick={() => setOpenPopup(openPopup === 'mcp' ? null : 'mcp')}
             >
-              <span className="truncate" title={mcpSummary}>{mcpSummary}</span>
+              <span className={browserConflict ? 'truncate text-[var(--warning)]' : 'truncate'} title={mcpSummary}>{mcpSummary}</span>
               <ChevronDownIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-subtle)]" />
             </button>
 
@@ -473,13 +456,15 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
               placement="bottom-start"
               className="max-h-[300px] w-[320px] overflow-y-auto overscroll-contain rounded-xl p-2"
             >
-              {availableMcpServers.length === 0 ? (
+              {browserConflict && <p role="status" className="px-2 py-1 text-xs text-[var(--warning)]">{t('toolbox.browserSelection.conflict')}</p>}
+              {visibleMcpServers.length === 0 ? (
                 <p className="px-3 py-2 text-xs text-[var(--ink-subtle)]">
                   {t('agentSettings.basics.noGlobalTools')}
                 </p>
               ) : (
-                availableMcpServers.map(server => {
+                visibleMcpServers.map(server => {
                   const checked = effectiveMcpServers.includes(server.id);
+                  const reason = browserPresetUnavailableReason(server.id, globalEnabledMcp, managedBrowserReady);
                   return (
                     <label
                       key={server.id}
@@ -488,12 +473,15 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
                       <input
                         type="checkbox"
                         checked={checked}
+                        disabled={!checked && !!reason}
                         onChange={() => handleMcpToggle(server.id)}
                         className="h-4 w-4 rounded border-[var(--line)]"
                       />
                       <div className="min-w-0 flex-1">
                         <p className="text-sm text-[var(--ink)]">{server.name}</p>
-                        {server.description && (
+                        {reason ? (
+                          <p className="text-xs text-[var(--warning)]">{t(`toolbox.browserSelection.${reason}`)}</p>
+                        ) : server.description && (
                           <p className="truncate text-xs text-[var(--ink-muted)]">{server.description}</p>
                         )}
                       </div>
@@ -503,6 +491,10 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
               )}
             </Popover>
           </div>
+        )}
+
+        {!usesProductConfiguration && !usesNativeModelSettings && effectiveMcpServers.some(isReservedBuiltinBrowserMcpId) && (
+          <p role="status" className="px-3 py-2 text-xs text-[var(--warning)]">{t('toolbox.browserSelection.unsupported')}</p>
         )}
 
         {runtimeSelectorAvailable && usesSystemCli && agent && (

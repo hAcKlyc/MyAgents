@@ -346,6 +346,23 @@ describe('Team AI peer detail', () => {
     await waitFor(() => expect(mocks.action).toHaveBeenCalledWith('agent', 'bot-a', expect.objectContaining({ sessionKey: peer.sessionKey }), { kind: 'clearProfile' }));
   });
 
+  it('lets a peer remove a globally disabled browser from a saved conflict without editing the Agent', async () => {
+    mocks.peerConfig.mockResolvedValue(view({
+      config: { ...view().config, mcpEnabledServers: ['mcp-a', 'myagents-browser', 'playwright'] },
+      tools: { ...view().tools, mcp: [{ id: 'playwright', name: 'Playwright' }, { id: 'myagents-browser', name: 'Managed' }] },
+    }));
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    expect(await screen.findByText('toolbox.browserSelection.conflict')).toBeInTheDocument();
+    expect(mocks.action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('switch', { name: 'Managed' }));
+    await waitFor(() => expect(mocks.action).toHaveBeenCalledWith('agent', 'bot-a', peer, {
+      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a', 'playwright'], enabledPluginIds: [], enabledOfficialToolIds: [] } },
+    }));
+  });
+
   it('saves each tool toggle as a whole tool set and keeps native CLI extensions read-only', async () => {
     render(<TeamAi {...props()} />);
     await selectPeer();

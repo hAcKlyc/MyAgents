@@ -30,7 +30,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React 前端提供多
 | React 19 + TypeScript + Vite + TailwindCSS | WebView UI、Tab 内展示状态与用户交互 |
 | Tauri v2 / Rust | 应用生命周期、Sidecar 与 Worker 进程管理、持久化 Store、文件与系统 IO、HTTP/SSE 代理 |
 | 内置 Node.js | Global / Session Sidecar、Plugin Bridge、CLI 与应用随附的 Node 工具 |
-| Runtime 与计算进程 | 通过 `SessionEngine` 接入的 AI 执行环境，以及由 Rust 独立调度的文档与音频 Worker |
+| Runtime 与计算进程 | 通过 `SessionEngine` 接入的 AI 执行环境，以及由 Rust 独立调度的浏览器、文档与音频 Worker |
 
 安装版随附 Node，版本由 [运行时清单](../scripts/node-runtime.json)锁定。各入口的定位、PATH 与回退策略见[内置 Node](./tech_docs/bundled_node.md)。
 
@@ -43,7 +43,9 @@ React WebView  ⇄  Rust / Tauri     （invoke 与事件）
                    ├─ HTTP / SSE 代理
                    │   ├─ Global Sidecar    全局目录、跨会话管理
                    │   └─ Session Sidecar   单个会话的执行与实时事件
-                   │       └─ SessionEngine → 对应适配层 → Runtime
+                   │       ├─ SessionEngine → 对应适配层 → Runtime
+                   │       └─ 托管浏览器 MCP → 按分配授权的本机 HTTP → Browser Worker
+                   ├─ 托管浏览器池 → Browser Worker → 每组一套 Chromium，每会话独立 Context
                    ├─ 本机 HTTP ⇄ Plugin Bridge（OpenClaw）
                    └─ 私有 IPC  ⇄ Document Worker / Media Worker
 
@@ -286,7 +288,7 @@ ACK 只确认投递。消息可以仍在排队，不能据此推断模型已开�
 | Custom MCP OAuth | Node 状态存储，Global Sidecar 定时刷新，Session Sidecar 感知版本变化 | [冷启动](./tech_docs/sidecar_cold_start.md) |
 | Claude Plugin | Node 安装和配置，按目标 Runtime 加载插件或转换受支持的组件。OpenClaw 渠道插件走独立 Plugin Bridge | [Plugin 加载](./tech_docs/plugin_loading.md) |
 | Skill | 按来源区分安装、同步与工作区启用范围 | [加载路径](#技能与插件如何进入会话)、[普通安装](./guides/skill_marketplace.md)、[Space 共享](./tech_docs/space_cloud.md) |
-| 托管浏览器工具 | Rust 管 Chromium 资源、会话能力与登录持久化，Global Sidecar 管理浏览器与 Context | [托管浏览器](./tech_docs/managed_browser.md) |
+| 托管浏览器工具 | Session Sidecar 提供 MCP 入口，Rust 管资源、进程池、归属与登录。每个 Browser Worker 共享一套 Chromium，按会话隔离 Context 与执行线程 | [托管浏览器](./tech_docs/managed_browser.md) |
 | Tool Attachment | Node / Rust 数据面，统一附件协议、持久化引用与安全读取 | [Tool Attachment](./tech_docs/tool_attachment_pipeline.md) |
 | Document Processing | Rust 调度器 + 独立 Document Worker | [文档转换](./tech_docs/document_processing.md) |
 | Record / Speech | `RecordStore` 保存记录，`TaskApplication` 关联任务。Rust 管录音与转写队列，Media Worker 执行计算 | [记录与派发](#工作区附件与本地计算)、[记录交互](./design/records_and_recording.md)、[语音识别](./tech_docs/recording_and_speech_recognition.md) |

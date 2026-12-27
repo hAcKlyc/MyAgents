@@ -491,7 +491,28 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
-fn synced_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+/// Assignment-local commit fence. Never hold the pool or Sidecar mutex
+/// across file IO. Revocation only orders against the final rename.
+#[derive(Default)]
+pub(crate) struct PublicationGate {
+    revoked: Mutex<bool>,
+}
+
+impl PublicationGate {
+    pub(crate) fn revoke(&self) {
+        *self.revoked.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        !*self.revoked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn synced_atomic_write(
+    path: &Path,
+    bytes: &[u8],
+    gate: Option<&PublicationGate>,
+) -> Result<(), String> {
     reject_symlink(path)?;
     let temp = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4().simple()));
     #[cfg(unix)]
@@ -515,7 +536,14 @@ fn synced_atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(format!("Cannot persist Browser Identity Store: {error}"));
     }
     drop(file);
-    if let Err(error) = fs::rename(&temp, path) {
+    let revoked = gate.map(|g| g.revoked.lock().unwrap_or_else(|e| e.into_inner()));
+    if revoked.as_deref() == Some(&true) {
+        let _ = fs::remove_file(&temp);
+        return Err("Browser assignment retired before commit".into());
+    }
+    let committed = fs::rename(&temp, path);
+    drop(revoked);
+    if let Err(error) = committed {
         let _ = fs::remove_file(&temp);
         return Err(format!("Cannot commit Browser Identity Store: {error}"));
     }
@@ -563,7 +591,7 @@ fn load_store() -> Result<(PathBuf, StoredIdentity), String> {
 fn persist_store(path: &Path, stored: &StoredIdentity) -> Result<(), String> {
     let bytes = serde_json::to_vec(stored)
         .map_err(|_| "Cannot serialize Browser Identity Store".to_string())?;
-    synced_atomic_write(path, &bytes)
+    synced_atomic_write(path, &bytes, None)
 }
 
 fn store_lock() -> &'static Mutex<()> {
@@ -649,7 +677,8 @@ fn merge_checkpoint(
     Ok((stored, conflict_count, applied))
 }
 
-pub fn checkpoint_identity(
+pub(crate) fn checkpoint_identity(
+    gate: &PublicationGate,
     base_revision: u64,
     base_state: &Value,
     observed_base_state: &Value,
@@ -658,6 +687,9 @@ pub fn checkpoint_identity(
     let _guard = store_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !gate.is_live() {
+        return Err("Browser assignment retired".into());
+    }
     let (path, stored) = load_store()?;
     let (stored, conflict_count, applied) = merge_checkpoint(
         stored,
@@ -667,7 +699,9 @@ pub fn checkpoint_identity(
         proposed_state,
     )?;
     if applied {
-        persist_store(&path, &stored)?;
+        let bytes =
+            serde_json::to_vec(&stored).map_err(|_| "Cannot serialize Browser Identity Store")?;
+        synced_atomic_write(&path, &bytes, Some(gate))?;
     }
     Ok(IdentityCheckpoint {
         revision: stored.revision,
@@ -679,6 +713,18 @@ pub fn checkpoint_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_assignment_cannot_commit_a_late_cookie_update() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("identity.json");
+        let gate = PublicationGate::default();
+        synced_atomic_write(&path, b"before", Some(&gate)).unwrap();
+        gate.revoke();
+        assert!(synced_atomic_write(&path, b"late", Some(&gate)).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"before");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
 
     fn partitioned_state() -> Value {
         json!({"cookies": [

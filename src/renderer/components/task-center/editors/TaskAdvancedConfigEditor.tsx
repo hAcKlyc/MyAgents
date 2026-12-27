@@ -25,7 +25,6 @@ import CustomSelect from '@/components/CustomSelect';
 import { useConfig } from '@/hooks/useConfig';
 import { useAvailableProviders } from '@/hooks/useAvailableProviders';
 import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
-import { useToast } from '@/components/Toast';
 import { isProviderAvailable } from '@/config/services/providerService';
 import {
   CC_MODELS,
@@ -42,9 +41,11 @@ import type { McpServerDefinition } from '@/config/types';
 import type { RuntimeConfig } from '@/../shared/types/runtime';
 import { getAllMcpServersFromConfig } from '@/config/services/mcpService';
 import { workspacePathsEqual } from '@/../shared/workspacePath';
+import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import {
   applyBuiltinBrowserExecutionToolToggle,
-  MANAGED_BROWSER_MCP_ID,
+  browserPresetUnavailableReason,
+  browserSelectionIssue,
 } from '@/../shared/browserTools';
 import { useRuntimeModelCatalog } from '@/hooks/useRuntimeModelCatalog';
 import {
@@ -96,7 +97,6 @@ export function TaskAdvancedConfigEditor(props: Props) {
   const { t } = useTranslation('task');
   const { t: tChat } = useTranslation('chat');
   const { t: tSettings } = useTranslation('settings');
-  const toast = useToast();
   const managedBrowserReady = useBrowserResourceReady();
   const {
     workspacePath,
@@ -372,13 +372,13 @@ export function TaskAdvancedConfigEditor(props: Props) {
       })];
   }, [effectiveRuntime, t, tChat]);
 
+  const globalMcp = config?.mcpEnabledServers ?? [];
+  const desiredMcp = mcpEnabledServers ?? resolveDefaultMcpSelection(workspaceAgent ?? undefined, workspaceProject ?? undefined);
+  const browserIssue = browserSelectionIssue(desiredMcp, globalMcp, managedBrowserReady, supportsMcp);
   const toggleMcp = (id: string) => {
     const current = mcpEnabledServers ?? [];
     const enabled = !current.includes(id);
-    if (id === MANAGED_BROWSER_MCP_ID && enabled && !managedBrowserReady) {
-      toast.warning(tSettings('toolbox.browserResource.installFirst'));
-      return;
-    }
+    if (enabled && browserPresetUnavailableReason(id, globalMcp, managedBrowserReady)) return;
     setMcpEnabledServers(applyBuiltinBrowserExecutionToolToggle(current, id, enabled, managedBrowserReady));
   };
 
@@ -400,6 +400,9 @@ export function TaskAdvancedConfigEditor(props: Props) {
         />
       </button>
 
+      {browserIssue && (
+        <p role="status" className="mt-1 text-xs text-[var(--warning)]">{tSettings(`toolbox.browserSelection.${browserIssue}`)}</p>
+      )}
       {open && (
         <div className="space-y-4 pt-4">
           {/* Runtime — visible only when the multi-agent-runtime gate is on.
@@ -500,6 +503,7 @@ export function TaskAdvancedConfigEditor(props: Props) {
           {supportsMcp && (
             <FieldRow label={t('advanced.mcpTools')}>
               <TaskMcpPicker catalogue={mcpCatalogue} selected={mcpEnabledServers}
+                globallyEnabled={globalMcp} managedBrowserReady={managedBrowserReady}
                 onToggle={toggleMcp} onFollow={() => setMcpEnabledServers(undefined)} />
             </FieldRow>
           )}
@@ -535,13 +539,16 @@ function FieldRow({
   );
 }
 
-function TaskMcpPicker({ catalogue, selected, onToggle, onFollow }: {
+function TaskMcpPicker({ catalogue, selected, globallyEnabled, managedBrowserReady, onToggle, onFollow }: {
   catalogue: McpServerDefinition[];
   selected?: string[];
+  globallyEnabled: string[];
+  managedBrowserReady: boolean;
   onToggle: (id: string) => void;
   onFollow: () => void;
 }) {
   const { t } = useTranslation('task');
+  const { t: tSettings } = useTranslation('settings');
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const followRow = useRef<HTMLButtonElement>(null);
@@ -582,13 +589,20 @@ function TaskMcpPicker({ catalogue, selected, onToggle, onFollow }: {
           {selected === undefined && <CheckIcon aria-hidden="true" className="h-3.5 w-3.5" />}
         </button>
         <div className="mt-1 border-t border-[var(--line-subtle)] pt-1">
-          {catalogue.map(server => (
-            <label key={server.id} className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-[var(--hover-bg)]">
-              <input type="checkbox" checked={selected?.includes(server.id) ?? false} onChange={() => onToggle(server.id)}
-                className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]" />
-              <span className="truncate" title={server.name}>{server.name}</span>
-            </label>
-          ))}
+          {catalogue.map(server => {
+            const checked = selected?.includes(server.id) ?? false;
+            const reason = browserPresetUnavailableReason(server.id, globallyEnabled, managedBrowserReady);
+            return (
+              <label key={server.id} className="flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-[var(--hover-bg)] has-[:disabled]:cursor-not-allowed">
+                <input type="checkbox" checked={checked} disabled={!checked && !!reason}
+                  onChange={() => onToggle(server.id)} className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]" />
+                <span className="min-w-0">
+                  <span className="block truncate" title={server.name}>{server.name}</span>
+                  {reason && <span className="block text-xs text-[var(--ink-muted)]">{tSettings(`toolbox.browserSelection.${reason}`)}</span>}
+                </span>
+              </label>
+            );
+          })}
           {!catalogue.length && <p className="px-2 py-1.5 text-xs text-[var(--ink-muted)]">{t('advanced.noMcp')}</p>}
         </div>
       </Popover>

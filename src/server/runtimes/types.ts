@@ -439,7 +439,7 @@ export type UnifiedEvent = (
   // === Turn lifecycle ===
   | { kind: 'turn_started' }
   | { kind: 'background_work_settled' }
-  | { kind: 'root_turn_admitted'; runtimeTurnId: string; clientUserMessageId: string; origin?: 'user' }
+  | { kind: 'root_turn_admitted'; runtimeTurnId: string; clientUserMessageId: string; clientOperationId?: string; origin?: 'user' }
   | { kind: 'root_turn_admitted'; runtimeTurnId: string; clientOperationId: string; origin: 'collaboration'; clientUserMessageId?: never }
 
   // === Permission delegation ===

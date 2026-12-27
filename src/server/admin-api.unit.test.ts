@@ -3613,36 +3613,18 @@ describe('admin-api MCP connectivity test', () => {
     });
   });
 
-  it('diagnoses the managed Browser through its Session capability instead of spawning the sentinel', async () => {
-    writeJson(join(scratch, '.myagents', 'config.json'), {
-      mcpEnabledServers: ['myagents-browser'],
-    });
-    managementApiMocks.managementApi.mockResolvedValueOnce({
-      ok: true,
-      url: 'http://127.0.0.1:31415/mcp/playwright',
-      token: 'a'.repeat(32),
-      hostGeneration: 7,
-    });
-
+  it('reports a failed isolated browser probe without creating a Session capability', async () => {
+    writeJson(join(scratch, '.myagents', 'config.json'), { mcpEnabledServers: ['myagents-browser'] });
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: false, code: 'BROWSER_RESOURCE_NOT_READY' });
     const { handleMcpTest } = await import('./admin-api');
-    const result = await handleMcpTest({ id: 'myagents-browser' });
-
-    expect(result).toMatchObject({
-      success: true,
-      data: {
-        id: 'myagents-browser',
-        type: 'application-host',
-        state: 'ready',
-        sessionScoped: true,
-        hostGeneration: 7,
-      },
+    expect(await handleMcpTest({ id: 'myagents-browser' })).toMatchObject({
+      success: false, error: 'BROWSER_RESOURCE_NOT_READY',
+      data: { id: 'myagents-browser', type: 'application-host', state: 'unavailable' },
     });
-    expect(result.hint).toContain('internal projection marker');
     expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
-      '/api/browser/capability/acquire',
-      'POST',
-      { sidecarId: 'test-session-sidecar' },
-      { parentSignal: undefined },
+      '/api/browser/worker/acquire', 'POST',
+      expect.objectContaining({ sidecarId: 'test-session-sidecar', diagnostic: true, headless: true }),
+      expect.objectContaining({ timeoutMs: 10500 }),
     );
   });
 
@@ -4142,6 +4124,56 @@ describe('admin-api MCP project scope', () => {
     expect(sessionEngineMocks.updateMcpServers).toHaveBeenCalledWith(action === 'enable'
       ? [expect.objectContaining({ id: 'custom' })] : []);
     expect(managementApiMocks.managementApi.mock.calls.some(([path]) => path === '/api/app/config-changed')).toBe(true);
+  });
+
+  it('checks installation only on explicit managed browser enable, without acquiring a browser', async () => {
+    const { handleMcpEnable, handleMcpList } = await import('./admin-api');
+    const configPath = join(scratch, '.myagents', 'config.json');
+    writeJson(configPath, { mcpEnabledServers: ['playwright'] });
+    const id = 'myagents-browser';
+    expect(handleMcpList().success).toBe(true);
+    expect(await handleMcpEnable({ id, scope: 'project' })).toMatchObject({ success: false, error: expect.stringContaining('globally') });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+    const ready = { state: 'ready', requiredRevision: 'r2', installedRevision: 'r2', installAuthorized: true };
+    for (const status of [{ state: 'never_installed' }, { ...ready, installedRevision: 'r1' }]) {
+      managementApiMocks.managementApi.mockResolvedValueOnce({ ok: true, status });
+      expect(await handleMcpEnable({ id, scope: 'both' })).toMatchObject({ success: false, error: expect.stringContaining('Skills & Tools') });
+      expect(readConfig().mcpEnabledServers).toEqual(['playwright']);
+    }
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: true, status: ready });
+    expect(await handleMcpEnable({ id, scope: 'global' })).toMatchObject({ success: true });
+    expect(readConfig().mcpEnabledServers).toEqual(['playwright', id]);
+    const paths = managementApiMocks.managementApi.mock.calls.map(([path]) => path).filter(path => path?.startsWith('/api/browser/'));
+    expect(paths).toEqual(Array(3).fill('/api/browser/resource/status'));
+  });
+
+  it('preserves a paused legacy browser pair while changing other workspace tools and rejects reintroduction', async () => {
+    const { handleMcpEnable, handleMcpShow, handleStatus, handleAgentSet } = await import('./admin-api');
+    const workspacePath = join(scratch, 'browser-owner');
+    agentSessionMocks.agentDir = workspacePath;
+    const pair = ['playwright', 'myagents-browser'];
+    writeJson(join(scratch, '.myagents', 'config.json'), {
+      mcpServers: [{ id: 'custom', name: 'Custom', type: 'stdio', command: 'node' }],
+      mcpEnabledServers: ['playwright', 'custom'],
+      agents: [{ id: 'owner', name: 'Owner', enabled: true, workspacePath, mcpEnabledServers: pair }],
+    });
+    writeJson(join(scratch, '.myagents', 'projects.json'), [{
+      id: 'project', path: workspacePath, agentId: 'owner', mcpEnabledServers: ['playwright'],
+    }]);
+    expect(await handleStatus()).toMatchObject({ data: { workspaceMcp: { selection: pair, enabled: [], browserConflict: true } } });
+    expect(await handleMcpShow({ id: 'playwright' })).toMatchObject({ data: { enabled: { global: true, project: false } } });
+    expect(await handleMcpEnable({ id: 'custom', scope: 'project' })).toMatchObject({ success: true });
+    const saved = (readConfig().agents as { mcpEnabledServers: string[]; mcpServersJson: string }[])[0];
+    expect(saved.mcpEnabledServers).toEqual([...pair, 'custom']);
+    expect(JSON.parse(saved.mcpServersJson)).toEqual([expect.objectContaining({ id: 'custom' })]);
+    expect(sessionEngineMocks.updateMcpServers).toHaveBeenCalledWith([expect.objectContaining({ id: 'custom' })]);
+    expect(await handleStatus()).toMatchObject({ data: { workspaceMcp: { enabled: ['custom'] } } });
+    const set = (value: string[]) => handleAgentSet({ id: 'owner', key: 'mcpEnabledServers', value });
+    expect(await set(pair)).toMatchObject({ success: true });
+    expect(await set(['playwright'])).toMatchObject({ success: true });
+    expect(await set(pair)).toMatchObject({ success: false, error: expect.stringContaining('Select either') });
+    expect(await set(['myagents-browser'])).toMatchObject({ success: false, error: expect.stringContaining('globally') });
+    expect(readConfig()).toMatchObject({ agents: [{ mcpEnabledServers: ['playwright'] }] });
   });
 
   it('preserves unrelated legacy selection IDs when changing one workspace default', async () => {
@@ -5569,7 +5601,10 @@ describe('admin config discovery and MCP observations', () => {
       defaultProviderScope: 'global-fallback',
       sessionMcp: { scope: 'current-session', observation: 'unavailable' },
     } });
-    const snapshot = { sessionId: 'session-1', servers: [{ id: 'ready', state: 'ready' }, { id: 'failed', state: 'failed' }] };
+    const snapshot = { sessionId: 'session-1', servers: [
+      { id: 'ready', state: 'ready' }, { id: 'failed', state: 'failed' },
+      { id: 'playwright', state: 'ready', desired: false, errorCode: 'MCP_DISABLE_PENDING' },
+    ] };
     sessionEngineMocks.getStreamReplaySnapshot.mockReturnValue({ sessionId: 'session-1', mcpEffectiveSnapshot: snapshot });
     expect(await handleStatus()).toMatchObject({ data: { activeMcpInSession: 1, sessionMcp: { observation: 'current' } } });
     sessionEngineMocks.getStreamReplaySnapshot.mockReturnValue({ sessionId: 'session-2', mcpEffectiveSnapshot: snapshot });

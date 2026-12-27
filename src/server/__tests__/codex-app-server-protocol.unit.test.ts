@@ -793,9 +793,10 @@ describe('Codex app-server protocol helpers', () => {
     );
     expect(commandArg).toBeDefined();
     expect(commandArg).not.toBe('mcp_servers.playwright.command="npx"');
-    expect(mcpArgs).toContain('@playwright/mcp@0.0.68');
+    expect(mcpArgs?.replaceAll('\\\\', '/')).toContain('@playwright/mcp/cli.js');
     expect(mcpArgs).not.toContain('@latest');
-    expect(mcpArgs).toContain('"-y"');
+    expect(mcpArgs).not.toContain('"-y"');
+    expect(mcpArgs).toContain('"--isolated"');
     expect(launch.mcpServerNames).toEqual(['playwright']);
   });
 

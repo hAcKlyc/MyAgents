@@ -212,6 +212,7 @@ export interface ExternalAssistantSnapshotState {
 
 export interface ExternalSendContext {
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   channelPrimaryReminder?: boolean;
   siblingBoard?: PreparedSiblingBoard;
   workerUpdate?: PreparedWorkersUpdate;

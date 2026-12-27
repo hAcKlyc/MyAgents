@@ -8,6 +8,13 @@ import { TabApiContext } from '@/context/TabContext';
 import ToolUse from './ToolUse';
 
 describe('ToolUse specialized result ownership', () => {
+  it.each(['myagents-browser', 'playwright'])('shows a localized unresolved result for %s without rendering the hidden payload', id => {
+    const tool = { id: 'fixture', input: {}, name: `mcp__${id}__browser_click`, streamIndex: 0,
+      result: '[playwright_result_stripped] BROWSER_OUTCOME_UNKNOWN hidden page', isError: true };
+    const view = render(<ToolUse tool={tool} />);
+    expect(view.container).toHaveTextContent('请勿重复提交');
+    expect(view.container).not.toHaveTextContent(/hidden page|BROWSER_OUTCOME_UNKNOWN|playwright_result_stripped/);
+  });
   it('renders DSH file and web tool names through the existing cards without changing their result', () => {
     const edit = render(<ToolUse tool={{
       id: 'dsh-edit', name: 'edit', streamIndex: 0,

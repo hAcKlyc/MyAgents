@@ -1,4 +1,5 @@
-import { inboxHistoryRestrictions } from '../agent-session';
+import { projectBrowserSelection } from '../../shared/browserTools';
+import { getBuiltinBrowserExecution, inboxHistoryRestrictions } from '../agent-session';
 import { broadcast } from "../sse";
 import { applySessionModelSelection } from '../agent-session';
 import { questionAnswersAsText } from '../../shared/types/askUserQuestion';
@@ -325,6 +326,15 @@ export function createBuiltinSessionEngine(): SessionEngine {
       };
     },
 
+    getBrowserExecution() { return getBuiltinBrowserExecution(); },
+    getBrowserContext() {
+      return {
+        sessionId: getSessionId() || null,
+        workspacePath: getBuiltinWorkspacePath(),
+        mcpServerIds: getMcpServers()?.map(s => s.id) ?? null,
+      };
+    },
+
     getSessionConfigSnapshot() {
       const model = getSessionModel();
       const providerId = getSessionProviderId();
@@ -448,6 +458,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
         routed.providerEnv,
         request.reasoningEffort,
         { source: 'desktop', ...(request.clientRequestId ? { clientRequestId: request.clientRequestId } : {}),
+          ...(request.retryBrowserRoot ? { browserExecutionRoot: request.retryBrowserRoot } : {}),
           ...(request.retryHistoryScope !== undefined ? { historyScope: request.retryHistoryScope } : {}) },
         undefined,
         undefined,
@@ -709,7 +720,7 @@ export function createBuiltinSessionEngine(): SessionEngine {
             let target;
             if (operation.mcpEnabledServers !== undefined) {
               const enabled = new Set(getEnabledMcpServerIds());
-              const requested = new Set(operation.mcpEnabledServers.filter(id => enabled.has(id)));
+              const requested = new Set(projectBrowserSelection(operation.mcpEnabledServers).filter(id => enabled.has(id)));
               const current = (getCurrentMcpServers() ?? []).filter(server => requested.has(server.id));
               target = current.length === requested.size
                 ? current

@@ -410,6 +410,7 @@ export class DshRuntimeEventProjector {
         } else if (clientUserMessageId) {
           onEvent({
             kind: 'root_turn_admitted',
+            clientOperationId,
             runtimeTurnId: string(admission.turnId, 'DSH turn id'),
             clientUserMessageId,
           });

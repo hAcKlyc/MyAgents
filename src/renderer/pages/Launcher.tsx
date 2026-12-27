@@ -31,19 +31,18 @@ import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import {
   type Project,
   type PermissionMode,
-  type McpServerDefinition,
   isProjectActiveForUser,
   isProjectVisibleToUser,
 } from '@/config/types';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import {
   applyBuiltinBrowserExecutionToolToggle,
-  MANAGED_BROWSER_MCP_ID,
+  browserPresetUnavailableReason,
+  isReservedBuiltinBrowserMcpId,
 } from '../../shared/browserTools';
+import { getAllMcpServersFromConfig } from '@/config/services/mcpService';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import {
-  getAllMcpServers,
-  getEnabledMcpServerIds,
   isImageUnderstandingSelectionAvailable,
   resolveProvider,
   pairBuiltinSelection,
@@ -266,12 +265,8 @@ export default function Launcher({
   const systemCliUpdates = useSystemCliUpdates(runtimeDetections, runtimeDetection.detecting, runtimeDetection.retry);
 
   // MCP state
-  const [launcherMcpServers, setLauncherMcpServers] = useState<
-    McpServerDefinition[]
-  >([]);
-  const [launcherGlobalMcpEnabled, setLauncherGlobalMcpEnabled] = useState<
-    string[]
-  >([]);
+  const launcherMcpServers = useMemo(() => getAllMcpServersFromConfig(config), [config]);
+  const launcherGlobalMcpEnabled = useMemo(() => config.mcpEnabledServers ?? [], [config.mcpEnabledServers]);
   const [launcherWorkspaceMcpEnabled, setLauncherWorkspaceMcpEnabled] =
     useState<string[]>([]);
   // PRD 0.2.17 — Launcher's per-session plugin selection. Default seeded
@@ -391,21 +386,6 @@ export default function Launcher({
     [imageUnderstandingConfiguredForInput],
   );
 
-  // MCP definitions and global availability are shared across workspaces.
-  useEffect(() => {
-    if (!isActive) return;
-    void (async () => {
-      try {
-        const servers = await getAllMcpServers();
-        const enabled = await getEnabledMcpServerIds();
-        setLauncherMcpServers(servers);
-        setLauncherGlobalMcpEnabled(enabled);
-      } catch (err) {
-        console.warn('[Launcher] Failed to load MCP servers:', err);
-      }
-    })();
-  }, [isActive, selectedWorkspace?.id]);
-
   // PRD 0.2.17 — Launcher plugin toggle (local state only; persisted via
   // launcherLastUsed at send time and carried to the new Tab via
   // InitialMessage.enabledPluginIds). No disk write here — Launcher
@@ -450,42 +430,34 @@ export default function Launcher({
   // (PRD 0.2.7) so launcher and chat-tab persist identical fields.
   const handleWorkspaceMcpToggle = useCallback(
     (serverId: string, enabled: boolean) => {
-      if (
-        serverId === MANAGED_BROWSER_MCP_ID &&
-        enabled &&
-        !managedBrowserReady
-      ) {
-        toastRef.current.warning(
-          tSettings('toolbox.browserResource.installFirst'),
-        );
+      const reason = browserPresetUnavailableReason(serverId, launcherGlobalMcpEnabled, managedBrowserReady);
+      if (enabled && reason) {
+        toastRef.current.warning(tSettings(`toolbox.browserSelection.${reason}`));
         return;
       }
-      setLauncherWorkspaceMcpEnabled((prev) => {
-        const newEnabled = applyBuiltinBrowserExecutionToolToggle(
-          prev,
-          serverId,
-          enabled,
-          managedBrowserReady,
-        );
-        if (selectedWorkspace) {
-          void persistInputOptionChange({
-            workspaceId: selectedWorkspace.id,
-            agentId: selectedWorkspace.agentId ?? null,
-            isExternalRuntime,
-            fields: { mcpEnabledServers: newEnabled },
-            patchProject,
-            patchAgentConfig,
-            patchAgentProjectConfig,
-            // Launcher has no Sidecar — sidecar push happens after handoff.
-          });
-        }
-        return newEnabled;
-      });
+      const newEnabled = applyBuiltinBrowserExecutionToolToggle(
+        launcherWorkspaceMcpEnabled, serverId, enabled, managedBrowserReady,
+      );
+      setLauncherWorkspaceMcpEnabled(newEnabled);
+      if (selectedWorkspace) {
+        void persistInputOptionChange({
+          workspaceId: selectedWorkspace.id,
+          agentId: selectedWorkspace.agentId ?? null,
+          isExternalRuntime,
+          fields: { mcpEnabledServers: newEnabled, mcpServerToggle: { serverId, enabled } },
+          patchProject,
+          patchAgentConfig,
+          patchAgentProjectConfig,
+          // Launcher has no Sidecar — sidecar push happens after handoff.
+        });
+      }
     },
     [
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
+      launcherWorkspaceMcpEnabled,
+      launcherGlobalMcpEnabled,
       managedBrowserReady,
       tSettings,
     ],
@@ -949,9 +921,10 @@ export default function Launcher({
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
+        // Preserve browser intent until conflict resolution, even when just one preset is globally available.
         mcpEnabledServers: !usesManagedCodexProvider && (selectedRuntime === 'codex' || selectedRuntime === 'antigravity')
           ? [...launcherWorkspaceMcpEnabled]
-          : launcherWorkspaceMcpEnabled.filter((id) => launcherGlobalMcpEnabled.includes(id)),
+          : launcherWorkspaceMcpEnabled.filter(id => isReservedBuiltinBrowserMcpId(id) || launcherGlobalMcpEnabled.includes(id)),
         ...(carriedEnabledPlugins.length > 0
           ? { enabledPluginIds: carriedEnabledPlugins }
           : {}),
@@ -1169,6 +1142,7 @@ export default function Launcher({
           providerVerifyStatus={providerVerifyStatus}
           workspaceMcpEnabled={launcherWorkspaceMcpEnabled}
           globalMcpEnabled={launcherGlobalMcpEnabled}
+          managedBrowserReady={managedBrowserReady}
           mcpServers={launcherMcpServers}
           onWorkspaceMcpToggle={handleWorkspaceMcpToggle}
           officialTools={OFFICIAL_TOOLS}

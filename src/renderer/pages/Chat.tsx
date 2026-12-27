@@ -215,11 +215,16 @@ import {
 import { BrowserPanelContext } from '@/context/BrowserPanelContext';
 import { BROWSER_BLANK_URL } from '@/components/browserConstants';
 import { CUSTOM_EVENTS, isPendingSessionId } from '../../shared/constants';
+import { ManagedBrowserControls } from '@/components/ManagedBrowserControls';
 import { isValidProductSessionId } from '../../shared/transcriptFormat';
 import { syncTeamAiPeerProfile } from '@/features/team-ai/client';
 import {
   applyBuiltinBrowserExecutionToolToggle,
+  browserPresetUnavailableReason,
+  hasBrowserSelectionConflict,
+  isReservedBuiltinBrowserMcpId,
   MANAGED_BROWSER_MCP_ID,
+  projectBrowserSelection,
 } from '../../shared/browserTools';
 import {
   IMAGE_UNDERSTANDING_TOOL_ID,
@@ -346,6 +351,20 @@ type ExtensionUpdateResponse = {
 };
 
 type SessionConfigPushKind = 'mcp' | 'agents';
+
+// Send the full selection alongside the executable subset. A global switch
+// cannot resolve a conflict in the Session's saved browser selection.
+function sessionMcpPayload(
+  servers: McpServerDefinition[],
+  selectedIds: string[],
+  globallyEnabled?: string[],
+) {
+  const active = projectBrowserSelection(selectedIds);
+  return {
+    servers: servers.filter(s => active.includes(s.id) && (!globallyEnabled || globallyEnabled.includes(s.id))),
+    selectedIds,
+  };
+}
 
 type SplitPreviewFile = LoadedFilePreview;
 
@@ -2527,15 +2546,10 @@ export default function Chat({
           const allServers = getAllMcpServersFromConfig(snapshot);
           const globalEnabled = Array.isArray(snapshot.mcpEnabledServers) ? snapshot.mcpEnabledServers : [];
           syncMcpServerNames(allServers);
-          const effective = allServers.filter(
-            (s) =>
-              globalEnabled.includes(s.id) &&
-              launcherMcp.includes(s.id),
-          );
           await pushSessionConfig(
             'mcp',
             '/api/mcp/set',
-            { servers: effective, selectedIds: launcherMcp },
+            sessionMcpPayload(allServers, launcherMcp, globalEnabled),
             'explicit',
           );
           if (!ownsLaunch()) return;
@@ -2990,8 +3004,19 @@ export default function Chat({
   const hasMcpDefaultAgent = currentAgent !== undefined;
   const agentMcpDefaults = currentAgent?.mcpEnabledServers;
   const projectMcpDefaults = currentProject?.mcpEnabledServers;
-  const [workspaceMcpSelection, setWorkspaceMcpEnabled] = useState<string[]>(
-    resolveDefaultMcpSelection(currentAgent, currentProject),
+  const awaitingLaunchSnapshot = hadInitialMessage.current && !sessionMeta;
+  // Resolve the Session before the first config push. Waiting for the later
+  // snapshot effect could briefly start an unrelated Agent default browser.
+  const sessionMcpSnapshot = useMemo(() => {
+    if (!sessionMeta) return undefined;
+    if (hasLegacySystemCodexMcpSelection({
+      ...sessionMeta,
+      runtimeSource: sessionMeta.runtimeSource ?? sessionMeta.providerExecutionIdentity?.runtimeSource,
+    })) return [];
+    return sessionMeta.mcpEnabledServers ?? (sessionMeta.configSnapshotAt ? [] : undefined);
+  }, [sessionMeta]);
+  const [workspaceMcpSelection, setWorkspaceMcpEnabled] = useState<string[]>(() =>
+    sessionMcpSnapshot ?? initialMessage?.mcpEnabledServers ?? resolveDefaultMcpSelection(currentAgent, currentProject),
   );
   const antigravityMcpSnapshot = currentRuntime === 'antigravity' ? sessionMeta?.mcpEnabledServers : undefined;
   const workspaceMcpEnabled = antigravityMcpSnapshot ?? workspaceMcpSelection;
@@ -3110,14 +3135,17 @@ export default function Chat({
         if (isSessionLoading) return;
 
         if (launcherOwnsInitialMcpRef.current) return;
+        if (waitingForExistingSessionMeta && !hadInitialMessage.current && systemInitInfo?.pendingProductSessionId !== sessionId
+          && workspaceMcpEnabled.some(isReservedBuiltinBrowserMcpId)) return;
+        // Metadata may arrive in the same render that finishes restoration.
+        // Wait for local selection sync instead of projecting stale defaults.
+        if (sessionMcpSnapshot && hasBrowserSelectionConflict(sessionMcpSnapshot)
+          && !hasBrowserSelectionConflict(workspaceMcpEnabled)) return;
 
         // CRITICAL: Always sync effective MCP servers to backend on initial load
         // This ensures the Agent SDK has correct MCP config (including empty = no MCP)
         // Without this, backend currentMcpServers stays null and falls back to file config
-        const workspaceEnabled = workspaceMcpEnabled;
-        const effectiveServers = servers.filter(
-          (s) => enabledIds.includes(s.id) && workspaceEnabled.includes(s.id),
-        );
+        const payload = sessionMcpPayload(servers, workspaceMcpEnabled, enabledIds);
 
         // Always call /api/mcp/set, even with empty array
         // Empty array means "user explicitly disabled all MCP"
@@ -3125,13 +3153,13 @@ export default function Chat({
         await pushSessionConfig(
           'mcp',
           '/api/mcp/set',
-          { servers: effectiveServers, selectedIds: workspaceEnabled },
+          payload,
           'background',
         );
         if (isDebugMode()) {
           console.log(
             '[Chat] Initial MCP sync:',
-            effectiveServers.map((s) => s.id).join(', ') || 'none',
+            payload.servers.map((s) => s.id).join(', ') || 'none',
           );
         }
       } catch (err) {
@@ -3156,6 +3184,10 @@ export default function Chat({
     isConnected, // re-push MCP when the sidecar becomes reachable (re)connect — see guard above
     isSessionLoading,
     workspaceMcpEnabled,
+    sessionMcpSnapshot,
+    waitingForExistingSessionMeta,
+    systemInitInfo?.pendingProductSessionId,
+    sessionId,
     config?.mcpEnabledServers,
     config?.mcpServerEnv,
     config?.mcpServerArgs,
@@ -3280,12 +3312,12 @@ export default function Chat({
 
   // Future defaults follow their Agent owner until the Session freezes them.
   useEffect(() => {
-    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined) return;
+    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined || awaitingLaunchSnapshot) return;
     setWorkspaceMcpEnabled(resolveDefaultMcpSelection(
       hasMcpDefaultAgent ? { mcpEnabledServers: agentMcpDefaults } : undefined,
       { mcpEnabledServers: projectMcpDefaults },
     ));
-  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot]);
+  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot, awaitingLaunchSnapshot]);
 
   useEffect(() => {
     if (sessionMeta?.configSnapshotAt) return;
@@ -3412,6 +3444,7 @@ export default function Chat({
       reasoningEffortSource?: ReasoningEffortSource | null;
       codexServiceTier?: string;
       mcpEnabledServers?: string[];
+      mcpServerToggle?: { serverId: string; enabled: boolean };
       enabledPluginIds?: string[];
       enabledOfficialToolIds?: OfficialToolId[];
     }) => {
@@ -3476,6 +3509,7 @@ export default function Chat({
           permissionMode: patch.permissionMode,
           reasoningEffort: patch.reasoningEffort,
           mcpEnabledServers: patch.mcpEnabledServers,
+          mcpServerToggle: patch.mcpServerToggle,
           enabledPluginIds: patch.enabledPluginIds,
           enabledOfficialToolIds: patch.enabledOfficialToolIds,
         },
@@ -3502,7 +3536,7 @@ export default function Chat({
           const response = await pushSessionConfig(
             'mcp',
             '/api/mcp/set',
-            { servers, selectedIds: patch.mcpEnabledServers },
+            sessionMcpPayload(servers, patch.mcpEnabledServers ?? []),
             'explicit',
           );
           if (response) handleExtensionUpdateResponse(response);
@@ -3599,14 +3633,9 @@ export default function Chat({
   const handleWorkspaceMcpToggle = useCallback(
     async (serverId: string, enabled: boolean) => {
       if (guardCronConfigMutation()) return;
-      if (
-        serverId === MANAGED_BROWSER_MCP_ID &&
-        enabled &&
-        !managedBrowserReady
-      ) {
-        toastRef.current.warning(
-          tSettings('toolbox.browserResource.installFirst'),
-        );
+      const reason = browserPresetUnavailableReason(serverId, globalMcpEnabled, managedBrowserReady);
+      if (enabled && reason) {
+        toastRef.current.warning(tSettings(`toolbox.browserSelection.${reason}`));
         return;
       }
       const newEnabled = applyBuiltinBrowserExecutionToolToggle(
@@ -3625,6 +3654,7 @@ export default function Chat({
       // here ran AFTER persist and left the helper's plumbing as dead code.
       const persisted = await persistTabConfigChange({
         mcpEnabledServers: newEnabled,
+        mcpServerToggle: { serverId, enabled },
       });
       if (!persisted) {
         setWorkspaceMcpEnabled(workspaceMcpEnabled);
@@ -3632,6 +3662,7 @@ export default function Chat({
     },
     [
       workspaceMcpEnabled,
+      globalMcpEnabled,
       persistTabConfigChange,
       guardCronConfigMutation,
       managedBrowserReady,
@@ -3857,13 +3888,7 @@ export default function Chat({
               providerVerifyStatus,
             })
       : (sessionMeta.providerId ?? currentAgent?.providerId);
-    const legacyCodexMcp = hasLegacySystemCodexMcpSelection({
-      ...sessionMeta,
-      runtimeSource: sessionMeta.runtimeSource ?? sessionMeta.providerExecutionIdentity?.runtimeSource,
-    });
-    const mcp = legacyCodexMcp ? [] : snapshotOwnsConfig
-      ? sessionMeta.mcpEnabledServers
-      : (sessionMeta.mcpEnabledServers ?? resolveDefaultMcpSelection(currentAgent, currentProject));
+    const mcp = sessionMcpSnapshot ?? resolveDefaultMcpSelection(currentAgent, currentProject);
     const plugins = snapshotOwnsConfig
       ? (sessionMeta.enabledPluginIds ?? [])
       : (sessionMeta.enabledPluginIds ??
@@ -3932,11 +3957,11 @@ export default function Chat({
     ) {
       setSelectedProviderId(undefined);
     }
-    setWorkspaceMcpEnabled(mcp ?? []);
+    setWorkspaceMcpEnabled(mcp);
     setWorkspaceEnabledPlugins(plugins);
     setWorkspaceOfficialToolEnabled(normalizeOfficialToolIds(officialTools));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- currentAgent derived from config, listening to its identity would re-fire on unrelated agent changes
-  }, [sessionMeta, configPending, selectedProviderId, providers]);
+  }, [sessionMeta, sessionMcpSnapshot, configPending, selectedProviderId, providers]);
 
   // 若 selectedModel 不在当前 provider 的 models 中（如模型已被删除），回退到 primaryModel 并更新项目
   useEffect(() => {
@@ -4236,7 +4261,12 @@ export default function Chat({
             setWorkspaceMcpEnabled(hasLegacySystemCodexMcpSelection(ownedCliConfig)
               ? [] : ownedCliConfig.mcpEnabledServers ?? []);
           } else if (Array.isArray(config.mcpServerIds)) {
-            setWorkspaceMcpEnabled(config.mcpServerIds);
+            // The live list omits unavailable and conflicting browser presets.
+            // Keep these choices editable without replacing other live MCPs.
+            const savedBrowsers = latestOwnedSnapshot?.mcpEnabledServers?.filter(isReservedBuiltinBrowserMcpId);
+            setWorkspaceMcpEnabled(savedBrowsers?.length
+              ? [...config.mcpServerIds.filter(id => !isReservedBuiltinBrowserMcpId(id)), ...savedBrowsers]
+              : config.mcpServerIds);
           }
           if (Array.isArray(config.enabledOfficialToolIds)) {
             setWorkspaceOfficialToolEnabled(
@@ -7253,6 +7283,15 @@ export default function Chat({
               inputRef={inputRef}
               workspaceMcpEnabled={workspaceMcpEnabled}
               globalMcpEnabled={globalMcpEnabled}
+              managedBrowserReady={managedBrowserReady}
+              browserControlsSlot={sessionId && isActive && isConnected && workspaceMcpEnabled.includes(MANAGED_BROWSER_MCP_ID) && (
+                <ManagedBrowserControls
+                  key={sessionId}
+                  sessionId={sessionId}
+                  conflict={hasBrowserSelectionConflict(workspaceMcpEnabled)}
+                  unavailable={currentRuntime === 'claude-code' || !managedBrowserReady || !globalMcpEnabled.includes(MANAGED_BROWSER_MCP_ID)}
+                />
+              )}
               mcpServers={mcpServers}
               runtimeMcpTools={runtimeMcpTools}
               mcpEffectiveSnapshot={mcpEffectiveSnapshot}

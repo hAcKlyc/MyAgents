@@ -85,6 +85,7 @@ export function retryDesktopRequest(
     payload: request.payload,
   }) : rewind.desktopQuery?.visibleText ?? (event ? reminder.visibleText : visible);
   return {
+    ...(rewind.retryBrowserRoot ? { retryBrowserRoot: rewind.retryBrowserRoot, turnBoundaryOnly: true as const } : {}),
     ...(retryHistoryScope !== undefined ? { retryHistoryScope, turnBoundaryOnly: true as const } : {}),
     requiredSystemSkill,
     sessionId: context.sessionId,

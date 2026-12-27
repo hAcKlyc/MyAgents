@@ -48,6 +48,7 @@ export type QueryMcpMutationResult =
 let queryMcpMutationOwner: {
   query: Query;
   generation: number;
+  addingBrowser?: boolean;
   promise: Promise<QueryMcpMutationResult>;
   settle(result: QueryMcpMutationResult): void;
 } | null = null;
@@ -502,6 +503,7 @@ export function readQueryMcpStatuses(query: Query): ReturnType<Query['mcpServerS
 export function claimQueryMcpMutation(
   query: Query,
   run: () => Promise<QueryMcpMutationResult>,
+  options?: { addingBrowser: true },
 ): { claimed: boolean; promise: Promise<QueryMcpMutationResult> } {
   if (querySession !== query) {
     return {
@@ -524,6 +526,7 @@ export function claimQueryMcpMutation(
   const owner = {
     query,
     generation: queryGeneration,
+    ...options,
     promise,
     settle(result: QueryMcpMutationResult) {
       if (queryMcpMutationOwner !== owner) return;
@@ -554,11 +557,12 @@ export function claimQueryMcpMutation(
 
 export function getQueryMcpMutation(
   query: Query | null = querySession,
-): { generation: number; promise: Promise<QueryMcpMutationResult> } | null {
+): { generation: number; promise: Promise<QueryMcpMutationResult>; addingBrowser?: boolean } | null {
   if (!query || !queryMcpMutationOwner || queryMcpMutationOwner.query !== query) return null;
   return {
     generation: queryMcpMutationOwner.generation,
     promise: queryMcpMutationOwner.promise,
+    ...(queryMcpMutationOwner.addingBrowser ? { addingBrowser: true } : {}),
   };
 }
 

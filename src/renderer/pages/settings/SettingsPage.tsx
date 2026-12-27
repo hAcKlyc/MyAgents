@@ -170,7 +170,6 @@ import {
 import {
   MYAGENTS_GITHUB_URL,
   MYAGENTS_SOURCE_CODE_URL,
-  PLAYWRIGHT_DEVICE_PRESETS,
   VALID_SECTIONS,
   type SettingsSection,
 } from './settingsSections';
@@ -193,9 +192,12 @@ import {
 import { AppearanceModeControl } from './components/AppearanceModeControl';
 import { MarkdownReadingSizeControl } from './components/MarkdownReadingSizeControl';
 import { ThemePresetSelect } from './components/ThemePresetSelect';
+import { PlaywrightOptions } from './components/PlaywrightOptions';
+import { validatePlaywrightOptions } from '../../../shared/playwrightOptions';
 import { useResolvedTheme } from '@/theme';
 import {
   MANAGED_BROWSER_MCP_ID,
+  STANDARD_PLAYWRIGHT_MCP_ID,
   hasUserEditableMcpSettings,
   isBrowserResourceReady,
   selectLatestBrowserResourceStatus,
@@ -1379,7 +1381,6 @@ function SettingsPage({
     headless: boolean;
     browser: string;
     device: string;
-    customDevice: string;
     userDataDir: string;
     extraArgs: string[];
     newArg: string;
@@ -1597,7 +1598,11 @@ function SettingsPage({
       setMcpEnabledIds((prev) =>
         applyMcpServerAvailabilityToggle(prev, server.id, false, false),
       );
-      toast.success(tSettings('toolbox.toasts.mcpDisabled'));
+      if (server.id === STANDARD_PLAYWRIGHT_MCP_ID) {
+        toast.info(tSettings('toolbox.toasts.playwrightOff'));
+      } else {
+        toast.success(tSettings('toolbox.toasts.mcpDisabled'));
+      }
       return;
     }
 
@@ -1867,22 +1872,21 @@ function SettingsPage({
       let headless = false;
       let browser = '';
       let device = '';
-      let customDevice = '';
       const extraArgs: string[] = [];
 
-      for (const arg of profile.remainingArgs) {
+      const args = profile.remainingArgs;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
         if (arg === '--headless') {
           headless = true;
-        } else if (arg.startsWith('--browser=')) {
+        } else if (arg === '--browser' && args[i + 1] && !args[i + 1].startsWith('--')) {
+          browser = args[++i];
+        } else if (arg === '--device' && args[i + 1] && !args[i + 1].startsWith('--')) {
+          device = args[++i];
+        } else if (arg.startsWith('--browser=') && arg !== '--browser=') {
           browser = arg.slice('--browser='.length);
-        } else if (arg.startsWith('--device=')) {
-          const value = arg.slice('--device='.length);
-          if (PLAYWRIGHT_DEVICE_PRESETS.includes(value)) {
-            device = value;
-          } else {
-            device = '__custom__';
-            customDevice = value;
-          }
+        } else if (arg.startsWith('--device=') && arg !== '--device=') {
+          device = arg.slice('--device='.length);
         } else {
           extraArgs.push(arg);
         }
@@ -1893,7 +1897,6 @@ function SettingsPage({
         headless,
         browser,
         device,
-        customDevice,
         userDataDir: profile.userDataDir,
         extraArgs,
         newArg: '',
@@ -1985,8 +1988,16 @@ function SettingsPage({
     });
   };
 
+  const playwrightArgs = playwrightSettings ? [
+    ...(playwrightSettings.headless ? ['--headless'] : []),
+    ...(playwrightSettings.browser ? [`--browser=${playwrightSettings.browser}`] : []),
+    ...(playwrightSettings.device ? [`--device=${playwrightSettings.device}`] : []),
+    ...playwrightSettings.extraArgs,
+  ] : [];
+  const playwrightOptionError = validatePlaywrightOptions(playwrightArgs);
+
   const handleSavePlaywright = async () => {
-    if (!playwrightSettings) return;
+    if (!playwrightSettings || playwrightOptionError) return;
     try {
       const args: string[] = [];
       if (playwrightSettings.mode === 'persistent') {
@@ -2007,15 +2018,7 @@ function SettingsPage({
           ...standardPlaywrightProfileArgs(playwrightSettings.mode, ''),
         );
       }
-      if (playwrightSettings.headless) args.push('--headless');
-      if (playwrightSettings.browser)
-        args.push(`--browser=${playwrightSettings.browser}`);
-      const device =
-        playwrightSettings.device === '__custom__'
-          ? playwrightSettings.customDevice.trim()
-          : playwrightSettings.device;
-      if (device) args.push(`--device=${device}`);
-      args.push(...playwrightSettings.extraArgs);
+      args.push(...playwrightArgs);
 
       await saveMcpServerArgs('playwright', args);
       const servers = await getAllMcpServers();
@@ -7642,6 +7645,9 @@ function SettingsPage({
                   </div>
                 </div>
                 <button
+                  role="switch"
+                  aria-checked={playwrightSettings.headless}
+                  aria-label={tSettings('toolbox.dialogs.playwright.headless')}
                   onClick={() =>
                     setPlaywrightSettings((prev) =>
                       prev ? { ...prev, headless: !prev.headless } : null,
@@ -7663,113 +7669,12 @@ function SettingsPage({
                 </button>
               </div>
 
-              {/* Browser */}
-              <div>
-                <label className="block text-sm font-medium text-[var(--ink)] mb-2">
-                  {tSettings('toolbox.dialogs.playwright.browser')}
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {(() => {
-                    const knownBrowsers = [
-                      {
-                        id: '',
-                        label: tSettings(
-                          'toolbox.dialogs.playwright.defaultChromium',
-                        ),
-                      },
-                      { id: 'chrome', label: 'Chrome' },
-                      { id: 'firefox', label: 'Firefox' },
-                      { id: 'webkit', label: 'WebKit' },
-                      { id: 'msedge', label: 'Edge' },
-                    ];
-                    const isKnown = knownBrowsers.some(
-                      (b) => b.id === playwrightSettings.browser,
-                    );
-                    const items = isKnown
-                      ? knownBrowsers
-                      : [
-                          ...knownBrowsers,
-                          {
-                            id: playwrightSettings.browser,
-                            label: playwrightSettings.browser,
-                          },
-                        ];
-                    return items.map((b) => (
-                      <button
-                        key={b.id}
-                        onClick={() =>
-                          setPlaywrightSettings((prev) =>
-                            prev ? { ...prev, browser: b.id } : null,
-                          )
-                        }
-                        className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                          playwrightSettings.browser === b.id
-                            ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                            : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                        }`}
-                      >
-                        {b.label}
-                      </button>
-                    ));
-                  })()}
-                </div>
-              </div>
-
-              {/* Device Emulation */}
-              <div>
-                <label className="block text-sm font-medium text-[var(--ink)] mb-2">
-                  {tSettings('toolbox.dialogs.playwright.deviceEmulation')}
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    {
-                      id: '',
-                      label: tSettings(
-                        'toolbox.dialogs.playwright.noEmulation',
-                      ),
-                    },
-                    ...PLAYWRIGHT_DEVICE_PRESETS.map((name) => ({
-                      id: name,
-                      label: name,
-                    })),
-                    {
-                      id: '__custom__',
-                      label: tSettings('toolbox.dialogs.playwright.custom'),
-                    },
-                  ].map((d) => (
-                    <button
-                      key={d.id}
-                      onClick={() =>
-                        setPlaywrightSettings((prev) =>
-                          prev ? { ...prev, device: d.id } : null,
-                        )
-                      }
-                      className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                        playwrightSettings.device === d.id
-                          ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                          : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                      }`}
-                    >
-                      {d.label}
-                    </button>
-                  ))}
-                </div>
-                {playwrightSettings.device === '__custom__' && (
-                  <input
-                    type="text"
-                    value={playwrightSettings.customDevice}
-                    onChange={(e) =>
-                      setPlaywrightSettings((prev) =>
-                        prev ? { ...prev, customDevice: e.target.value } : null,
-                      )
-                    }
-                    placeholder={tSettings(
-                      'toolbox.dialogs.playwright.customDevicePlaceholder',
-                    )}
-                    className="mt-2 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] placeholder-[var(--ink-muted)]/50 outline-none focus:border-[var(--accent)]"
-                  />
-                )}
-              </div>
+              <PlaywrightOptions
+                browser={playwrightSettings.browser}
+                device={playwrightSettings.device}
+                error={playwrightOptionError}
+                onChange={change => setPlaywrightSettings(prev => prev ? { ...prev, ...change } : null)}
+              />
 
               {/* Browser Mode Selector */}
               <div>
@@ -7941,7 +7846,8 @@ function SettingsPage({
               </button>
               <button
                 onClick={handleSavePlaywright}
-                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent)]/90"
+                disabled={!!playwrightOptionError}
+                className="disabled:cursor-not-allowed disabled:opacity-50 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent)]/90"
               >
                 {tSettings('toolbox.common.save')}
               </button>

@@ -23,10 +23,14 @@ import type {
   RuntimeSource,
 } from '../../shared/types/runtime';
 import type { McpServerDefinition } from '../../shared/config-types';
-import { MANAGED_BROWSER_MCP_ID } from '../../shared/browserTools';
+import { beginNativePlaywrightAdmission } from './playwright-admission';
+import { authorizedBrowserProjection } from '../utils/browser-mcp-authorization';
+import { browserSafeServers, BROWSER_DISCOVERY_BUDGET_MS, isBrowserPreset } from '../session-core/browser-mcp-policy';
+import { MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from '../../shared/browserTools';
 import {
   acquireBrowserCapability,
   adoptBrowserProductSession,
+  retireBrowserRuntime,
 } from '../browser-host/capability-client';
 import {
   mcpStartupExecutableIdentity,
@@ -95,7 +99,7 @@ type ManagedCodexMcpAdmissionOwner = {
   serverIds: string[];
   demand: McpStartupDemand;
   lease: McpStartupLease | null;
-  state: 'queued' | 'granted' | 'settled' | 'unmanaged';
+  state: 'queued' | 'granted' | 'settled' | 'unmanaged' | 'denied';
 };
 let managedCodexMcpAdmissionOwner: ManagedCodexMcpAdmissionOwner | null = null;
 let managedCodexMcpAdmissionGeneration = 0;
@@ -112,7 +116,7 @@ async function prepareManagedCodexMcpAdmission(
   priority: 'interactive' | 'background',
   acceptedAt: number,
 ): Promise<{ includeLocal: boolean; owner: ManagedCodexMcpAdmissionOwner | null }> {
-  const local = servers.filter(server => server.type === 'stdio' && Boolean(server.command));
+  const local = servers.filter(server => server.type === 'stdio' && Boolean(server.command) && !isBrowserPreset(server));
   if (local.length === 0) {
     releaseManagedCodexMcpAdmission();
     return { includeLocal: true, owner: null };
@@ -122,9 +126,10 @@ async function prepareManagedCodexMcpAdmission(
   );
   const key = `${executableIdentity}:${local.map(server => server.id).sort().join(',')}`;
   let owner = managedCodexMcpAdmissionOwner;
-  if (!owner || owner.key !== key || owner.state === 'settled') {
+  if (!owner || owner.key !== key || owner.state === 'settled' || owner.state === 'denied') {
     releaseManagedCodexMcpAdmission();
     managedCodexMcpAdmissionGeneration += 1;
+    const needsLease = !!process.env.MYAGENTS_SIDECAR_ID?.trim();
     const demand = startMcpStartupDemand({
       executables: local.map(server => ({ command: server.command!, args: server.args ?? [] })),
       runtimeGeneration: managedCodexMcpAdmissionGeneration,
@@ -149,7 +154,7 @@ async function prepareManagedCodexMcpAdmission(
         return;
       }
       if (!lease) {
-        created.state = 'unmanaged';
+        created.state = needsLease ? 'denied' : 'unmanaged';
         return;
       }
       created.lease = lease;
@@ -351,6 +356,7 @@ export interface CodexMcpServerStatus {
   name: string;
   tools: Record<string, { name?: string } | undefined>;
   resources?: unknown[];
+  toolsError?: unknown;
   authStatus: unknown;
 }
 
@@ -382,7 +388,7 @@ export function buildCodexMcpToolCatalog(
 ): string[] {
   const catalog = new Set<string>();
   for (const server of servers) {
-    if (!readyServerNames.has(server.name) || isCodexMcpAuthUnavailable(server.authStatus)) continue;
+    if (!readyServerNames.has(server.name) || server.toolsError || isCodexMcpAuthUnavailable(server.authStatus)) continue;
     for (const [key, tool] of Object.entries(server.tools ?? {})) {
       const toolName = typeof tool?.name === 'string' && tool.name ? tool.name : key;
       if (server.name && toolName) catalog.add(`mcp__${server.name}__${toolName}`);
@@ -400,6 +406,7 @@ type CodexMcpServerStatusPage = {
 export async function listCodexMcpServerStatuses(
   rpc: Pick<JsonRpcClient, 'call'>,
   threadId: string,
+  serverName?: string,
 ): Promise<CodexMcpServerStatus[]> {
   const servers: CodexMcpServerStatus[] = [];
   let cursor: string | null = null;
@@ -407,6 +414,7 @@ export async function listCodexMcpServerStatuses(
     const page = await rpc.call('mcpServerStatus/list', {
       threadId,
       detail: 'toolsAndAuthOnly',
+      ...(serverName ? { serverName } : {}),
       ...(cursor ? { cursor } : {}),
     }, 5_000) as CodexMcpServerStatusPage;
     servers.push(...(page.data ?? []));
@@ -944,9 +952,9 @@ export function buildCodexAppServerLaunchConfig(args: {
 
 /** Let the installed CLI resolve user, workspace, policy, and plugin configuration. */
 async function readSystemCodexMcpInventory(
-  context: CodexCommandContext, cwd: string,
+  context: CodexCommandContext, cwd: string, timeoutMs = 10_000,
 ): Promise<SystemCodexMcpInventory | undefined> {
-  const abort = AbortSignal.timeout(10_000);
+  const abort = AbortSignal.timeout(timeoutMs);
   const child = spawn([context.commandPath, 'mcp', 'list', '--json'], {
     cwd, env: context.env, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore',
     detached: process.platform !== 'win32',
@@ -1237,12 +1245,14 @@ export async function initializeCodexRpc(
   rpc: Pick<JsonRpcClient, 'call' | 'notify'>,
   timeoutMs = 10_000,
   experimentalApi = false,
+  onVersion?: (major: number, minor: number) => void,
 ): Promise<boolean> {
   const hello = await rpc.call('initialize', buildCodexInitializeParams(experimentalApi), timeoutMs) as { userAgent?: string };
   rpc.notify('initialized');
   // serviceTiers alone can predate serviceTierForTurn. 0.171 is the oldest
   // schema verified by MyAgents. Use this process's handshake, never PATH.
   const version = hello?.userAgent?.match(/^[^/\s]+\/(\d+)\.(\d+)\.\d+/);
+  if (version) onVersion?.(Number(version[1]), Number(version[2]));
   return !!version && (Number(version[1]) > 0 || Number(version[2]) >= 171);
 }
 
@@ -3405,6 +3415,7 @@ async function collectCodexDiagnostics(
   proxyPolicy: RuntimeProxyPolicy = 'myagents',
   sandboxPolicy?: CodexSandboxPolicy,
   runtimeSource: import('../../shared/types/runtime').RuntimeSource = 'system-cli',
+  browserServerName?: string,
 ): Promise<RuntimeDiagnostics> {
   const status: RuntimeDiagnosticsStatus = {};
   const issues: RuntimeDiagnosticIssue[] = [];
@@ -3432,7 +3443,7 @@ async function collectCodexDiagnostics(
     tryCall<{ data: Array<{ name: string; stage: string; enabled: boolean; defaultEnabled: boolean }> }>(
       'experimentalFeature/list', {}),
     tryCall<{ data: CodexMcpServerStatus[] }>(
-      'mcpServerStatus/list', {}),
+      'mcpServerStatus/list', threadId ? { threadId, ...(browserServerName ? { serverName: browserServerName } : {}) } : {}),
     tryCall<{ data: Array<{ id: string; name?: string; description?: string | null; isAccessible: boolean; isEnabled: boolean; installUrl?: string | null }> }>(
       'app/list', { threadId }),
   ]);
@@ -3527,7 +3538,7 @@ async function collectCodexDiagnostics(
         name: s.name,
         toolCount: Object.keys(s.tools ?? {}).length,
         resourceCount: s.resources?.length ?? 0,
-        state: isCodexMcpAuthUnavailable(s.authStatus) ? 'failed' : undefined,
+        state: s.toolsError || isCodexMcpAuthUnavailable(s.authStatus) ? 'failed' : undefined,
         authStatus: authStatusStr,
       };
     });
@@ -3868,11 +3879,17 @@ export class CodexRuntime implements AgentRuntime {
       ? options.managedCodexExtensions
       : undefined;
     const extensionMaterialization = materializeManagedCodexExtensions(extensionSnapshot);
-    let runtimeMcpServers = extensionSnapshot?.mcpServers ?? options.mcpServers;
+    const selectedMcpServers = browserSafeServers(extensionSnapshot?.mcpServers ?? options.mcpServers ?? []);
+    let runtimeMcpServers = selectedMcpServers;
+    const browserIds = new Set(runtimeMcpServers.filter(isBrowserPreset).map(server => server.id));
+    // Submit the optional executable independently while inventory or the
+    // ordinary MCPs are being prepared. Only Rust owns startup capacity.
+    const playwright = beginNativePlaywrightAdmission(runtimeSource, options.sessionId, selectedMcpServers);
     const nativeMcp = runtimeSource === 'system-cli' && runtimeMcpServers?.length
-      ? await readSystemCodexMcpInventory(context, options.workspacePath)
+      ? await readSystemCodexMcpInventory(context, options.workspacePath, browserIds.size ? BROWSER_DISCOVERY_BUDGET_MS : undefined)
+        .catch(() => undefined)
       : undefined;
-    const usesManagedBrowserHost = (runtimeSource === 'managed-provider'
+    let usesManagedBrowserHost = (runtimeSource === 'managed-provider'
       || (nativeMcp && !nativeMcp.names.has(MANAGED_BROWSER_MCP_ID)))
       && runtimeMcpServers?.some(
         server => server.id === MANAGED_BROWSER_MCP_ID && server.command === '__browser_host__',
@@ -3894,6 +3911,7 @@ export class CodexRuntime implements AgentRuntime {
         // this domain. For a desktop Sidecar that is still keyed by pending-*,
         // external-session has already minted the future Product Session id in
         // options.sessionId, so project that owner before issuing the token.
+        retireBrowserRuntime();
         await adoptBrowserProductSession(options.sessionId);
         const capability = await acquireBrowserCapability();
         browserHostGeneration = capability.hostGeneration;
@@ -3924,26 +3942,47 @@ export class CodexRuntime implements AgentRuntime {
         );
       }
     }
-    const desiredRuntimeMcpServers = runtimeMcpServers ?? [];
     if (runtimeSource !== 'managed-provider') releaseManagedCodexMcpAdmission();
     const mcpAdmission = runtimeSource === 'managed-provider'
       ? await prepareManagedCodexMcpAdmission(
-          desiredRuntimeMcpServers,
+          runtimeMcpServers,
           options.initialTurn && options.scenario.type === 'desktop' ? 'interactive' : 'background',
           mcpDispatchAcceptedAt ?? Date.now(),
         )
       : { includeLocal: true, owner: null };
-    const admissionQueuedServerNames = new Set(
-      mcpAdmission.includeLocal ? [] : (mcpAdmission.owner?.serverIds ?? []),
-    );
-    if (!mcpAdmission.includeLocal) {
-      runtimeMcpServers = desiredRuntimeMcpServers.filter(
-        server => !(server.type === 'stdio' && server.command),
-      );
-      console.log(
-        `[codex] MCP startup admission queued generation=${mcpAdmission.owner?.runtimeGeneration ?? 0}`
-          + ` servers=${admissionQueuedServerNames.size}`,
-      );
+    // Preserve the short browser-only prewarm opportunity. An initial turn
+    // or a mixed stdio set never joins this wait.
+    if (playwright?.queued && !options.initialTurn && runtimeMcpServers.length === 1 && runtimeSource === 'managed-provider') {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([playwright.ready, new Promise<void>(resolve => {
+        timer = setTimeout(resolve, BROWSER_DISCOVERY_BUDGET_MS);
+        timer.unref?.();
+      })]);
+      if (timer) clearTimeout(timer);
+    }
+    // Inventory and startup admission both yield. Recheck after the last
+    // await, before producing any environment or argv for the native process.
+    const granted = authorizedBrowserProjection(selectedMcpServers);
+    if (granted.length !== selectedMcpServers.length) {
+      const allowed = new Set(granted.map(server => server.id));
+      runtimeMcpServers = runtimeMcpServers.filter(server => allowed.has(server.id));
+      // browserSafeServers admits at most one preset.
+      browserIds.clear();
+      if (browserHostGeneration !== undefined && browserCapabilityToken) {
+        retireBrowserRuntime({ hostGeneration: browserHostGeneration, token: browserCapabilityToken }, true);
+        browserHostGeneration = undefined;
+        browserCapabilityToken = undefined;
+      }
+      usesManagedBrowserHost = false;
+      browserCapabilityInitiallyUnavailable = false;
+    }
+    const admissionQueuedServerNames = new Set(mcpAdmission.includeLocal ? [] : mcpAdmission.owner?.serverIds);
+    const canProjectPlaywright = browserIds.has(STANDARD_PLAYWRIGHT_MCP_ID)
+      && (runtimeSource === 'managed-provider' || (nativeMcp && !nativeMcp.names.has(STANDARD_PLAYWRIGHT_MCP_ID)));
+    const playwrightQueued = canProjectPlaywright && playwright?.queued;
+    if (canProjectPlaywright && (playwrightQueued || playwright?.denied)) admissionQueuedServerNames.add(STANDARD_PLAYWRIGHT_MCP_ID);
+    if (admissionQueuedServerNames.size) {
+      runtimeMcpServers = runtimeMcpServers.filter(server => !admissionQueuedServerNames.has(server.id));
     }
     const launchConfig = buildCodexAppServerLaunchConfig({
       commandPath: context.commandPath,
@@ -3953,7 +3992,15 @@ export class CodexRuntime implements AgentRuntime {
       extensionConfigArgs: extensionMaterialization.configArgs,
       nativeMcp,
     });
-    const mcpStartup = createCodexMcpStartupBarrier(launchConfig.mcpServerNames);
+    if (!playwrightQueued && !launchConfig.mcpServerNames.includes(STANDARD_PLAYWRIGHT_MCP_ID)) playwright?.settle();
+    // Discovery remains observable but never holds another service or turn open.
+    const mcpStartup = createCodexMcpStartupBarrier(launchConfig.mcpServerNames.filter(name => !browserIds.has(name)));
+    let targetedBrowser: string | undefined;
+    const retireBrowser = () => {
+      if (browserHostGeneration !== undefined && browserCapabilityToken) {
+        retireBrowserRuntime({ hostGeneration: browserHostGeneration, token: browserCapabilityToken });
+      }
+    };
     console.log(
       `[codex] spawn source=${runtimeSource} version=${context.version ?? 'system-cli'} ` +
       `platform=${context.platform ?? process.platform} codexHome=${context.codexHome ? '<managed>' : '<default>'}`,
@@ -3979,6 +4026,8 @@ export class CodexRuntime implements AgentRuntime {
         windowsHide: true,
       });
     } catch (error) {
+      playwright?.settle();
+      retireBrowser();
       extensionMaterialization.cleanup();
       throw error;
     }
@@ -3986,9 +4035,10 @@ export class CodexRuntime implements AgentRuntime {
     let browserRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
     const codexProc = new CodexProcess(proc);
     codexProc.extensionSnapshot = extensionSnapshot
-      ? { ...extensionSnapshot, skills: extensionMaterialization.skills }
+      ? { ...extensionSnapshot, skills: extensionMaterialization.skills, mcpServers: granted }
       : null;
     codexProc.cleanupExtensionResources = () => {
+      retireBrowser();
       if (browserRecoveryTimer) clearTimeout(browserRecoveryTimer);
       browserRecoveryTimer = null;
       extensionMaterialization.cleanup();
@@ -3999,7 +4049,7 @@ export class CodexRuntime implements AgentRuntime {
     codexProc.scenario = options.scenario;
     codexProc.runtimeSource = runtimeSource;
     if (runtimeSource === 'system-cli') {
-      codexProc.sessionMcpFingerprint = fingerprintSessionMcp(options.mcpServers ?? []);
+      codexProc.sessionMcpFingerprint = fingerprintSessionMcp(granted);
     }
     codexProc.version = context.version ?? '';
 
@@ -4017,14 +4067,12 @@ export class CodexRuntime implements AgentRuntime {
       withLogContext({ runtime: 'codex', runtimeSource }, () => onEvent(event));
     };
     codexProc.rootEventHandler = wrappedOnEvent;
-    if (admissionQueuedServerNames.size > 0 && mcpAdmission.owner) {
+    if (!mcpAdmission.includeLocal && mcpAdmission.owner) {
       const queuedOwner = mcpAdmission.owner;
       void queuedOwner.demand.ready.then(() => {
-        if (
-          managedCodexMcpAdmissionOwner === queuedOwner
-          && (queuedOwner.state === 'granted' || queuedOwner.state === 'unmanaged')
-          && !codexProc.exited
-        ) {
+        if (managedCodexMcpAdmissionOwner !== queuedOwner || codexProc.exited) return;
+        if (queuedOwner.state === 'denied') publishMcpEffective();
+        else if (queuedOwner.state === 'granted' || queuedOwner.state === 'unmanaged') {
           wrappedOnEvent({ kind: 'mcp_startup_admission_ready' });
         }
       });
@@ -4036,6 +4084,7 @@ export class CodexRuntime implements AgentRuntime {
       ...(usesManagedBrowserHost ? [MANAGED_BROWSER_MCP_ID] : []),
     ])].sort();
     const readyMcpServerNames = new Set<string>();
+    const catalogFailures = new Set<string>();
     const liveMcpStates = new Map<string, CodexMcpStartupState>(
       effectiveMcpServerNames.map(name => [name, 'starting']),
     );
@@ -4050,12 +4099,12 @@ export class CodexRuntime implements AgentRuntime {
     let mcpDispatch: import('../../shared/mcpEffectiveState').McpEffectiveSnapshot['dispatch'] = {
       state: browserCapabilityInitiallyUnavailable
         ? 'released'
-        : admissionQueuedServerNames.size > 0
+        : !mcpAdmission.includeLocal
         ? 'released'
         : launchConfig.mcpServerNames.length > 0 ? 'waiting' : 'settled',
       ...(browserCapabilityInitiallyUnavailable
         ? { releaseReason: 'status_read_failed' as const }
-        : admissionQueuedServerNames.size > 0
+        : !mcpAdmission.includeLocal
         ? { releaseReason: 'timeout' as const }
         : launchConfig.mcpServerNames.length === 0 ? { releaseReason: 'ready' as const } : {}),
     };
@@ -4089,11 +4138,12 @@ export class CodexRuntime implements AgentRuntime {
     const settleManagedAdmissionIfTerminal = (): void => {
       const owner = mcpAdmission.owner;
       if (!mcpAdmission.includeLocal || !owner?.lease || owner.state !== 'granted') return;
-      if (!owner.serverIds.every(name => {
+      const required = owner.serverIds;
+      if (!required.every(name => {
         const state = liveMcpStates.get(name);
         return state === 'ready' || state === 'failed';
       })) return;
-      const ready = owner.serverIds.every(name => liveMcpStates.get(name) === 'ready');
+      const ready = required.every(name => liveMcpStates.get(name) === 'ready');
       const lease = owner.lease;
       owner.lease = null;
       owner.state = 'settled';
@@ -4116,16 +4166,17 @@ export class CodexRuntime implements AgentRuntime {
         servers: [...effectiveMcpServerNames.map(name => {
           const liveState = liveMcpStates.get(name) ?? 'starting';
           const catalogObserved = observedMcpToolCounts.has(name);
-          const waitingState = runtimeSource === 'system-cli' && mcpDispatch.state !== 'waiting'
+          const waitingState = (runtimeSource === 'system-cli' || browserIds.has(name)) && mcpDispatch.state !== 'waiting'
             ? 'unreported' as const : 'starting' as const;
-          const browserUnavailable = runtimeSource === 'system-cli'
-            && browserCapabilityInitiallyUnavailable && name === MANAGED_BROWSER_MCP_ID;
+          const browserUnavailable = (browserCapabilityInitiallyUnavailable && name === MANAGED_BROWSER_MCP_ID)
+            || catalogFailures.has(name);
           const state = codexProc.exited
             ? codexProc.shutdownReason === 'stop' ? 'stopped' as const : 'failed' as const
             : browserUnavailable
               ? 'failed' as const
             : admissionQueuedServerNames.has(name)
-            ? 'queued' as const
+            ? (name === STANDARD_PLAYWRIGHT_MCP_ID ? playwright?.denied : mcpAdmission.owner?.state === 'denied')
+              ? 'failed' as const : 'queued' as const
             : authBlockedMcpServerNames.has(name)
               ? 'needs_auth' as const
             : liveState === 'ready'
@@ -4171,13 +4222,18 @@ export class CodexRuntime implements AgentRuntime {
       }
       observedMcpToolCounts.clear();
       authBlockedMcpServerNames.clear();
+      catalogFailures.clear();
       for (const server of servers) {
+        if (server.toolsError || (browserIds.has(server.name) && server.tools && Object.keys(server.tools).length === 0)) {
+          catalogFailures.add(server.name);
+          continue;
+        }
         if (isCodexMcpAuthUnavailable(server.authStatus)) {
           authBlockedMcpServerNames.add(server.name);
           continue;
         }
-        if (!readyMcpServerNames.has(server.name)) continue;
-        observedMcpToolCounts.set(server.name, Object.keys(server.tools ?? {}).length);
+        if (!readyMcpServerNames.has(server.name) || !server.tools) continue;
+        observedMcpToolCounts.set(server.name, Object.keys(server.tools).length);
       }
       publishMcpToolCatalog(buildCodexMcpToolCatalog(servers, readyMcpServerNames));
       publishMcpEffective();
@@ -4190,7 +4246,7 @@ export class CodexRuntime implements AgentRuntime {
         mcpCatalogRefreshTimer = null;
         if (codexProc.exited) return;
         const revision = mcpCatalogRevision;
-        void listCodexMcpServerStatuses(codexProc.rpc, codexProc.threadId)
+        void listCodexMcpServerStatuses(codexProc.rpc, codexProc.threadId, targetedBrowser)
           .then((servers) => {
             if (codexProc.exited || revision !== mcpCatalogRevision) return;
             emitMcpToolCatalog(servers);
@@ -4215,6 +4271,11 @@ export class CodexRuntime implements AgentRuntime {
         if (belongsToActiveThread) {
           mcpStartup.observe(status);
           liveMcpStates.set(status.name, status.status);
+          if (!playwrightQueued && status.name === STANDARD_PLAYWRIGHT_MCP_ID
+            && (status.status === 'ready' || status.status === 'failed')) {
+            playwright?.settle(status.status);
+          }
+          catalogFailures.delete(status.name);
           if (status.status === 'failed') {
             mcpFailureCodes.set(status.name, classifyMcpFailure(status.error, status.failureReason));
           } else {
@@ -4279,6 +4340,21 @@ export class CodexRuntime implements AgentRuntime {
       }
       const notifParams = params as Record<string, unknown> | undefined;
       const itemThreadId = stringValue(notifParams?.threadId);
+      if (method === 'item/completed') {
+        const item = notifParams?.item as { type?: string; server?: string; error?: unknown } | undefined;
+        if (item?.type === 'mcpToolCall' && item.server && browserIds.has(item.server)
+          && (!itemThreadId || itemThreadId === codexProc.threadId) && (item.error || catalogFailures.has(item.server))) {
+          if (item.error) {
+            catalogFailures.add(item.server);
+            observedMcpToolCounts.delete(item.server);
+            const prefix = `mcp__${item.server}__`;
+            publishMcpToolCatalog(lastNativeMcpToolCatalog.filter(tool => !tool.startsWith(prefix)));
+          }
+          mcpCatalogRevision += 1;
+          publishMcpEffective();
+          scheduleMcpToolCatalogRefresh();
+        }
+      }
       const isItemNotification = method.startsWith('item/');
       // Async attachment completions must cross the same owner boundary as the
       // synchronous item that scheduled them. Capture this notification's
@@ -4324,6 +4400,7 @@ export class CodexRuntime implements AgentRuntime {
     // SIGTERM echo on top. See issue #105.
     proc.exited.then((code) => {
       codexProc.exited = true;
+      playwright?.settle();
       this.rejectCompactControl(
         codexProc,
         new Error(`Codex process exited during context compaction with code ${code}`),
@@ -4397,7 +4474,12 @@ export class CodexRuntime implements AgentRuntime {
       const relatedWorkspacePaths = options.relatedWorkspacePaths ?? [];
       const enableManagedRawEvents = runtimeSource === 'managed-provider'
         && !options.resumeSessionId;
-      codexProc.supportsTurnTier = await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents || relatedWorkspacePaths.length > 0);
+      codexProc.supportsTurnTier = await initializeCodexRpc(codexProc.rpc, 15_000, enableManagedRawEvents || relatedWorkspacePaths.length > 0,
+        (major, minor) => {
+          // Older system CLIs need the ordinary inventory. Never narrow a mixed catalog.
+          if ((major > 0 || minor >= 177) && !nativeMcp?.names.size && launchConfig.mcpServerNames.length === 1
+            && browserIds.has(launchConfig.mcpServerNames[0])) targetedBrowser = launchConfig.mcpServerNames[0];
+        });
       const [skillProjection, models, nativeConfig] = await Promise.all([
         configureCodexSkillExtraRoots(
           codexProc.rpc,
@@ -4530,7 +4612,7 @@ export class CodexRuntime implements AgentRuntime {
       // observed and used without replaying this turn.
       if (launchConfig.mcpServerNames.length > 0) {
         const startup = await mcpStartup.wait();
-        if (admissionQueuedServerNames.size === 0) {
+        if (mcpAdmission.includeLocal) {
           mcpDispatch = startup.outcome === 'ready'
             ? { state: 'settled', releaseReason: 'ready' }
             : { state: 'released', releaseReason: startup.reason ?? 'timeout' };
@@ -4590,6 +4672,7 @@ export class CodexRuntime implements AgentRuntime {
             envPolicy?.proxy ?? 'myagents',
             buildCodexSandboxPolicy(sandbox, options.workspacePath, codexProc.workspacePolicy),
             runtimeSource,
+            targetedBrowser,
           );
           // Session-life gate: tab close / runtime teardown can race against
           // the 5–10s diagnostic fan-out. Without this guard, a diagnostic
@@ -4632,6 +4715,17 @@ export class CodexRuntime implements AgentRuntime {
       throw err;
     }
 
+    if (playwrightQueued && mcpAdmission.owner?.state === 'queued') {
+      // The ordinary wave already requests an idle replacement. Do not
+      // reserve a browser slot or restart twice while that wave is queued.
+      playwright?.settle();
+    } else if (playwrightQueued) {
+      playwright?.onLateGrant(() => {
+        if (!codexProc.exited) {
+          wrappedOnEvent({ kind: 'mcp_runtime_replacement_required', serverId: STANDARD_PLAYWRIGHT_MCP_ID });
+        }
+      }, () => { if (!codexProc.exited) publishMcpEffective(); });
+    }
     return codexProc;
   }
 
@@ -5804,7 +5898,7 @@ export class CodexRuntime implements AgentRuntime {
                 kind: 'tool_result',
                 toolUseId: item.id,
                 content,
-                isError: !!item.error,
+                isError: !!item.error || objectValue(item.result).isError === true || item.status === 'failed',
                 attachments: attachments.length > 0 ? attachments : undefined,
               },
             ];

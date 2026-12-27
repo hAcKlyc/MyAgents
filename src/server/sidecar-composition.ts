@@ -64,6 +64,8 @@ export async function runSidecarBootstrap(
 }
 
 const SESSION_EXACT_PATHS = new Set([
+  '/mcp/playwright',
+  '/api/session/browser',
   '/agent/switch',
   '/api/ask-user-question/respond',
   '/api/agents/set',
@@ -111,7 +113,7 @@ const SESSION_PREFIXES = [
 const GLOBAL_EXACT_PATHS = new Set([
   '/agent/upload',
   '/api/assets/qr-code',
-  '/api/browser/session/retire',
+  '/api/browser/inspect',
   '/api/edge-tts/preview',
   '/api/global-stats',
   '/api/grok/verify',
@@ -133,7 +135,6 @@ const GLOBAL_EXACT_PATHS = new Set([
   '/api/subscription/login/cancel',
   '/api/supported-models',
   '/api/unified-log',
-  '/mcp/playwright',
 ]);
 
 const GLOBAL_PREFIXES = ['/api/mcp/oauth/', '/api/session-tags/'] as const;
@@ -311,18 +312,18 @@ export function classifySidecarRequest(request: Request): SidecarCapability | nu
   return null;
 }
 
-export type SidecarRequestHandler = (request: Request) => Promise<Response>;
+export type SidecarRequestHandler<T extends unknown[] = []> = (request: Request, ...args: T) => Promise<Response>;
 
 /** Reject unknown or wrong-role paths before the union handler can run side effects. */
-export function composeSidecarRequestHandler(
+export function composeSidecarRequestHandler<T extends unknown[]>(
   composition: SidecarComposition,
-  handler: SidecarRequestHandler,
-): SidecarRequestHandler {
-  return async (request) => {
+  handler: SidecarRequestHandler<T>,
+): SidecarRequestHandler<T> {
+  return async (request, ...args) => {
     const capability = classifySidecarRequest(request);
     if (!capability || !hasSidecarCapability(composition, capability)) {
       return new Response('Not Found', { status: 404 });
     }
-    return handler(request);
+    return handler(request, ...args);
   };
 }

@@ -1,19 +1,20 @@
+import { browserResultPreview, isProductBrowserTool, PLAYWRIGHT_RESULT_SENTINEL } from '../../shared/browserTools';
 import { parseStoredAssistantBlocks } from '../../shared/sessionTranscript';
 import type { SessionMessage } from '../types/session';
 import type { ContentBlock, MessageWire } from './types';
 
 /** Product filtering is identical for legacy rows and V2 full-block confirmation. */
-export const PLAYWRIGHT_RESULT_SENTINEL = '[playwright_result_stripped]';
+export { PLAYWRIGHT_RESULT_SENTINEL };
 
 export function stripPlaywrightResults(content: ContentBlock[]): ContentBlock[] {
   return content.map(block => {
     if (
       block.type === 'tool_use' &&
-      typeof block.tool?.name === 'string' && block.tool.name.startsWith('mcp__playwright__') &&
+      block.tool && isProductBrowserTool(block.tool.name) &&
       block.tool.result &&
       block.tool.result !== PLAYWRIGHT_RESULT_SENTINEL
     ) {
-      return { ...block, tool: { ...block.tool, result: PLAYWRIGHT_RESULT_SENTINEL } };
+      return { ...block, tool: { ...block.tool, result: browserResultPreview(block.tool.result) } };
     }
     return block;
   });

@@ -95,6 +95,7 @@ vi.mock("@/config/configService", async () => {
     atomicModifyConfig: settingsMocks.atomicModifyConfig,
     getAllMcpServers: vi.fn().mockResolvedValue([]),
     getEnabledMcpServerIds: vi.fn().mockResolvedValue([]),
+    toggleMcpServerEnabled: vi.fn().mockResolvedValue(undefined),
   };
 });
 
@@ -180,6 +181,20 @@ describe("Settings image-understanding enable flow", () => {
       }
       return { success: true, data: {} };
     });
+  });
+
+  it("distinguishes a global Playwright shutdown from native disconnection", async () => {
+    const mcp = await import("@/config/configService");
+    vi.mocked(mcp.getAllMcpServers).mockResolvedValueOnce([
+      { id: "playwright", name: "Playwright", type: "stdio", isBuiltin: true },
+    ]);
+    vi.mocked(mcp.getEnabledMcpServerIds).mockResolvedValueOnce(["playwright"]);
+    renderSettings();
+    const card = (await screen.findByRole("heading", { name: "Playwright" })).parentElement!.parentElement!;
+    fireEvent.click(card.querySelector('[role="switch"]')!);
+    expect(await screen.findByText(i18n.t("settings:toolbox.toasts.playwrightOff"))).toBeInTheDocument();
+    expect(mcp.toggleMcpServerEnabled).toHaveBeenCalledWith("playwright", false, false);
+    expect(screen.queryByText(i18n.t("settings:toolbox.toasts.mcpDisabled"))).toBeNull();
   });
 
   it("ignores the old CLI registry flag in Lab and Tools while keeping official tools", async () => {

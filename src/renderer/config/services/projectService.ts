@@ -1,5 +1,6 @@
 import { nextAgentNetworkExposureRevision } from "../../../shared/config-types";
 import { normalizeProjectMcpSelections } from '../../../shared/mcpSelection';
+import { applyBuiltinBrowserExecutionToolToggle, hasBrowserSelectionConflict, introducesBrowserSelectionConflict } from '../../../shared/browserTools';
 // Project management — CRUD, touch, sort
 import { invoke } from '@tauri-apps/api/core';
 import { join, basename } from '@tauri-apps/api/path';
@@ -207,7 +208,21 @@ export async function updateProject(project: Project): Promise<void> {
     if (change.reconcileMode && change.project?.agentId) await reconcileProjectAgentMode(change.project.agentId, change.reconcileMode);
 }
 
-export function applyProjectPatch(project: Project, updates: Partial<Omit<Project, 'id'>>): Project {
+export type ProjectPatch = Partial<Omit<Project, 'id'>> & {
+    /** Apply the clicked tool to this owner's locked defaults, never to the Session's list. */
+    mcpServerToggle?: { serverId: string; enabled: boolean };
+};
+
+export function applyProjectPatch(project: Project, { mcpServerToggle, ...updates }: ProjectPatch): Project {
+    if (mcpServerToggle && (!updates.mcpEnabledServers || hasBrowserSelectionConflict(project.mcpEnabledServers ?? []))) {
+        updates.mcpEnabledServers = applyBuiltinBrowserExecutionToolToggle(
+            project.mcpEnabledServers ?? [], mcpServerToggle.serverId, mcpServerToggle.enabled, true,
+        );
+    }
+    // Linked Projects mirror the Agent's already validated selection.
+    if (!project.agentId && updates.mcpEnabledServers && introducesBrowserSelectionConflict(project.mcpEnabledServers, updates.mcpEnabledServers)) {
+        throw new Error('Select either playwright or myagents-browser for this workspace.');
+    }
     const next: Project = { ...project, ...updates };
     for (const key of Object.keys(updates) as Array<keyof Omit<Project, 'id'>>) {
         if (updates[key] === undefined) {
@@ -314,7 +329,7 @@ async function writeProjectChange(
  * mode after releasing it, including when Agent identity is established later. */
 export function patchProjectInIntent(
     projectId: string,
-    updates: Partial<Omit<Project, 'id'>>,
+    updates: ProjectPatch,
     options: { notification: ConfigChangeNotification },
 ): Promise<ProjectChange> {
     return writeProjectChange(projectId, project => applyProjectPatch(project, updates), options, 'purpose' in updates);
@@ -322,7 +337,7 @@ export function patchProjectInIntent(
 
 export async function patchProject(
     projectId: string,
-    updates: Partial<Omit<Project, 'id'>>,
+    updates: ProjectPatch,
     options: { notification: ConfigChangeNotification } = { notification: 'immediate' },
 ): Promise<Project | null> {
     const write = () => patchProjectInIntent(projectId, updates, options);

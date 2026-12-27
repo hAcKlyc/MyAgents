@@ -52,6 +52,8 @@ export type TurnAnalyticsSource = 'desktop' | 'floating_ball' | 'cron' | 'im' | 
 export interface MessageSourceMetadata {
     /** Original server-verified restriction for replay. Never accepted from a desktop request. */
     historyScope?: string;
+    /** Opaque Product execution identity for automatic continuations and retries. */
+    browserExecutionRoot?: string;
     /** Correlates a desktop send preview with its server-owned user message. */
     clientRequestId?: string;
     source: SessionSource;

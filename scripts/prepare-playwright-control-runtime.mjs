@@ -1,6 +1,8 @@
 import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { patchPlaywrightControl } from './playwright-control-patches.mjs';
+import { verifyPlaywrightOptions } from './playwright-options.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const playwrightControlRoot = join(
@@ -32,6 +34,8 @@ function walkFiles(root) {
 }
 
 export function validatePlaywrightControlRuntime(root = playwrightControlRoot) {
+  verifyPlaywrightOptions();
+  patchPlaywrightControl(root, join(repoRoot, 'node_modules'), true);
   for (const pkg of PACKAGES) {
     const sourcePackage = JSON.parse(readFileSync(
       join(repoRoot, 'node_modules', ...pkg.source, 'package.json'),
@@ -77,6 +81,7 @@ export function preparePlaywrightControlRuntime(root = playwrightControlRoot) {
     recursive: true,
     force: true,
   });
+  patchPlaywrightControl(root, join(repoRoot, 'node_modules'));
   validatePlaywrightControlRuntime(root);
   return root;
 }

@@ -159,7 +159,7 @@ pub fn stop_all_sidecars(manager: &ManagedSidecarManager, reason: &str) -> Resul
     );
 
     // Close ordinary request admission first, but keep exact generations in
-    // manager authority while the Global Host checkpoints Browser identity.
+    // manager authority while the independent workers drain owned resources.
     let preparation = manager
         .lock()
         .map_err(|error| {
@@ -172,6 +172,7 @@ pub fn stop_all_sidecars(manager: &ManagedSidecarManager, reason: &str) -> Resul
             error
         })?
         .prepare_stop_all();
+    let browser_shutdown = crate::browser_runtime_authority::shutdown();
     preparation.wait();
     checkpoint_global_owned_resources(&preparation.globals);
 
@@ -192,7 +193,7 @@ pub fn stop_all_sidecars(manager: &ManagedSidecarManager, reason: &str) -> Resul
         reason
     );
 
-    Ok(())
+    browser_shutdown
 }
 
 fn checkpoint_global_owned_resources(targets: &[GlobalShutdownTarget]) {

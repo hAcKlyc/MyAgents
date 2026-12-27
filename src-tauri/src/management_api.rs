@@ -32,6 +32,8 @@ use crate::thought;
 use crate::{ulog_error, ulog_info, ulog_warn};
 
 mod binding_evidence;
+mod browser_workers;
+pub(crate) use browser_workers::browser_owner_current;
 mod channel_messaging;
 mod task_notifications;
 use channel_messaging::{channel_context_handler, send_channel_message_handler};
@@ -225,29 +227,14 @@ pub async fn start_management_api() -> Result<u16, String> {
         )
         .route("/api/mcp/startup/cancel", post(mcp_startup_cancel_handler))
         .route("/api/mcp/startup/settle", post(mcp_startup_settle_handler))
+        .route("/api/browser/resource/status", get(browser_resource_status))
         .route(
-            "/api/browser/capability/acquire",
-            post(browser_capability_acquire_handler),
+            "/api/browser/worker/acquire",
+            post(browser_workers::acquire),
         )
         .route(
-            "/api/browser/capability/verify",
-            post(browser_capability_verify_handler),
-        )
-        .route(
-            "/api/browser/session/adopt",
-            post(browser_session_adopt_handler),
-        )
-        .route(
-            "/api/browser/resource/resolve",
-            post(browser_resource_resolve_handler),
-        )
-        .route(
-            "/api/browser/identity/read",
-            post(browser_identity_read_handler),
-        )
-        .route(
-            "/api/browser/identity/checkpoint",
-            post(browser_identity_checkpoint_handler),
+            "/api/browser/worker/release",
+            post(browser_workers::release),
         )
         .route("/api/cron/create", post(create_cron_handler))
         .route("/api/cron/list", get(list_cron_handler))
@@ -423,7 +410,10 @@ pub async fn start_management_api() -> Result<u16, String> {
         // Bridge messages carry base64-encoded media attachments (images/files).
         // Default axum 2MB limit is too small — raise to 50MB for this API.
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
-        .layer(middleware::from_fn(require_internal_cli_request));
+        .layer(middleware::from_fn(require_internal_cli_request))
+        // Only these two routes accept a per-Worker credential. Workers never
+        // receive (or grant access to) the general internal API credential.
+        .merge(browser_workers::identity_routes());
 
     tauri::async_runtime::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -1256,6 +1246,7 @@ async fn mcp_startup_acquire_handler(
     let priority = match req.priority.as_str() {
         "interactive" => crate::mcp_startup_admission::AdmissionPriority::Interactive,
         "background" => crate::mcp_startup_admission::AdmissionPriority::Background,
+        "browser" => crate::mcp_startup_admission::AdmissionPriority::Browser,
         _ => {
             return no_store_json(serde_json::json!({
                 "ok": false,
@@ -1403,331 +1394,6 @@ async fn mcp_startup_settle_handler(
         sidecar_is_live,
     );
     no_store_json(serde_json::json!({ "ok": true, "settled": settled }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserCapabilityAcquireRequest {
-    sidecar_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserSessionAdoptRequest {
-    sidecar_id: String,
-    product_session_id: String,
-}
-
-fn valid_browser_product_session_id(value: &str) -> bool {
-    (1..=99).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && !value.starts_with("pending-")
-}
-
-async fn browser_session_adopt_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserSessionAdoptRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let sidecar_id = req.sidecar_id.trim();
-    let product_session_id = req.product_session_id.trim();
-    if sidecar_id.is_empty() || !valid_browser_product_session_id(product_session_id) {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "A canonical Product Session ID is required",
-        }));
-    }
-    let source_generation = match request_sidecar_generation(&headers) {
-        Ok(generation) => generation,
-        Err(Json(value)) => return no_store_json(value),
-    };
-    if let Err(value) = validate_current_sidecar_request(&headers, sidecar_id) {
-        return no_store_json(value);
-    }
-    let Some(sidecars) = get_sidecar_state() else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "management_unavailable",
-            "error": "Sidecar manager is not initialized",
-        }));
-    };
-    let current_session_id = sidecars.lock().ok().and_then(|manager| {
-        manager.validate_browser_product_session_projection(
-            sidecar_id,
-            source_generation,
-            product_session_id,
-        )
-    });
-    let Some(current_session_id) = current_session_id else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_source_invalid",
-            "error": "The Browser execution identity is not owned by this Session Sidecar",
-        }));
-    };
-    let adopted = crate::browser_runtime_authority::project_browser_product_session(
-        sidecar_id,
-        source_generation,
-        &current_session_id,
-        product_session_id,
-    );
-    no_store_json(serde_json::json!({ "ok": adopted, "adopted": adopted }))
-}
-
-async fn browser_capability_acquire_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserCapabilityAcquireRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let sidecar_id = req.sidecar_id.trim();
-    if sidecar_id.is_empty() {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "sidecarId is required",
-        }));
-    }
-    let source_generation = match request_sidecar_generation(&headers) {
-        Ok(generation) => generation,
-        Err(Json(value)) => return no_store_json(value),
-    };
-    if let Err(value) = validate_current_sidecar_request(&headers, sidecar_id) {
-        return no_store_json(value);
-    }
-
-    let Some(sidecars) = get_sidecar_state() else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "management_unavailable",
-            "error": "Sidecar manager is not initialized",
-        }));
-    };
-    let resolved = sidecars
-        .lock()
-        .map_err(|error| error.to_string())
-        .ok()
-        .and_then(|mut manager| {
-            let source =
-                manager.resolve_browser_capability_source(sidecar_id, source_generation)?;
-            let host = manager.global_process_binding()?;
-            Some((source, host))
-        });
-    let Some((source, host_binding)) = resolved else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_source_invalid",
-            "error": "The requesting Session Sidecar no longer owns a browser capability source",
-        }));
-    };
-    let (host_port, host_generation) = host_binding;
-
-    let token = crate::browser_runtime_authority::issue_browser_capability(
-        crate::browser_runtime_authority::BrowserCapabilityBinding {
-            product_session_id: source.product_session_id,
-            workspace_path: source.workspace_path.to_string_lossy().into_owned(),
-            source_sidecar_id: sidecar_id.to_string(),
-            source_generation,
-            host_generation,
-        },
-    );
-    no_store_json(serde_json::json!({
-        "ok": true,
-        "url": format!("http://127.0.0.1:{host_port}/mcp/playwright"),
-        "token": token,
-        "hostGeneration": host_generation,
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserCapabilityVerifyRequest {
-    sidecar_id: String,
-    token: String,
-}
-
-fn verify_global_browser_capability(
-    headers: &HeaderMap,
-    sidecar_id: &str,
-    token: &str,
-) -> Result<crate::browser_runtime_authority::BrowserCapabilityBinding, serde_json::Value> {
-    if sidecar_id != crate::sidecar::GLOBAL_SIDECAR_ID || token.is_empty() {
-        return Err(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "Current Global Sidecar identity and token are required",
-        }));
-    }
-    let host_generation = request_sidecar_generation(headers).map_err(|Json(value)| value)?;
-    validate_current_sidecar_request(headers, sidecar_id)?;
-    let Some(sidecars) = get_sidecar_state() else {
-        return Err(serde_json::json!({
-            "ok": false,
-            "code": "management_unavailable",
-            "error": "Sidecar manager is not initialized",
-        }));
-    };
-    crate::browser_runtime_authority::verify_browser_capability(
-        token,
-        host_generation,
-        |source_sidecar_id, source_generation| {
-            sidecars
-                .lock()
-                .ok()
-                .and_then(|manager| {
-                    manager.resolve_browser_capability_source(source_sidecar_id, source_generation)
-                })
-                .map(|source| {
-                    (
-                        source.product_session_id,
-                        source.workspace_path.to_string_lossy().into_owned(),
-                    )
-                })
-        },
-    )
-    .ok_or_else(|| {
-        serde_json::json!({
-            "ok": false,
-            "code": "browser_capability_invalid",
-            "error": "Browser capability is expired or no longer current",
-        })
-    })
-}
-
-async fn browser_capability_verify_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserCapabilityVerifyRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let sidecar_id = req.sidecar_id.trim();
-    let token = req.token.trim();
-    let binding = match verify_global_browser_capability(&headers, sidecar_id, token) {
-        Ok(binding) => binding,
-        Err(value) => return no_store_json(value),
-    };
-
-    no_store_json(serde_json::json!({
-        "ok": true,
-        "productSessionId": binding.product_session_id,
-        "workspacePath": binding.workspace_path,
-        "hostGeneration": binding.host_generation,
-    }))
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserIdentityReadRequest {
-    sidecar_id: String,
-}
-
-fn validate_global_browser_owner(
-    headers: &HeaderMap,
-    sidecar_id: &str,
-) -> Result<(), serde_json::Value> {
-    if sidecar_id.trim() != crate::sidecar::GLOBAL_SIDECAR_ID {
-        return Err(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "Current Global Sidecar identity is required",
-        }));
-    }
-    validate_current_sidecar_request(headers, sidecar_id)
-}
-
-async fn browser_resource_resolve_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserIdentityReadRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    if let Err(value) = validate_global_browser_owner(&headers, req.sidecar_id.trim()) {
-        return no_store_json(value);
-    }
-    match crate::browser_resource::resolve_browser_resource() {
-        Ok(resolution) => no_store_json(serde_json::json!({
-            "ok": true,
-            "executablePath": resolution.executable_path,
-            "revision": resolution.revision,
-        })),
-        Err(status) => no_store_json(serde_json::json!({
-            "ok": false,
-            "code": status.error_code.clone().unwrap_or_else(|| {
-                if status.state == "never_installed" {
-                    "BROWSER_RESOURCE_NOT_INSTALLED".to_string()
-                } else if status.state == "unsupported" {
-                    "BROWSER_RESOURCE_UNSUPPORTED".to_string()
-                } else {
-                    "BROWSER_RESOURCE_NOT_READY".to_string()
-                }
-            }),
-            "error": "Browser resources are not ready",
-            "state": status.state,
-            "retryAfterMs": 250,
-        })),
-    }
-}
-
-async fn browser_identity_read_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserIdentityReadRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    if let Err(value) = validate_global_browser_owner(&headers, req.sidecar_id.trim()) {
-        return no_store_json(value);
-    }
-    match crate::browser_identity_store::read_identity() {
-        Ok(snapshot) => no_store_json(serde_json::json!({
-            "ok": true,
-            "revision": snapshot.revision,
-            "state": snapshot.state,
-            "recovery": snapshot.recovery,
-        })),
-        Err(error) => no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_identity_unavailable",
-            "error": error,
-        })),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserIdentityCheckpointRequest {
-    sidecar_id: String,
-    product_session_id: String,
-    base_revision: u64,
-    base_state: serde_json::Value,
-    observed_base_state: serde_json::Value,
-    state: serde_json::Value,
-}
-
-async fn browser_identity_checkpoint_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserIdentityCheckpointRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    if let Err(value) = validate_global_browser_owner(&headers, req.sidecar_id.trim()) {
-        return no_store_json(value);
-    }
-    if req.product_session_id.trim().is_empty() {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "productSessionId is required",
-        }));
-    }
-    match crate::browser_identity_store::checkpoint_identity(
-        req.base_revision,
-        &req.base_state,
-        &req.observed_base_state,
-        &req.state,
-    ) {
-        Ok(checkpoint) => no_store_json(serde_json::json!({
-            "ok": true,
-            "revision": checkpoint.revision,
-            "state": checkpoint.state,
-            "conflictCount": checkpoint.conflict_count,
-        })),
-        Err(error) => no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_identity_checkpoint_failed",
-            "error": error,
-        })),
-    }
 }
 
 async fn grok_bearer_handler(
@@ -3450,6 +3116,15 @@ async fn uninstall_plugin_handler(
     match bridge::uninstall_openclaw_plugin(&req.plugin_id).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+// Read the same installation state as the desktop. Enabling a tool must
+// never start an install, acquire a browser, or expose its executable path.
+async fn browser_resource_status() -> Json<serde_json::Value> {
+    match crate::browser_resource::cmd_browser_resource_status().await {
+        Ok(status) => Json(serde_json::json!({ "ok": true, "status": status })),
+        Err(_) => Json(serde_json::json!({ "ok": false })),
     }
 }
 

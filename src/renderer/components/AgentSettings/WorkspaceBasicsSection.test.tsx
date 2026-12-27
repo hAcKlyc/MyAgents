@@ -20,7 +20,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({
-  config: {  },
+  config: { mcpEnabledServers: ['test-tool', 'playwright'], mcpServers: [{ id: 'test-tool', name: 'Test Tool', type: 'stdio', isBuiltin: false }] },
   providers: mocks.providers,
   apiKeys: { 'test-provider': 'test-only-placeholder' },
   providerVerifyStatus: {},
@@ -28,10 +28,6 @@ vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({
   patchProject: vi.fn(),
   refreshConfig: mocks.refresh,
 }) }));
-vi.mock('@/config/configService', () => ({
-  getAllMcpServers: async () => [{ id: 'test-tool', name: 'Test Tool', type: 'stdio', isBuiltin: false }],
-  getEnabledMcpServerIds: async () => ['test-tool'],
-}));
 vi.mock('@/config/services/agentConfigService', () => ({
   patchAgentConfig: mocks.patchAgent, patchAgentProjectConfig: mocks.patch,
 }));
@@ -206,6 +202,21 @@ describe('Workspace basics menus', () => {
     await waitFor(() => expect(mocks.patchAgent).toHaveBeenLastCalledWith(managedAgent.id, {
       runtimeConfigPatch: { preference: managedAgent.runtimePreference, fields: { model: undefined }, modelCatalog: mocks.managedCodexRuntimeModels },
     }));
+  });
+
+  it('keeps a globally disabled browser removable without silently editing either default', async () => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={project} agent={{
+      ...agent, mcpEnabledServers: ['playwright', 'myagents-browser', 'test-tool'],
+    }} />);
+    await user.click(screen.getByRole('button', { name: '浏览器选择冲突' }));
+    expect(await screen.findByText(/同时选中了两个浏览器/)).toBeInTheDocument();
+    expect(mocks.patch).not.toHaveBeenCalled();
+    const disabled = screen.getByRole('checkbox', { name: /全局未开启/ });
+    expect(disabled).toBeChecked();
+    await user.click(disabled);
+    const patch = { mcpEnabledServers: ['playwright', 'test-tool'] };
+    expect(mocks.patch).toHaveBeenCalledExactlyOnceWith(agent.id, patch, project.id, patch);
   });
 
   it('uses the managed Agent tool selection when the old Project mirror still has tools', async () => {

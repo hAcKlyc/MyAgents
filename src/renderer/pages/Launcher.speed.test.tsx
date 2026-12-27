@@ -8,7 +8,8 @@ const mocks = vi.hoisted(() => ({
   input: undefined as ComponentProps<typeof BrandSection> | undefined,
   patch: vi.fn(), warning: vi.fn(), info: vi.fn(), error: vi.fn(), success: vi.fn(), create: vi.fn(),
   workspace: { id: 'project', path: '/workspace', agentId: 'agent' },
-  agent: { id: 'agent', runtime: 'codex', runtimeConfig: { model: 'sol', codexServiceTier: 'priority' } },
+  agent: { id: 'agent', runtime: 'codex', runtimeConfig: { model: 'sol', codexServiceTier: 'priority' }, mcpEnabledServers: [] as string[] },
+  globalMcp: [] as string[],
 }));
 vi.mock('@/components/launcher', () => ({
   BrandSection: (props: ComponentProps<typeof BrandSection>) => { mocks.input = props; return null; },
@@ -17,7 +18,7 @@ vi.mock('@/hooks/useConfig', () => {
   // Keep the original disk projection even after a successful write.
   const value = {
     projects: [mocks.workspace], providers: [], apiKeys: {}, providerVerifyStatus: {},
-    config: { agents: [mocks.agent], defaultPermissionMode: 'auto' },
+    config: { agents: [mocks.agent], defaultPermissionMode: 'auto', mcpEnabledServers: mocks.globalMcp },
     updateConfig: vi.fn().mockResolvedValue(undefined), patchProject: vi.fn(), touchProject: vi.fn().mockResolvedValue(undefined),
   };
   return { useConfig: () => value };
@@ -35,6 +36,25 @@ vi.mock('@/config/configService', () => ({
   getAllMcpServers: async () => [], getEnabledMcpServerIds: async () => [],
   isImageUnderstandingSelectionAvailable: () => false, resolveProvider: () => undefined,
 }));
+
+it.each(['myagents-browser', 'playwright'])('keeps a browser conflict at Session birth with only %s enabled globally', async id => {
+  const launch = vi.fn().mockResolvedValue(true);
+  mocks.agent.runtime = 'builtin';
+  mocks.agent.mcpEnabledServers = ['myagents-browser', 'custom-off', 'playwright', 'custom-on'];
+  mocks.globalMcp.push(id, 'custom-on');
+  try {
+    render(<Launcher selectedWorkspacePath="/workspace" isActive={false} onLaunchProject={launch}
+      onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+    await act(async () => { await mocks.input?.onSend('now'); });
+    expect(launch).toHaveBeenCalledWith(mocks.workspace, expect.objectContaining({
+      mcpEnabledServers: ['myagents-browser', 'playwright', 'custom-on'],
+    }), expect.anything());
+  } finally {
+    mocks.agent.runtime = 'codex';
+    mocks.agent.mcpEnabledServers = [];
+    mocks.globalMcp.length = 0;
+  }
+});
 
 it('distinguishes automatic workspace resolution from editing a launcher before restore', () => {
   const interaction = vi.fn();

@@ -1,3 +1,4 @@
+import { hasBrowserSelectionConflict } from '../../shared/browserTools';
 import { getSessionEngine } from '../session-engine';
 import { getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { peerProfileFromSession, resolvePeerProfileBirth, type PeerProfile } from '../utils/peer-profile';
@@ -124,6 +125,7 @@ async function handlePeerConfig(path: string, body: PeerConfigBody): Promise<Res
       if (value === undefined) continue;
       if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || !allowed[key].includes(id))) return json({ success: false, error: 'Selected tool is unavailable' }, 409);
       if (key !== 'enabledOfficialToolIds' && !manage) return json({ success: false, error: 'This Runtime manages MCP and plugins in its CLI configuration' }, 409);
+      if (key === 'mcpEnabledServers' && hasBrowserSelectionConflict(value) && !hasBrowserSelectionConflict(config.mcpEnabledServers ?? [])) return json({ success: false, error: 'Select only one browser' }, 409);
       patch[key] = [...new Set(value)];
     }
     next = { ...next, ...patch, enabledOfficialToolIds: normalizeOfficialToolIds(patch.enabledOfficialToolIds ?? config.enabledOfficialToolIds) };
@@ -188,6 +190,7 @@ export async function handleTeamSessionConfigRoute(path: string, request: Reques
       const allowed = key === 'mcpEnabledServers' ? getAllMcpServers(context.config).map(s => s.id)
         : key === 'enabledPluginIds' ? listInstalledPlugins().map(p => p.id) : OFFICIAL_TOOLS.map(t => t.id);
       if (value.some(id => !allowed.includes(id) && !(metadata[key] ?? []).includes(id as never))) return json({ success: false, error: 'Selected tool is unavailable' }, 409);
+      if (key === 'mcpEnabledServers' && hasBrowserSelectionConflict(value) && !hasBrowserSelectionConflict(metadata.mcpEnabledServers ?? [])) return json({ success: false, error: 'Select only one browser' }, 409);
       if (key === 'enabledOfficialToolIds') patch[key] = normalizeOfficialToolIds(value);
       else patch[key] = [...new Set(value)];
     }
@@ -200,7 +203,7 @@ export async function handleTeamSessionConfigRoute(path: string, request: Reques
     try {
       if (engine.getCurrentSessionContext().sessionId !== metadata.id) throw new Error('Session binding changed after saving');
       const results = [];
-      if (patch.mcpEnabledServers) results.push(await engine.updateMcpServers(resolveWorkspaceConfig(updated.agentDir, updated).mcpServers));
+      if (patch.mcpEnabledServers) results.push(await engine.updateMcpServers(resolveWorkspaceConfig(updated.agentDir, updated).mcpServers, patch.mcpEnabledServers));
       if (patch.enabledPluginIds) results.push(await engine.updateEnabledPluginIds(patch.enabledPluginIds));
       if (patch.enabledOfficialToolIds) results.push(await engine.updateOfficialToolIds(patch.enabledOfficialToolIds));
       const failed = results.find(result => !result.success);

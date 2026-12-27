@@ -4,6 +4,7 @@ import type { AppConfig, Project } from '../types';
 import { agentImSyncOffer, observeAgentImDefaults } from '../agentImSyncChanges';
 import { DEFAULT_MEMORY_AUTO_UPDATE_CONFIG } from '../../../shared/types/im';
 import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspaceIdentity';
+import { persistInputOptionChange } from '../../api/persistInputOption';
 
 const state = vi.hoisted(() => ({
   config: undefined as unknown as AppConfig,
@@ -135,6 +136,57 @@ describe('Agent/Project configuration intent ownership', () => {
     state.concurrentAgentName = undefined;
     state.events = [];
     invokeMock.mockClear();
+  });
+
+  it.each([
+    { defaults: ['playwright', 'new-default'], enabled: true, expected: ['playwright', 'new-default', 'files'] },
+    { defaults: ['myagents-browser', 'files'], enabled: false, expected: ['myagents-browser'] },
+    { defaults: ['playwright', 'myagents-browser'], enabled: true, expected: ['playwright', 'myagents-browser', 'files'] },
+    { defaults: ['playwright', 'myagents-browser'], enabled: true, expected: ['playwright', 'myagents-browser', 'files'], single: true },
+  ])('preserves conflicts on either side of a tool click with locked defaults $defaults', async ({ defaults, enabled, expected, single = false }) => {
+    const files = { id: 'files', name: 'Files', type: 'stdio' as const, isBuiltin: false };
+    const pair = ['playwright', 'myagents-browser'];
+    const selected = [...(single ? ['playwright'] : pair), 'session-only', ...(enabled ? ['files'] : [])];
+    state.config.mcpServers = [files];
+    state.config.mcpEnabledServers = ['playwright', 'files'];
+    state.config.agents![0].mcpEnabledServers = pair;
+    state.project.mcpEnabledServers = pair;
+    const patchSnapshot = vi.fn(async () => {
+      // Defaults may have been repaired while the Session snapshot was saving.
+      state.config.agents![0].mcpEnabledServers = defaults;
+    });
+    const pushMcpToSidecar = vi.fn();
+    const result = await persistInputOptionChange({
+      workspaceId: state.project.id, agentId: 'agent-1', isExternalRuntime: false,
+      fields: { mcpEnabledServers: selected, mcpServerToggle: { serverId: 'files', enabled } },
+      snapshotWriteMode: 'required', patchSnapshot, patchProject: vi.fn(), patchAgentConfig, patchAgentProjectConfig,
+      getAllMcpServers: async () => [files, { ...files, id: 'playwright' }],
+      getGlobalMcpEnabled: async () => state.config.mcpEnabledServers!, pushMcpToSidecar,
+    });
+    expect(result.errors).toEqual([]);
+    expect(patchSnapshot).toHaveBeenCalledWith({ mcpEnabledServers: selected });
+    expect(pushMcpToSidecar).toHaveBeenCalledWith(single ? [files, { ...files, id: 'playwright' }] : enabled ? [files] : []);
+    const saved = state.config.agents![0];
+    expect(saved.mcpEnabledServers).toEqual(expected);
+    expect(state.project.mcpEnabledServers).toEqual(expected);
+    expect(state.project).not.toHaveProperty('mcpServerToggle');
+    const live = JSON.parse(saved.mcpServersJson ?? '[]') as { id: string }[];
+    expect(live.map(server => server.id).sort()).toEqual(
+      defaults.includes('myagents-browser') ? (enabled ? ['files'] : []) : ['files', 'playwright'],
+    );
+  });
+
+  it('accepts edits to a paused Agent but rejects restoring its pair after repair', async () => {
+    const pair = ['myagents-browser', 'playwright'];
+    state.config.agents![0].mcpEnabledServers = pair;
+    state.config.mcpEnabledServers = ['playwright'];
+    await patchAgentConfig('agent-1', { mcpEnabledServers: [...pair, 'custom'] });
+    expect(state.config.agents![0].mcpServersJson).toBeUndefined();
+    await patchAgentConfig('agent-1', { mcpEnabledServers: ['playwright'] });
+    await expect(patchAgentProjectConfig('agent-1', { mcpEnabledServers: pair }, 'project-1', { mcpEnabledServers: pair }))
+      .rejects.toThrow('Select either');
+    expect(state.config.agents![0].mcpEnabledServers).toEqual(['playwright']);
+    expect(state.project.mcpEnabledServers).toEqual(['playwright']);
   });
 
   it('uses the persisted primary to classify a click before the Renderer receives its new role', async () => {

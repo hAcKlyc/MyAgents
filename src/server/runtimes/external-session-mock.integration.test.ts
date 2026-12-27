@@ -433,6 +433,7 @@ class FakeRuntime implements AgentRuntime {
           kind: 'root_turn_admitted',
           runtimeTurnId: `fake-turn-${this.nextTurnNumber++}`,
           clientUserMessageId: this.activeRootOperation.clientUserMessageId,
+          clientOperationId: this.activeRootOperation.clientOperationId,
         });
         this.playTurn('__recovered_active_turn__');
       }
@@ -753,6 +754,7 @@ class FakeRuntime implements AgentRuntime {
     this.emit({
       kind: 'root_turn_admitted',
       runtimeTurnId: `fake-turn-${this.nextTurnNumber++}`,
+      ...(this.activeRootOperation ? { clientOperationId: this.activeRootOperation.clientOperationId } : {}),
       clientUserMessageId,
     });
   }
@@ -3372,6 +3374,37 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it('keeps both product browser payloads out of live updates while preserving other tool results', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'ready' }], {
+      runtimeType: 'codex', runtimeSource: 'managed-provider', managedCodexReady: true,
+    });
+    const workspacePath = join(harness.home, 'workspace');
+    writeFileSync(join(harness.home, '.myagents', 'projects.json'), JSON.stringify([{id: 'p', path: workspacePath, agentId: 'a'}]));
+    writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({agents: [{id: 'a', path: workspacePath}]}));
+    await harness.externalSession.restoreExternalSessionState('browser-result', workspacePath, {type:'desktop'});
+    const sent = await harness.engine.sendDesktopMessage(
+      desktopRequest('browser-result', workspacePath, 'open'),
+    );
+    await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
+    for (const id of ['myagents-browser','playwright','custom']) {
+      const toolUseId = 'tool-' + id;
+      harness.runtime.emitForTest({ kind: 'tool_use_start', toolName: `mcp__${id}__browser_snapshot`, toolUseId });
+      harness.runtime.emitForTest({ kind: 'tool_use_stop', toolUseId });
+      broadcastEvents.length = 0;
+      harness.runtime.emitForTest({ kind: 'tool_result_update', toolUseId, content: 'private-preview' });
+      harness.runtime.emitForTest({ kind: 'tool_result_delta', toolUseId, delta: 'private-data' });
+      harness.runtime.emitForTest({ kind: 'tool_result', toolUseId, content: 'private-result' });
+      await waitFor(() => broadcastEvents.some(row => row.event === 'chat:tool-result-complete'), 'result');
+      const wire = JSON.stringify(broadcastEvents);
+      if (id === 'custom') expect(wire).toContain('private-result');
+      else {
+        expect(wire).toContain('[playwright_result_stripped]');
+        expect(wire).not.toContain('private-');
+      }
+    }
+  });
+
   it('broadcasts attachment updates only when a top-level placeholder owns them', async () => {
     const harness = await createHarness([
       { kind: 'success', text: 'ready for attachment routing' },
@@ -3817,7 +3850,7 @@ describe('external SessionEngine with fake runtime', () => {
         mcpEnabledServers: ['playwright'],
         agents: [
           {
-            id: 'agent-mcp-retry',
+            id: 'agent-mcp-retry', name: 'Browser test', enabled: true,
             path: workspacePath,
             mcpEnabledServers: ['playwright'],
           },
@@ -9181,6 +9214,54 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it('keeps the unresolved browser root through Codex Retry and leaves a fresh identical request independent', async () => {
+    const harness = await createHarness([
+      { kind: 'success', text: 'before' },
+      { kind: 'success', text: 'original answer' },
+      { kind: 'success', text: 'retry answer' },
+      { kind: 'success', text: 'independent answer' },
+    ], { conversationBranching: true });
+    const { BrowserEffects } = await import('../browser-host/execution');
+    const sessionId = 'codex-browser-root-retry';
+    const workspacePath = join(harness.home, 'workspace');
+    const executions: ReturnType<typeof harness.engine.getBrowserExecution>[] = [];
+    harness.runtime.onPlaying = () => executions.push(harness.engine.getBrowserExecution());
+    const send = async (text: string) => {
+      const sent = await harness.engine.sendDesktopMessage(desktopRequest(sessionId, workspacePath, text));
+      await expect(sent.dispatchAcceptance).resolves.toEqual({ accepted: true });
+      expect(await harness.engine.waitIdle(2_000, 10)).toBe(true);
+    };
+    await send('before');
+    await send('submit');
+    const target = (await harness.sessionStore.getSessionData(sessionId))!.messages[2]!;
+    const original = executions[1]!;
+    expect(original.root).toMatch(/^[0-9a-f]{64}$/);
+    expect(await harness.sessionStore.getActiveSessionTranscript(sessionId)!.writer.flush()).toBe(true);
+    expect(await harness.sessionStore.updateBrowserExecutionMarker(sessionId, original.root, true)).toBe(true);
+    const retry = await harness.engine.retryUserMessage(target.id);
+    expect(retry, retry.error).toMatchObject({ success: true, retryQueued: true });
+    await waitFor(() => executions.length === 3, 'browser retry dispatch');
+    expect(await harness.engine.waitIdle(2_000, 10)).toBe(true);
+    expect(executions[2]?.turnId).not.toBe(original.turnId);
+    expect(executions[2]?.root).toBe(original.root);
+    const retryTarget = (await harness.sessionStore.getSessionData(sessionId))!.messages[2]!;
+    expect(retryTarget.metadata?.browserExecutionRoot).toBe(original.root);
+    const rewound = await harness.engine.rewindToUserMessage(retryTarget.id);
+    expect(rewound).toMatchObject({ success: true, retryBrowserRoot: original.root });
+    await send('submit');
+    const fresh = executions[3]!;
+    expect(fresh.root).not.toBe(original.root);
+    const effects = new BrowserEffects(harness.sessionStore.updateBrowserExecutionMarker);
+    try {
+      expect(await effects.begin({ sessionId, workspacePath, ...executions[2]! })).toBeNull();
+      const admitted = await effects.begin({ sessionId, workspacePath, ...fresh });
+      expect(admitted).not.toBeNull();
+      admitted!(false);
+    } finally {
+      effects.dispose();
+    }
+  });
+
   it('rewinds a Codex conversation and prewarms the replacement native thread', async () => {
     const harness = await createHarness(
       [
@@ -9554,6 +9635,33 @@ describe('external SessionEngine with fake runtime', () => {
     ).toEqual(forked?.messages);
   });
 
+  it.each(['dsh', 'codex'] as const)('drops revoked cached Playwright before a resident %s dispatch without a Tab', async runtimeType => {
+    const harness = await createHarness([{ kind: 'success', text: 'answer' }], {
+      runtimeType, ...(runtimeType === 'codex' ? { runtimeSource: 'managed-provider' as const, managedCodexReady: true } : {}),
+      config: { mcpEnabledServers: ['playwright'] },
+    });
+    const sessionId = 'browser-revoke-' + runtimeType;
+    const workspacePath = join(harness.home, 'workspace');
+    const scenario = {type:'desktop' as const};
+    if (runtimeType === 'dsh') await restorePersistedDshSession(harness, sessionId, workspacePath);
+    const { setProductExtensionSessionMcpServers } = await import('./external-session/extensions');
+    const { getAllMcpServers } = await import('../utils/admin-config');
+    setProductExtensionSessionMcpServers(getAllMcpServers().filter(server => server.id === 'playwright'));
+    const start = vi.spyOn(harness.runtime, 'startSession');
+    const ids = () => start.mock.calls.map(([args]) =>
+      (args.dshExtensions?.mcpServers ?? args.managedCodexExtensions?.mcpServers ?? []).map(server => server.id));
+    await harness.externalSession.prewarmExternalSession({ sessionId, workspacePath, scenario });
+    expect(ids()[0]).toContain('playwright');
+    writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({ mcpEnabledServers: [] }));
+    const run = await runInjectedTurn(harness, { sessionId, workspacePath, scenario, prompt: 'continue',
+      timeoutMs: 2_000, pollMs: 10 });
+    expect(run, run.error).toMatchObject({success:true});
+    expect(harness.runtime.sentMessages).toEqual(['continue']);
+    expect(ids()).toHaveLength(2);
+    expect(ids()[1]).not.toContain('playwright');
+    expect(start.mock.calls[1][0].mcpServers?.some(server => server.id === 'playwright')).not.toBe(true);
+  });
+
   it('queues DSH Agent and MCP sync until the Product Session owner is bound', async () => {
     const harness = await createHarness([], { runtimeType: 'dsh' });
 
@@ -9768,10 +9876,14 @@ describe('external SessionEngine with fake runtime', () => {
     const sessionId = 'session-dsh-active-takeover';
     const scope = 'peer:' + 'f'.repeat(64);
     const observed = new Map<string, string[]>();
+    const { browserRoot } = await import('../browser-host/execution');
+    const originalRoot = browserRoot('first-queue', { kind: 'goal', id: 'goal-before-restart' });
+    const executions = new Map<string, ReturnType<typeof harness.engine.getBrowserExecution>>();
     harness.runtime.onPlaying = message => {
       observed.set(message, harness.engine.getHistoryRestrictions());
     };
     harness.runtime.onCompleting = message => {
+      executions.set(message, harness.engine.getBrowserExecution());
       if (message === '__recovered_active_turn__') observed.set('resumed', harness.engine.getHistoryRestrictions());
     };
     const workspacePath = join(harness.home, 'workspace');
@@ -9792,7 +9904,9 @@ describe('external SessionEngine with fake runtime', () => {
           id: 'user-before-restart',
           role: 'user',
           content: 'work that survived the Host restart',
-          turnId:'recovered-turn', metadata:{source:'desktop',historyScope:scope},
+          turnId:'recovered-turn', metadata:{source:'desktop',historyScope:scope, browserExecutionRoot: originalRoot},
+          runtimeOperationAnchor: { runtime: 'dsh', runtimeSessionId: 'runtime-dsh-active-takeover',
+            clientOperationId: 'operation-before-restart' },
           timestamp: '2026-08-30T00:00:00.000Z',
         },
         {
@@ -9841,6 +9955,12 @@ describe('external SessionEngine with fake runtime', () => {
     ]);
     expect(observed.get('__recovered_active_turn__')).toEqual(['deny']);
     expect(observed.get('resumed')).toEqual([scope, 'deny']);
+    expect(executions.get('__recovered_active_turn__')).toEqual({
+      turnId: 'dsh:operation-before-restart', root: originalRoot,
+    });
+    expect(executions.get('run only after recovered work')?.root).toMatch(/^[0-9a-f]{64}$/);
+    expect(executions.get('run only after recovered work')?.root).not.toBe(originalRoot);
+    expect(harness.engine.getBrowserExecution()).toBeNull();
     expect(observed.get('run only after recovered work')).toEqual([]);
     expect((await harness.sessionStore.getSessionData(sessionId))?.messages).toEqual([
       expect.objectContaining({ id: 'user-before-restart', role: 'user' }),
@@ -9851,6 +9971,7 @@ describe('external SessionEngine with fake runtime', () => {
         runtimeTurnAnchor: {
           turnId: 'fake-turn-1',
           rootUserMessageId: 'user-before-restart',
+          clientOperationId: 'operation-before-restart',
         },
       }),
       expect.objectContaining({
@@ -10137,6 +10258,58 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it('settles DSH browser effects only on the native receipt and keeps an unresolved Goal fenced across continuations', async () => {
+    const harness = await createHarness([{kind:'silent'}, {kind:'silent'}, {kind:'silent'}], {runtimeType:'dsh'});
+    const { BrowserEffects, browserRoot } = await import('../browser-host/execution');
+    const sessionId = 'dsh-browser-goal';
+    const workspacePath = join(harness.home, 'workspace');
+    await restorePersistedDshSession(harness, sessionId, workspacePath);
+    const marker = vi.fn(harness.sessionStore.updateBrowserExecutionMarker);
+    const effects = new BrowserEffects(marker);
+    const turnOwner = { kind: 'goal' as const, id: 'submit-once' };
+    const root = browserRoot('original', turnOwner);
+    const seen = new Set<string>();
+    try {
+      for (const [i, phase] of ['received', 'missing', 'continued'].entries()) {
+        const turn = runInjectedTurn(harness, { prompt: phase, sessionId, workspacePath,
+          turnOwner, scenario: { type: 'desktop' }, timeoutMs: 2_000, pollMs: 10 });
+        await waitFor(() => harness.runtime.sentMessages.length === i + 1, phase);
+        const operation = harness.engine.getBrowserExecution()!;
+        expect(operation.root).toBe(root);
+        expect(seen.has(operation.turnId)).toBe(false);
+        seen.add(operation.turnId);
+        const execution = { sessionId, workspacePath, ...operation };
+        const finish = await effects.begin(execution);
+        if (phase === 'continued') {
+          expect(finish).toBeNull();
+        } else {
+          expect(finish).not.toBeNull();
+          const toolUseId = 'button-' + i;
+          effects.expect(execution, 'browser_click');
+          finish!(false);
+          if (phase === 'received') {
+            harness.runtime.emitForTest({ kind: 'tool_use_start', toolUseId,
+              toolName: 'mcp__myagents-browser__browser_click', input: { ref: 'button' } });
+            harness.runtime.emitForTest({ kind: 'tool_use_stop', toolUseId });
+            harness.runtime.emitForTest({ kind: 'tool_result', toolUseId, content: 'ok' });
+          }
+        }
+        harness.runtime.emitForTest({ kind: 'text_delta', text: 'done' });
+        harness.runtime.emitForTest({ kind: 'text_stop' });
+        harness.runtime.emitForTest({ kind: 'turn_complete', status: 'success', result: 'done' });
+        expect(await turn).toMatchObject({ success: true });
+        expect(await harness.engine.waitIdle(2_000, 10)).toBe(true);
+        if (phase === 'received') {
+          expect(marker).toHaveBeenLastCalledWith(sessionId, root, false);
+          await marker.mock.results.at(-1)!.value;
+        }
+      }
+      expect(marker.mock.calls.map(call => call[2])).toEqual([true, false, true, true]);
+    } finally {
+      effects.dispose();
+    }
+  });
+
   it('replays a journaled Product user with the same DSH operation id before later work', async () => {
     const harness = await createHarness(
       [
@@ -10163,8 +10336,22 @@ describe('external SessionEngine with fake runtime', () => {
     );
     const transcript =
       await harness.sessionStore.loadSessionTranscript(sessionId);
+    const { browserRoot } = await import('../browser-host/execution');
+    const observed = new Map<string, ReturnType<typeof harness.engine.getBrowserExecution>>();
+    harness.runtime.onPlaying = message => {
+      observed.set(message, harness.engine.getBrowserExecution());
+      if (message !== 'persisted before native admission') return;
+      const active = vi.spyOn(harness.runtime, 'getActiveRootOperation');
+      active.mockReturnValueOnce(null);
+      observed.set('pending-only', harness.engine.getBrowserExecution());
+      active.mockReturnValueOnce({clientOperationId:'different-operation', clientUserMessageId:'user-before-native-admission'});
+      observed.set('conflict', harness.engine.getBrowserExecution());
+      active.mockRestore();
+    };
     const journaledUser = {
       id: 'user-before-native-admission',
+      runtimeOperationAnchor: { runtime: 'dsh' as const, runtimeSessionId,
+        clientOperationId: 'operation-before-native-admission' },
       role: 'user' as const,
       content: 'persisted before native admission',
       timestamp: '2026-08-30T00:00:00.000Z',
@@ -10204,6 +10391,13 @@ describe('external SessionEngine with fake runtime', () => {
     ).resolves.toMatchObject({ success: true });
     await expect(harness.engine.waitIdle(2_000, 10)).resolves.toBe(true);
 
+    const execution = { turnId: 'dsh:operation-before-native-admission',
+      root: browserRoot('operation-before-native-admission') };
+    expect(observed.get('persisted before native admission')).toEqual(execution);
+    expect(observed.get('pending-only')).toEqual(execution);
+    expect(observed.get('conflict')).toBeNull();
+    expect(observed.get('later work must wait')?.root).toMatch(/^[0-9a-f]{64}$/);
+    expect(observed.get('later work must wait')?.root).not.toBe(execution.root);
     expect(harness.runtime.sentMessages).toEqual([
       'persisted before native admission',
       'later work must wait',
@@ -12178,7 +12372,7 @@ describe('external SessionEngine with fake runtime', () => {
     mkdirSync(workspacePath, { recursive: true });
     writeFileSync(join(harness.home, '.myagents', 'config.json'), JSON.stringify({
       mcpEnabledServers: ['playwright'],
-      agents: [{ id: 'agy-mcp-agent', path: workspacePath, mcpEnabledServers: ['playwright'] }],
+      agents: [{ id: 'agy-mcp-agent', name: 'ACP test', enabled: true, path: workspacePath, mcpEnabledServers: ['playwright'] }],
     }));
     writeFileSync(join(harness.home, '.myagents', 'projects.json'), JSON.stringify([
       { id: 'agy-mcp-project', path: workspacePath, agentId: 'agy-mcp-agent', mcpEnabledServers: ['playwright'] },

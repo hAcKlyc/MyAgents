@@ -7,6 +7,12 @@
 - 平台操作步骤：[macOS 构建与发布](../guides/build_and_release_guide.md)、[Windows 构建](../guides/windows_build_guide.md)、[Ubuntu 构建](../guides/linux_build_guide.md)
 - 专属资源契约：[内置 Node](bundled_node.md)、[Cuse](cuse_bundle.md)、[文档处理](document_processing.md)、[录音与语音](recording_and_speech_recognition.md)
 
+## 浏览器控制包与运行资源
+
+`scripts/build-browser-worker.mjs` 通过 `scripts/prepare-playwright-control-runtime.mjs` 准备锁版控制包，构建独立的 `browser-worker.mjs`。托管与标准预设分别使用 Worker 和同版 stdio CLI。只在暂存副本应用经摘要校验的控制包改动，不修改用户项目和 npm 缓存。更新锁版时复核 `scripts/playwright-control-patches.mjs`、设备清单和 MCP 目录，并对照 `scripts/browser-runtime-packaging.test.mjs` 及 `scripts/browser-worker.test.mjs` 验证开发、离线和发行路径。
+
+控制包随应用构建。托管 Chromium 的安装、更新和资源状态由 Rust 管理，与标准预设的浏览器通道、配置目录分开。详见[托管浏览器](managed_browser.md)。
+
 ## 核心设计原则
 
 1. **入口编排流程，helper 负责资源就绪。** setup 与 build 复用同一资源准备入口；平台脚本不另写版本、缓存判定或补下载逻辑，也不依赖“此前跑过 setup”。

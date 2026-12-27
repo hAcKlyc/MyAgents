@@ -91,6 +91,9 @@ describe('MCP status and explicit retry', () => {
     expect(screen.getByText('正在启动…')).toBeInTheDocument();
     expect(screen.queryByRole('button')).not.toBeInTheDocument();
     view.rerender(notice({ server: { ...failed, state: 'ready', updatedAt: 4 }, onRetry: retry }));
+    expect(screen.getByRole('status')).toHaveTextContent('工具已连接，页面状态以实际操作为准');
+    expect(screen.queryByText('正在启动…')).not.toBeInTheDocument();
+    view.rerender(notice({ server: { ...failed, id: 'custom', state: 'ready', updatedAt: 5 } }));
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
   });
 

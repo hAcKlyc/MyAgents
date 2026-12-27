@@ -216,10 +216,12 @@ pub async fn cmd_hibernate_tab_sidecar(
     let Some(mut retired) = retired else {
         return Ok(rejected);
     };
-    let manager = manager.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _lifecycle = lifecycle;
-        super::session_lifecycle::retire_session_browser(&manager, &session_id);
+        crate::browser_runtime_authority::retire_source(
+            &retired.management_id,
+            expected_generation,
+        );
         retired.process.kill_and_wait()
     })
     .await

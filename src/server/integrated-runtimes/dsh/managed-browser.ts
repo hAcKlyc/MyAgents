@@ -1,17 +1,21 @@
 import { createHash } from 'node:crypto';
 import { MANAGED_BROWSER_MCP_ID } from '../../../shared/browserTools';
-import { acquireBrowserCapability, adoptBrowserProductSession } from '../../browser-host/capability-client';
+import { browserSafeServers, usesBrowserHost } from '../../session-core/browser-mcp-policy';
+import { acquireBrowserCapability, adoptBrowserProductSession, type BrowserCapabilityProjection } from '../../browser-host/capability-client';
 import type { DshProductExtensionSource } from './extension-compiler';
 
 export function usesManagedBrowser(source: DshProductExtensionSource | undefined): boolean {
-  return source?.mcpServers.some(server => server.id === MANAGED_BROWSER_MCP_ID && server.command === '__browser_host__') === true;
+  return !!source && usesBrowserHost(source.mcpServers);
 }
 
 /** Adapter projection only: never persist the endpoint or credential into Product intent. */
 export async function projectDshManagedBrowser(
   source: DshProductExtensionSource,
   productSessionId: string,
+  onCapability?: (value: BrowserCapabilityProjection) => void,
 ): Promise<DshProductExtensionSource> {
+  const allowed = browserSafeServers(source.mcpServers);
+  if (allowed.length !== source.mcpServers.length) return { ...source, mcpServers: allowed };
   if (!usesManagedBrowser(source)) return source;
   const components = source.components?.filter(component => !(component.component === 'mcp' && component.id === MANAGED_BROWSER_MCP_ID)) ?? [];
   try {
@@ -19,6 +23,7 @@ export async function projectDshManagedBrowser(
     // canonical future Product id even while its Sidecar is still pending-*.
     await adoptBrowserProductSession(productSessionId);
     const capability = await acquireBrowserCapability();
+    onCapability?.(capability);
     const credentialRevision = `browser-${createHash('sha256')
       .update(JSON.stringify([capability.hostGeneration, capability.url, capability.token])).digest('hex')}`;
     return {

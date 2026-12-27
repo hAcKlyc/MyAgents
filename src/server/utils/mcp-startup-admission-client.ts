@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 import { managementApi } from './management-api-client';
 
-export type McpStartupPriority = 'interactive' | 'background';
+export type McpStartupPriority = 'interactive' | 'background' | 'browser';
 
 export interface McpStartupExecutable {
   command: string;

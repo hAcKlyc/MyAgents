@@ -25,6 +25,8 @@ import {
   isBrowserResourceReady,
   type BrowserResourceStatus,
 } from '@/../shared/browserTools';
+import browserManifest from '@/../shared/managed-browser-runtime.json';
+import { BrowserCheck } from './BrowserCheck';
 import { SpeechModelResourceControls } from './SpeechModelResourceControls';
 
 interface ToolboxSectionProps {
@@ -219,6 +221,8 @@ export function ToolboxSection({
             isEnabling || (isManagedBrowser && !isEnabled && !browserReady);
           const showResourceAction =
             isManagedBrowser && !browserReady && !browserResourceBusy;
+          const artifacts = browserManifest.officialArtifacts;
+          const artifact = artifacts[browserResourceStatus?.platform as keyof typeof artifacts];
           const browserResourceSize =
             typeof browserResourceStatus?.totalBytes === 'number'
               ? `${(browserResourceStatus.totalBytes / (1024 * 1024)).toFixed(1)} MiB`
@@ -304,6 +308,9 @@ export function ToolboxSection({
                   {t(isManagedBrowser ? 'toolbox.browserCapabilities.managed' : 'toolbox.browserCapabilities.playwright')}
                 </p>
               )}
+              {isEnabled && ((isManagedBrowser && browserReady) || server.id === STANDARD_PLAYWRIGHT_MCP_ID) && (
+                <BrowserCheck key={JSON.stringify(server.args)} serverId={server.id} />
+              )}
               {mcpNeedsConfig[server.id] && (
                 <p className="mt-1 text-xs text-[var(--warning)]">
                   {t('toolbox.tools.needsApiKey')}
@@ -369,6 +376,14 @@ export function ToolboxSection({
                         {browserResourceError}
                       </p>
                     )}
+                    {showResourceAction && artifact && (
+                      <p className="text-xs text-[var(--ink-muted)]">
+                        {t('toolbox.browserCheck.size', {
+                          download: Math.ceil(artifact.archiveSizeBytes / 1048576),
+                          required: Math.ceil((artifact.archiveSizeBytes + artifact.unpackedSizeBytes) / 1048576),
+                        })}
+                      </p>
+                    )}
                     {showResourceAction && (
                       <button
                         type="button"
@@ -389,7 +404,7 @@ export function ToolboxSection({
                     )}
                   </div>
                 )}
-              {!isManagedBrowser &&
+              {!isManagedBrowser && server.id !== STANDARD_PLAYWRIGHT_MCP_ID &&
                 server.command !== '__builtin__' && (
                   <p
                     className="mt-2 truncate font-mono text-xs text-[var(--ink-muted)]"

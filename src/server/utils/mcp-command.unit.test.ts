@@ -206,3 +206,26 @@ describe('resolveNpxMcpInvocation', () => {
     expect(result).toMatchObject({ serverName: realpathSync(process.execPath), serverVersion: 'configured' });
   });
 });
+
+describe('product Playwright CLI', () => {
+  it.each([
+    ['--device=unknown-device', 'PLAYWRIGHT_INVALID_DEVICE'],
+    ['--headless=false', 'PLAYWRIGHT_INVALID_HEADLESS'],
+  ])('rejects %s before starting a child', (option, errorCode) => {
+    expect(() => buildMcpStdioLaunchConfig({
+      id: 'playwright', isBuiltin: true, command: 'npx', args: ['@playwright/mcp@0.0.68', option],
+    })).toThrow(errorCode);
+  });
+
+  it.each([[], ['--isolated'], ['--headless', '--user-data-dir=/local/profile']])(
+    'preserves explicit profile arguments without npx',
+    (...flags: string[]) => {
+      runtimeMocks.getBundledNodeDir.mockReturnValue(null);
+      const launch = buildMcpStdioLaunchConfig({
+        id: 'playwright', isBuiltin: true, command: 'npx', args: ['@playwright/mcp@0.0.68', ...flags],
+      });
+      expect(launch.command).toBe(process.execPath);
+      expect(launch.args[0]?.replaceAll('\\', '/')).toMatch(/@playwright\/mcp\/cli\.js$/);
+      expect(launch.args.slice(1)).toEqual(flags);
+    });
+});

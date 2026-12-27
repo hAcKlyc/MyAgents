@@ -97,6 +97,8 @@ Task 执行统一经 `task_execution.rs` → Rust Sidecar 桥接 → Node `Sessi
 - **创建前校验与重绑**：从当前 Chat 创建 `single-session` Task 前，前端先将当前 Tab 转为正式会话，再在 Session 生命周期锁内拒绝空值、`pending-*` 与不存在的元数据。`task wake` 和 `task create --session current|ID` 设置 `fixedSession`，目标失效时阻止派发，不自动换会话。允许重绑的 `single-session` 若原目标既无活跃持有者又无元数据，原子更换新 UUID 重绑并发出 `task:session-rebound`，绝不复活已删 ID。`AttachedSession` 终态不可通用 rerun。
 - **身份与通知隔离**：Task 执行持 `SidecarOwner::Task(taskId)`，其完成描述符带 `{ kind: 'task', id: taskId }` 以抑制通用完成弹窗。每次 ensure 只解析一次 `RuntimeIdentity(runtime + runtimeSource)`；DSH Task 规范身份固定为 `runtime='dsh' + runtimeSource='integrated'`。Task ↔ Session 关联仅在 Runtime 实际接纳首轮后由 `onDispatched(queueId, sessionId)` 经 `/api/task/turn/admitted` 幂等落盘，待投递评论随后按序入队。
 
+- **浏览器为可选能力**。创建或修改 Task 的显式工具列表时，不能新增 Playwright 与托管浏览器双选。已有双选可以保留并修改无关项，实际执行排除两者。关闭全局开关、安装资源缺失、当前 Runtime 不支持或暂时无可用槽位时，保留原选择，继续向模型投递其余能力。不得把未执行的网页步骤报告为已完成。自动重试沿用原运行的执行归属，详见[浏览器生命周期](managed_browser.md)。
+
 ### 本地评论与全局通知
 
 - `comments.jsonl` 记录评论作者、时间、可选回复目标、冻结的 `conversationSessionId` 与接收回执。用户评论先落盘再路由：直接评论发往最近已接收 Session，回复某条历史评论则固定发回原 Session；尚无 Session 时保持 `pending_session`。投递前在 Session 生命周期锁内复核目标存活，已删除目标标记失败，绝不复活原 ID。

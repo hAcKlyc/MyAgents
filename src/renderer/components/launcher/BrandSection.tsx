@@ -123,6 +123,7 @@ interface BrandSectionProps {
   // MCP
   workspaceMcpEnabled?: string[];
   globalMcpEnabled?: string[];
+  managedBrowserReady?: boolean;
   mcpServers?: Array<{ id: string; name: string; description?: string }>;
   onWorkspaceMcpToggle?: (serverId: string, enabled: boolean) => void;
   officialTools?: readonly OfficialToolDefinition[];
@@ -205,6 +206,7 @@ export default memo(function BrandSection({
   providerVerifyStatus,
   workspaceMcpEnabled,
   globalMcpEnabled,
+  managedBrowserReady,
   mcpServers,
   onWorkspaceMcpToggle,
   officialTools,
@@ -775,6 +777,7 @@ export default memo(function BrandSection({
                 providerVerifyStatus={providerVerifyStatus}
                 workspaceMcpEnabled={workspaceMcpEnabled}
                 globalMcpEnabled={globalMcpEnabled}
+                managedBrowserReady={managedBrowserReady}
                 mcpServers={mcpServers}
                 onWorkspaceMcpToggle={onWorkspaceMcpToggle}
                 officialTools={officialTools}

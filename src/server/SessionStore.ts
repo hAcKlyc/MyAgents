@@ -986,6 +986,23 @@ export function getSessionMetadata(sessionId: string): SessionMetadata | null {
     return resolveSessionMetadata(sessionId, () => readMetadata([sessionId]).map(normalizePersistedSessionMetadata)[0]);
 }
 
+/** Register before the first effect. Read the authoritative row under the
+ * existing index lock, independent of optimistic transcript snapshots. */
+export async function updateBrowserExecutionMarker(sessionId: string, key: string, register: boolean): Promise<boolean> {
+    return writeMetadata(tx => {
+        const rows = tx.select([sessionId]);
+        const row = rows[0];
+        if (!row) throw new Error('Session is not yet published');
+        const pending = new Set(row.pendingBrowserExecutions);
+        if (pending.has(key) === register) return false;
+        if (register) pending.add(key); else pending.delete(key);
+        if (pending.size) row.pendingBrowserExecutions = [...pending];
+        else delete row.pendingBrowserExecutions;
+        tx.save(rows);
+        return true;
+    });
+}
+
 export function getSessionMetadataBatch(sessionIds: readonly string[]): SessionMetadata[] {
     const requested = new Set(sessionIds);
     if (!requested.size) return [];
@@ -1098,6 +1115,7 @@ export async function saveSessionMetadata(session: SessionMetadata): Promise<voi
             throw new Error('Pending DSH execution prevents changing Runtime Session authority');
         }
         const {
+            pendingBrowserExecutions: _browser,
             pendingDshRootOperation: _root, pendingDshRootInputs: _roots, pendingDshInputs: _inputs,
             pendingDshMutation: _mutation, dshProjectionCursor: _cursor,
             id: _id, transcriptFormat: _format, createdAt: _createdAt, agentDir: _agentDir,

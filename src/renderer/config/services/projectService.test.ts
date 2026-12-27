@@ -93,6 +93,18 @@ describe('applySystemPresetHideIntent', () => {
 });
 
 describe('applyProjectPatch', () => {
+  it('applies a tool click to a standalone Project without reintroducing a Session browser conflict', () => {
+    const current = project({ mcpEnabledServers: ['myagents-browser', 'other'] });
+    const patched = applyProjectPatch(current, { mcpServerToggle: { serverId: 'files', enabled: true } });
+    expect(patched.mcpEnabledServers).toEqual(['myagents-browser', 'other', 'files']);
+    expect(patched).not.toHaveProperty('mcpServerToggle');
+    const pair = ['myagents-browser', 'playwright'];
+    const click = { mcpEnabledServers: ['playwright', 'files'], mcpServerToggle: { serverId: 'files', enabled: true } };
+    expect(applyProjectPatch(project({ mcpEnabledServers: pair }), click).mcpEnabledServers).toEqual([...pair, 'files']);
+    expect(applyProjectPatch(current, click).mcpEnabledServers).toEqual(click.mcpEnabledServers);
+    expect(() => applyProjectPatch(current, { mcpEnabledServers: ['myagents-browser', 'playwright'] })).toThrow('Select either');
+  });
+
   it('removes undefined fields so unpinning clears pinnedAt on save', () => {
     const patched = applyProjectPatch(
       project({ pinnedAt: '2026-06-19T10:00:00.000Z' }),

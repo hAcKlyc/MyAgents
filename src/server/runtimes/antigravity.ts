@@ -30,9 +30,13 @@ import { fingerprintSessionMcp } from "../session-core/mcp-sync-policy";
 import { resolveRemoteMcpTransportConfig } from "../session-core/mcp-template-resolution";
 import { buildMcpStdioLaunchConfig } from "../utils/mcp-command";
 import { classifyToolAttachmentPresentation } from "../utils/tool-result-attachments";
-import { MANAGED_BROWSER_MCP_ID } from "../../shared/browserTools";
+import { authorizedBrowserProjection } from "../utils/browser-mcp-authorization";
+import { browserSafeServers, BROWSER_DISCOVERY_BUDGET_MS, isBrowserPreset } from "../session-core/browser-mcp-policy";
+import { MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from "../../shared/browserTools";
+import { beginNativePlaywrightAdmission } from "./playwright-admission";
 import {
   acquireBrowserCapability,
+  retireBrowserRuntime,
   adoptBrowserProductSession,
 } from "../browser-host/capability-client";
 import { onOAuthCredentialChange, resolveAuthHeaders } from "../mcp-oauth";
@@ -1962,7 +1966,6 @@ export class AntigravityRuntime implements AgentRuntime {
   ): Promise<AntigravitySession> {
     const agent = s.connection.agent;
     s.emit = emit;
-    s.sessionMcpFingerprint = fingerprintSessionMcp(options.mcpServers ?? []);
     let phase = "initialize";
     try {
       if (options.resumeSessionId && !caps.sessionCapabilities?.resume)
@@ -1978,10 +1981,19 @@ export class AntigravityRuntime implements AgentRuntime {
         throw new Error("当前 Antigravity CLI 不支持 MyAgents 场景指令");
       const servers: McpServer[] = [];
       const projected: McpEffectiveServerSnapshot[] = [];
-      const nativeNames = options.mcpServers?.length
-        ? await readAntigravityMcpNames(path, env, options.workspacePath, s.connection.signal)
+      let browserCapability: Awaited<ReturnType<typeof acquireBrowserCapability>> | undefined;
+      const candidates = browserSafeServers(options.mcpServers ?? []);
+      const playwright = beginNativePlaywrightAdmission("antigravity", options.sessionId, candidates);
+      // ACP reports no per-server terminal status. Opening the Session is
+      // not proof of a handshake; rely on process close or Rust lease expiry.
+      if (playwright) void s.connection.closed.then(() => playwright.settle());
+      const inventorySignal = candidates.some(isBrowserPreset)
+        ? AbortSignal.any([s.connection.signal, AbortSignal.timeout(BROWSER_DISCOVERY_BUDGET_MS)])
+        : s.connection.signal;
+      const nativeNames = candidates.length
+        ? await readAntigravityMcpNames(path, env, options.workspacePath, inventorySignal)
         : undefined;
-      for (const definition of options.mcpServers ?? []) {
+      for (const definition of candidates) {
         const status = {
           id: definition.id,
           desired: true,
@@ -2002,8 +2014,12 @@ export class AntigravityRuntime implements AgentRuntime {
             definition.id === MANAGED_BROWSER_MCP_ID &&
             definition.command === "__browser_host__"
           ) {
+            if (!caps.mcpCapabilities?.http) throw new Error("ACP HTTP MCP unavailable");
+            retireBrowserRuntime();
             await adoptBrowserProductSession(options.sessionId);
             const capability = await acquireBrowserCapability();
+            browserCapability = capability;
+            void s.connection.closed.then(() => retireBrowserRuntime(capability));
             server = {
               ...definition,
               type: "http",
@@ -2035,10 +2051,25 @@ export class AntigravityRuntime implements AgentRuntime {
       if (relatedPaths.length > 0 && !supportsDirectories) {
         console.warn('[antigravity] ACP did not advertise additional workspace directories');
       }
+      // Native inventory and remote authentication can both outlive a
+      // global disable. Only the final synchronous bind may hand over stdio.
+      const granted = authorizedBrowserProjection(candidates);
+      const allowed = new Set(granted.map(server => server.id));
+      if (browserCapability && !allowed.has(MANAGED_BROWSER_MCP_ID)) retireBrowserRuntime(browserCapability, true);
+      s.sessionMcpFingerprint = fingerprintSessionMcp(granted);
+      const visible = projected.filter(server => allowed.has(server.id));
+      const projectedBrowser = visible.find(server =>
+        server.id === STANDARD_PLAYWRIGHT_MCP_ID && server.state === "unreported");
+      if (!projectedBrowser) playwright?.settle();
+      const playwrightQueued = projectedBrowser && playwright?.queued;
+      if (projectedBrowser && (playwrightQueued || playwright?.denied)) {
+        projectedBrowser.state = "queued";
+        allowed.delete(STANDARD_PLAYWRIGHT_MCP_ID);
+      }
       const params = {
         cwd: options.workspacePath,
         ...(supportsDirectories && relatedPaths.length > 0 ? { additionalDirectories: [...relatedPaths] } : {}),
-        mcpServers: servers,
+        mcpServers: servers.filter(server => allowed.has(server.name)),
         _meta: {
           antigravity: {
             systemPrompt: { append: options.systemPromptAppend ?? "" },
@@ -2099,9 +2130,9 @@ export class AntigravityRuntime implements AgentRuntime {
         s.publishCommands(s.earlyCommands.update);
       s.earlyCommands = undefined;
       const mcpDispatch =
-        projected.length === 0
+        visible.length === 0
           ? ({ state: "settled", releaseReason: "ready" } as const)
-          : projected.some((server) => server.state === "unreported")
+          : visible.some((server) => server.state === "unreported")
             ? ({ state: "released", releaseReason: "status_unreported" } as const)
             : ({ state: "released", releaseReason: "terminal_status" } as const);
       const publishMcp = (configured?: string[]) => emit({
@@ -2110,7 +2141,8 @@ export class AntigravityRuntime implements AgentRuntime {
         catalogGeneration: 1,
         configFingerprint: s.sessionMcpFingerprint,
         dispatch: mcpDispatch,
-        servers: projected,
+        servers: visible.map(server => server === projectedBrowser && playwright?.denied
+          ? { ...server, state: "failed", errorCode: "MCP_STARTUP_FAILED", updatedAt: Date.now() } : server),
         nativeServerNames: configured,
         tools: [],
       });
@@ -2121,8 +2153,8 @@ export class AntigravityRuntime implements AgentRuntime {
         });
       }
       const remote = new Set(
-        options.mcpServers
-          ?.filter(
+        granted
+          .filter(
             (server) =>
               server.type === "http" &&
               !Object.keys(server.headers ?? {}).some(
@@ -2158,6 +2190,15 @@ export class AntigravityRuntime implements AgentRuntime {
       }
       if (options.initialTurn)
         await this.sendMessage(s, options.initialTurn.message, options.initialTurn.images, options.initialTurn);
+      if (playwrightQueued) {
+        playwright?.onLateGrant(() => {
+          if (!s.exited && !s.connection.signal.aborted) {
+            emit({ kind: "mcp_runtime_replacement_required", serverId: STANDARD_PLAYWRIGHT_MCP_ID });
+          }
+        }, () => {
+          if (!s.exited && !s.connection.signal.aborted) publishMcp(nativeNames?.configured);
+        });
+      }
       return s;
     } catch (error) {
       await this.stopSession(s);

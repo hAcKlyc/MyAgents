@@ -13,6 +13,11 @@ export type ClientSessionMetadata<T extends { stats?: SessionStats }> = Omit<T, 
 export function redactSessionMetadata<T>(metadata: T): T {
   if (!metadata || typeof metadata !== 'object') return metadata;
   const meta = metadata as T & Partial<SessionMetadata>;
+  if (meta.pendingBrowserExecutions !== undefined) {
+    const copy = { ...meta };
+    delete copy.pendingBrowserExecutions;
+    return redactSessionMetadata(copy);
+  }
   if (meta.providerEnvJson === undefined) return metadata;
   return {
     ...meta,

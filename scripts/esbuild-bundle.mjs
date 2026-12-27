@@ -24,7 +24,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { lazyPdfModules } from './lazy-pdf-modules.mjs';
-import { preparePlaywrightControlRuntime } from './prepare-playwright-control-runtime.mjs';
+import { buildBrowserWorker } from './build-browser-worker.mjs';
 import { dshBuildDefines } from './integrated-runtimes/dsh-build-selection.mjs';
 import { verifyAgentNetworkProtocol } from './verify-agent-network-protocol.mjs';
 
@@ -162,7 +162,9 @@ const outputDir = dirname(cfg.outfile);
 await mkdir(outputDir, { recursive: true });
 
 if (targetName === 'server') {
-  preparePlaywrightControlRuntime();
+  execFileSync(process.execPath, ['scripts/patch-mcp-json.mjs', '--check']);
+  execFileSync(process.execPath, ['scripts/browser-catalog.mjs']);
+  await buildBrowserWorker();
   cfg.plugins = [lazyPdfModules()];
 }
 

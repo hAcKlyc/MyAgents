@@ -404,12 +404,26 @@ impl SidecarManager {
             })
     }
 
-    pub(crate) fn resolve_browser_capability_source(
-        &self,
+    /// A transient park can still be cancelled. Keep existing pages alive
+    /// until the park commits, without accepting a new assignment during it.
+    pub(crate) fn browser_source_workspace(
+        &mut self,
         management_id: &str,
         generation: u64,
-    ) -> Option<SessionProcessSource> {
-        self.resolve_session_process_source(management_id, generation)
+        existing: bool,
+    ) -> Option<PathBuf> {
+        let (_, sidecar) = self.sidecars.iter_mut().find(|(id, sidecar)| {
+            sidecar.management_id == management_id
+                && self.sidecar_generations.get(*id).copied() == Some(generation)
+        })?;
+        if !sidecar.has_owners()
+            || sidecar.is_dead()
+            || !(sidecar.dispatch_gate.is_accepting()
+                || (existing && sidecar.dispatch_gate.is_parking()))
+        {
+            return None;
+        }
+        Some(sidecar.workspace_path.clone())
     }
 
     /// Validate a future Runtime identity for Browser capability projection.
@@ -441,10 +455,7 @@ impl SidecarManager {
         Some(current)
     }
 
-    /// Resolve the current ready Global Sidecar execution Host. Browser MCP
-    /// capabilities bind to this exact `(port, generation)` pair so a crash,
-    /// restart, or port reuse invalidates every credential from the retired
-    /// Host before it can create a BrowserContext.
+    /// Resolve the current ready Global Sidecar for global services.
     pub fn global_process_binding(&mut self) -> Option<(u16, u64)> {
         let instance = self.instances.get_mut(GLOBAL_SIDECAR_ID)?;
         if !instance.healthy || !instance.is_process_alive() {

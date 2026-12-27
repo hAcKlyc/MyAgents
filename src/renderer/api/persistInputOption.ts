@@ -23,7 +23,9 @@ import type { AgentConfigMutation, ReasoningEffortSource } from '../../shared/ag
 //    out keeps this function pure across both Chat (with a session) and
 //    Launcher (without).
 
-import { type PermissionMode, type Project, type McpServerDefinition } from '@/config/types';
+import { type PermissionMode, type McpServerDefinition } from '@/config/types';
+import type { ProjectPatch } from '@/config/services/projectService';
+import { hasBrowserSelectionConflict, isReservedBuiltinBrowserMcpId, projectBrowserSelection } from '../../shared/browserTools';
 import { type RuntimeConfig, type RuntimeModelInfo } from '@/../shared/types/runtime';
 import { createConcreteProviderRoute, type ProviderRoute } from '@/../shared/providerRoute';
 import {
@@ -71,6 +73,8 @@ export interface InputOptionFields {
   codexServiceTier?: string;
   /** MCP server ids enabled at the workspace level. */
   mcpEnabledServers?: string[];
+  /** The click that produced the full Session selection. */
+  mcpServerToggle?: ProjectPatch['mcpServerToggle'];
   /** PRD 0.2.17 — Claude plugin ids enabled at the workspace level. Mirrors
    *  mcpEnabledServers exactly (project + agent + snapshot dual-write). */
   enabledPluginIds?: string[];
@@ -105,7 +109,7 @@ export interface PersistInputOptionParams {
    *  and can be unit-tested with mocks. */
   patchProject: (
     projectId: string,
-    updates: Partial<Omit<Project, 'id'>>,
+    updates: ProjectPatch,
   ) => Promise<unknown>;
   patchAgentConfig: (
     agentId: string,
@@ -115,7 +119,7 @@ export interface PersistInputOptionParams {
     agentId: string,
     agentPatch: AgentConfigMutation,
     projectId: string,
-    projectPatch: Partial<Omit<Project, 'id'>>,
+    projectPatch: ProjectPatch,
   ) => Promise<unknown>;
 
   /** Session snapshot writer — chat-tab only (owned sessions). Omit for
@@ -196,9 +200,23 @@ export async function persistInputOptionChange(
   let snapshotWriteFailed = false;
 
   const writesDefaults = params.defaultsWriteMode !== 'disabled';
-  const projectPatch = writesDefaults ? buildProjectPatch(params) : {};
+  const projectPatch: ProjectPatch = writesDefaults ? buildProjectPatch(params) : {};
   const snapshotPatch = buildSnapshotPatch(params);
-  const agentPatch = writesDefaults ? buildAgentPatch(params) : {};
+  const agentPatch: AgentConfigMutation = writesDefaults ? buildAgentPatch(params) : {};
+  // A paused pair belongs to its original owner. Reapply only the clicked
+  // tool to the locked Agent (or standalone Project) if defaults differ.
+  const { mcpEnabledServers, mcpServerToggle } = params.fields;
+  if (writesDefaults && mcpEnabledServers) {
+    if (mcpServerToggle && !isReservedBuiltinBrowserMcpId(mcpServerToggle.serverId)) {
+      // Either side can still hold a legacy pair. The target must be checked
+      // inside its config lock, after the Session snapshot has been saved.
+      projectPatch.mcpServerToggle = mcpServerToggle;
+    }
+    if (!projectPatch.mcpServerToggle || !hasBrowserSelectionConflict(mcpEnabledServers)) {
+      projectPatch.mcpEnabledServers = mcpEnabledServers;
+      agentPatch.mcpEnabledServers = mcpEnabledServers;
+    }
+  }
 
   // Order: snapshot first (matches the existing dual-write order in
   // Chat.tsx::persistTabConfigChange) so a snapshot failure surfaces before
@@ -220,7 +238,7 @@ export async function persistInputOptionChange(
   }
 
   const hasProjectPatch = Object.keys(projectPatch).length > 0;
-  const hasAgentPatch = Object.keys(agentPatch).length > 0;
+  const hasAgentPatch = !!projectPatch.mcpServerToggle || Object.keys(agentPatch).length > 0;
   if (params.agentId && hasProjectPatch && hasAgentPatch) {
     try {
       await params.patchAgentProjectConfig(
@@ -262,10 +280,9 @@ export async function persistInputOptionChange(
     try {
       const allServers = await params.getAllMcpServers();
       const globalEnabled = await params.getGlobalMcpEnabled();
+      const selected = projectBrowserSelection(params.fields.mcpEnabledServers);
       const effective = allServers.filter(
-        s =>
-          globalEnabled.includes(s.id) &&
-          params.fields.mcpEnabledServers!.includes(s.id),
+        s => globalEnabled.includes(s.id) && selected.includes(s.id),
       );
       await params.pushMcpToSidecar(effective);
     } catch (e) {
@@ -343,8 +360,8 @@ export async function persistInputOptionChange(
 
 function buildProjectPatch(
   params: PersistInputOptionParams,
-): Partial<Omit<Project, 'id'>> {
-  const patch: Partial<Omit<Project, 'id'>> = {};
+): ProjectPatch {
+  const patch: ProjectPatch = {};
   const { fields } = params;
   const runtimeOwnsConfiguration = params.isExternalRuntime
     && !params.usesProductConfiguration;
@@ -364,9 +381,6 @@ function buildProjectPatch(
   }
   if (fields.permissionMode !== undefined && !runtimeOwnsConfiguration) {
     patch.permissionMode = fields.permissionMode as PermissionMode;
-  }
-  if (fields.mcpEnabledServers !== undefined) {
-    patch.mcpEnabledServers = fields.mcpEnabledServers;
   }
   if (fields.enabledPluginIds !== undefined) {
     patch.enabledPluginIds = fields.enabledPluginIds;
@@ -468,7 +482,6 @@ function buildAgentPatch(params: PersistInputOptionParams): AgentConfigMutation 
   } else if (fields.providerId !== undefined) {
     patch.providerId = fields.providerId ?? undefined;
   }
-  if (fields.mcpEnabledServers !== undefined) patch.mcpEnabledServers = fields.mcpEnabledServers;
   if (fields.enabledPluginIds !== undefined) patch.enabledPluginIds = fields.enabledPluginIds;
   if (fields.enabledOfficialToolIds !== undefined) patch.enabledOfficialToolIds = fields.enabledOfficialToolIds;
 

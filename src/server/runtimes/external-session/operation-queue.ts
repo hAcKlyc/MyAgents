@@ -1,3 +1,4 @@
+import { browserRoot } from '../../browser-host/execution';
 import { desktopContextOf } from '../../../shared/agentMentions';
 import { stripLeadingSystemReminder } from "../../../shared/systemReminder";
 import type { ImagePayload } from '../types';
@@ -122,6 +123,8 @@ export function createExternalMessageOperation(input: {
   queueId?: string;
 }): ExternalMessageOperation {
   const queueId = input.queueId ?? input.context.queueId ?? nextExternalQueueId();
+  const browserExecutionRoot = input.context.retryBrowserRoot
+    ?? (input.context.turnOwner ? browserRoot(queueId, input.context.turnOwner) : undefined);
   const historyScope = input.context.inboxMeta
     ? input.context.inboxMeta.historyScope ?? 'deny' : input.context.retryHistoryScope;
   let settleDispatchAcceptance!: (result: ExternalSendResult) => void;
@@ -144,9 +147,10 @@ export function createExternalMessageOperation(input: {
       message: {
         ...input.userMessage,
         desktopQuery: input.context.desktopQuery,
-        ...(input.context.clientRequestId || historyScope !== undefined ? {
+        ...(browserExecutionRoot || input.context.clientRequestId || historyScope !== undefined ? {
           metadata: { ...input.userMessage.metadata, source: 'desktop' as const,
             ...(input.context.clientRequestId ? { clientRequestId: input.context.clientRequestId } : {}),
+            ...(browserExecutionRoot ? { browserExecutionRoot } : {}),
             ...(historyScope !== undefined ? { historyScope } : {}) },
         } : {}),
         ...(input.context.asyncQuestionReply ? { asyncQuestionReply: input.context.asyncQuestionReply } : {}),

@@ -57,7 +57,7 @@ Sidecar `/health/ready` 仅表示 Node HTTP 路由可用。Codex、DSH 与 Antig
 
 托管 Codex（Managed Codex）还存在一层异步 MCP 启动边界：`initialize` 完成后 `app-server` 已存活，但注入的 MCP 仍在异步初始化。`CodexRuntime.startSession()` 在 `thread/start|resume` 边界消费自请求触发起算的 10 秒绝对宽限期（原生 `startup_timeout_sec=60` 是单次服务启动上限，不延长前者）。宽限期满即放行基础轮次，后台持续观察状态与工具目录并在就绪后更新当前 Session（若启动时尚未把本地 MCP 注入进程，则在空闲边界换代并自动预热）。该宽限期不覆盖用户原生目录配置；进程退出或 RPC 失败仍按启动失败处理。
 
-MCP 定义在交给 Runtime 前保持可执行：`mcpServerArgs[id]` 仅作预设附加参数，不替换基础命令与包参数。标准 `playwright` 保持普通 stdio MCP，仅保留 ID `myagents-browser` 转换为带短期凭证的应用 Browser Host HTTP 端点。
+MCP 定义在交给 Runtime 前保持可执行：`mcpServerArgs[id]` 仅作预设附加参数，不替换基础命令与包参数。标准 `playwright` 通过随包 Node 启动锁版 stdio CLI。保留 ID `myagents-browser` 转换为当前 Session 端口的 HTTP 入口，凭据绑定当前 Runtime 代次。两项都允许未就绪时放行基础轮次。发现不启动托管浏览器，首次真正用页才向 Rust 申请分配。参见[托管浏览器](./managed_browser.md)。
 
 ## Builtin 控制面、轮次元数据与 MCP 就绪
 

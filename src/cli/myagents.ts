@@ -2367,11 +2367,15 @@ function printSessionList(
 function printStatus(data: Record<string, unknown>): void {
   const mcp = data.mcpServers as Record<string, number>;
   console.log(`MCP Servers: ${mcp?.total ?? 0} total, ${mcp?.enabled ?? 0} enabled`);
-  const workspace = data.workspaceMcp as { selection?: string[] | null; enabled?: string[] | null } | undefined;
-  const session = data.sessionMcp as { observation?: string; snapshot?: { servers?: Array<{ id: string; state: string }> } } | undefined;
+  const workspace = data.workspaceMcp as { selection?: string[] | null; enabled?: string[] | null; browserConflict?: boolean } | undefined;
+  const session = data.sessionMcp as { observation?: string; snapshot?: { servers?: Array<{ id: string; state: string; errorCode?: string }> } } | undefined;
   console.log(`Workspace MCP: ${workspace?.selection ? `${workspace.selection.length} selected, ${workspace.enabled?.length ?? 0} enabled in this selection` : 'no workspace selection available'}`);
+  if (workspace?.browserConflict) console.log('Browser selection paused. Deselect one of Playwright and MyAgents Browser.');
   console.log(`Active MCP in current Session: ${data.activeMcpInSession ?? 'not observed'} (${session?.observation ?? 'unavailable'})`);
-  for (const server of session?.snapshot?.servers ?? []) console.log(`  ${server.id}: ${server.state}`);
+  for (const server of session?.snapshot?.servers ?? []) {
+    const state = server.errorCode === 'MCP_DISABLE_PENDING' ? 'disabling' : server.state;
+    console.log(`  ${server.id}: ${state}`);
+  }
   console.log(`Global default provider: ${data.defaultProvider}`);
   console.log(`Agents: ${data.agents}`);
 }

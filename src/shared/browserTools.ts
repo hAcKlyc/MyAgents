@@ -23,10 +23,18 @@ export function splitStandardPlaywrightProfileArgs(configuredArgs: readonly stri
   let userDataDir = '';
   const remainingArgs: string[] = [];
 
-  for (const arg of args) {
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index];
+    if (arg === '--') {
+      remainingArgs.push(...args.slice(index));
+      break;
+    }
     if (arg === '--isolated') {
       mode = 'isolated';
       userDataDir = '';
+    } else if (arg === '--user-data-dir' && index + 1 < args.length && !args[index + 1].startsWith('--')) {
+      mode = 'persistent';
+      userDataDir = args[++index];
     } else if (arg.startsWith('--user-data-dir=')) {
       mode = 'persistent';
       userDataDir = arg.slice('--user-data-dir='.length);
@@ -44,9 +52,47 @@ export function standardPlaywrightProfileArgs(mode: StandardPlaywrightProfileMod
   return directory ? [`--user-data-dir=${directory}`] : [];
 }
 
+export function hasBrowserSelectionConflict(ids: readonly string[]): boolean {
+  return ids.includes(MANAGED_BROWSER_MCP_ID) && ids.includes(STANDARD_PLAYWRIGHT_MCP_ID);
+}
+
+/** Editing unrelated tools is allowed while a historical pair stays paused. */
+export function introducesBrowserSelectionConflict(previous: readonly string[] | undefined, next: readonly string[]): boolean {
+  return hasBrowserSelectionConflict(next) && !hasBrowserSelectionConflict(previous ?? []);
+}
+
+/** Drop only conflicted components at projection time. Never rewrite saved intent. */
+export function projectBrowserSelection(ids: readonly string[]): string[] {
+  return hasBrowserSelectionConflict(ids) ? ids.filter(id => !isReservedBuiltinBrowserMcpId(id)) : [...ids];
+}
+
 /** These product-owned catalogue identities cannot be shadowed by custom MCPs. */
 export function isReservedBuiltinBrowserMcpId(serverId: string): boolean {
   return serverId === STANDARD_PLAYWRIGHT_MCP_ID || serverId === MANAGED_BROWSER_MCP_ID;
+}
+
+/** Limits new browser selections only. Stored choices can always be removed. */
+export function browserPresetUnavailableReason(
+  serverId: string,
+  globallyEnabled: readonly string[],
+  managedBrowserReady: boolean,
+): 'globalOff' | 'installFirst' | undefined {
+  if (!isReservedBuiltinBrowserMcpId(serverId)) return;
+  if (!globallyEnabled.includes(serverId)) return 'globalOff';
+  if (serverId === MANAGED_BROWSER_MCP_ID && !managedBrowserReady) return 'installFirst';
+}
+
+export function browserSelectionIssue(
+  selected: readonly string[],
+  globallyEnabled: readonly string[],
+  managedBrowserReady: boolean,
+  supportsSelection: boolean,
+) {
+  const browser = selected.find(isReservedBuiltinBrowserMcpId);
+  if (!browser) return;
+  if (!supportsSelection) return 'unsupported';
+  if (hasBrowserSelectionConflict(selected)) return 'conflict';
+  return browserPresetUnavailableReason(browser, globallyEnabled, managedBrowserReady);
 }
 
 /**
@@ -132,4 +178,19 @@ export function shouldAutoMaintainBrowserResource(status: BrowserResourceStatus 
     status.state !== 'updating' &&
     status.state !== 'unsupported'
   );
+}
+
+export const PLAYWRIGHT_RESULT_SENTINEL = '[playwright_result_stripped]';
+
+export function isProductBrowserTool(name: unknown): name is string {
+  return typeof name === 'string' && /^mcp__(?:playwright|myagents-browser)__/.test(name);
+}
+
+/** Keep the model's page content out of the compact tool history. Preserve
+ * only product codes and the generated relative snapshot reference. */
+export function browserResultPreview(content: string): string {
+  const error = /^(?:\[playwright_result_stripped\] )?(BROWSER_[A-Z_]{1,68})\b/.exec(content)?.[1];
+  const snapshot = /(?:Full snapshot\]\(|^\[playwright_result_stripped\] )(\.myagents\/browser-artifacts\/[a-zA-Z0-9_-]+\/snapshot-[0-9a-f-]{36}\.md)(?:\)|$)/.exec(content)?.[1];
+  const detail = error ?? snapshot;
+  return detail ? PLAYWRIGHT_RESULT_SENTINEL + ' ' + detail : PLAYWRIGHT_RESULT_SENTINEL;
 }

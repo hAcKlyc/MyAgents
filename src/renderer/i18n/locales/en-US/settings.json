@@ -1852,6 +1852,7 @@
     },
     "toasts": {
       "mcpDisabled": "MCP disabled",
+      "playwrightOff": "Playwright is off globally. Sessions that were connected are disconnecting. Check each chat for progress.",
       "mcpEnabled": "MCP enabled",
       "mcpEnableFailed": "Enable failed",
       "configureServerFirst": "Configure {{name}} first (click ⚙️ Settings)",
@@ -1897,6 +1898,13 @@
       "enabling": "Enabling...",
       "enabled": "Enabled",
       "clickToEnable": "Click to enable"
+    },
+    "browserSelection": {
+      "paused": "Browser selection conflict",
+      "conflict": "Both browsers are selected and paused. Deselect one to resolve the conflict. Other tools remain available.",
+      "globalOff": "Off globally. Enable it in Skills & Tools.",
+      "installFirst": "Browser resources are unavailable. Check installation in Skills & Tools.",
+      "unsupported": "Switch to a runtime that supports browser selection here."
     },
     "browserResource": {
       "install": "Install resources",
@@ -2045,19 +2053,23 @@
         "headless": "Headless mode",
         "headlessDescription": "Run in the background without opening a browser window",
         "browser": "Browser",
-        "defaultChromium": "Default (Chromium)",
+        "defaultBrowser": "Default ({{browser}})",
         "deviceEmulation": "Device emulation",
         "noEmulation": "None",
-        "custom": "Custom",
-        "customDevicePlaceholder": "Enter a device name, such as Galaxy S24",
+        "errors": {
+          "PLAYWRIGHT_INVALID_DEVICE": "This device is unavailable in this version. Choose another device or turn off emulation, and check extra arguments.",
+          "PLAYWRIGHT_INVALID_BROWSER": "Unknown browser. Choose another browser and check extra arguments.",
+          "PLAYWRIGHT_INVALID_HEADLESS": "The headless flag takes no value. Remove it from extra arguments and use the switch above.",
+          "PLAYWRIGHT_DEVICE_CONFLICT": "CDP connections do not support emulation. Firefox cannot emulate mobile devices. Turn off emulation or change browsers."
+        },
         "browserMode": "Browser mode",
         "persistentMode": "Persistent mode",
         "persistentModeDescription": "Save login state to disk, using either an upstream-managed or custom data directory",
         "isolatedMode": "Isolated mode",
-        "isolatedModeDescription": "Default; each MCP process uses an isolated in-memory browser context",
+        "isolatedModeDescription": "On by default. Each Playwright service has its own temporary sign-in state.",
         "userDataDir": "Browser data directory (optional)",
         "userDataDirHint": "Leave empty to let upstream Playwright choose the directory, or enter one to keep using that exact path.",
-        "persistentWarning": "Do not use the same browser data directory from multiple processes. Concurrency and profile locking follow upstream Playwright/browser behavior.",
+        "persistentWarning": "A shared profile directory can prevent concurrent sessions from starting. Close the browser using it or choose a separate directory.",
         "extraArgs": "Extra arguments",
         "extraArgsHint": "These arguments are passed unchanged to the locked upstream Playwright MCP version. Follow its argument contract.",
         "argPlaceholder": "Enter an argument, such as --proxy-server=http://..."
@@ -2145,9 +2157,19 @@
         "askHelperInstall": "Ask AI Helper to install"
       }
     },
+    "browserCheck": {
+      "size": "Download about {{download}} MiB. Allow at least {{required}} MiB of free space for installation.",
+      "inspect": "Check browser",
+      "checking": "Checking…",
+      "ok": "Local page opened, read and closed",
+      "partial": "Configuration checked. External or persistent browser left untouched.",
+      "missing": "Browser not found. Check installation and channel.",
+      "invalid": "Review the options in tool settings.",
+      "failed": "Check failed. Review installation and settings."
+    },
     "browserCapabilities": {
-      "managed": "Lets AI operate web pages in built-in Claude, DSH, and managed Codex. Pages and sign-ins are separate from the chat sidebar. Saved cookies can be reused across sessions, but some sites still require signing in again.",
-      "playwright": "Configurable web automation in a separate browser environment. It does not automatically reuse sidebar or managed-browser sign-ins. External runtimes require setup in their own tool configuration."
+      "managed": "Sessions control separate pages and reuse saved logins. Some sites require signing in again. The sidebar browser is separate.",
+      "playwright": "Uses the bundled Playwright tool and a separately installed browser. Each session runs independently with a temporary profile by default."
     }
   },
   "plugins": {

@@ -1475,6 +1475,65 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.input?.workspaceMcpEnabled).toEqual(saved);
   });
 
+  it.each([true, false])("never pushes a default browser while restoring a conflicting snapshot (delayed: %s)", async delayed => {
+    const selectedIds = ["playwright", "myagents-browser"];
+    mocks.config.config.mcpEnabledServers = ["playwright"];
+    mocks.config.projects[0].mcpEnabledServers = ["playwright"];
+    const metadata = { ...ownedMetadata(), mcpEnabledServers: selectedIds };
+    render(<Harness active={false} metadata={delayed ? null : metadata} sidecarConfigDisposition="push" />);
+    if (delayed) await act(async () => mocks.publishMetadata?.(metadata));
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(selectedIds));
+    const payloads = mocks.post.mock.calls.filter(([path]) => path === "/api/mcp/set").map(([, body]) => body);
+    expect(payloads).toEqual([{ selectedIds, servers: [] }]);
+  });
+
+  it("keeps a historical browser pair local to the Session when enabling Files", async () => {
+    const files = { id: "files", name: "Files", type: "stdio" as const, isBuiltin: false };
+    const { getAllMcpServers, getEnabledMcpServerIds } = await import("@/config/configService");
+    vi.mocked(getAllMcpServers).mockResolvedValueOnce([files, { ...files, id: "playwright" }]);
+    vi.mocked(getEnabledMcpServerIds).mockResolvedValueOnce(["files", "playwright"]);
+    mocks.config.projects[0].agentId = "agent";
+    mocks.config.projects[0].mcpEnabledServers = ["playwright"];
+    mocks.config.config.mcpEnabledServers = ["playwright", "files"];
+    const metadata = {
+      ...ownedMetadata(), runtime: "builtin" as const, runtimeSource: undefined,
+      providerId: apiProvider.id, providerExecutionIdentity: undefined, mcpEnabledServers: ["playwright", "myagents-browser"],
+    };
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...metadata, ...patch }));
+    render(<Harness runtime="builtin" source={null} metadata={metadata} sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(metadata.mcpEnabledServers));
+    await act(async () => { await mocks.input?.onWorkspaceMcpToggle?.("files", true); });
+    const selectedIds = [...metadata.mcpEnabledServers, "files"];
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, { mcpEnabledServers: selectedIds }, { type: "tab", id: "tab-selection" });
+    expect(mocks.patchAgentProjectConfig).toHaveBeenCalledWith("agent", {}, "workspace", {
+      mcpServerToggle: { serverId: "files", enabled: true },
+    });
+    expect(mocks.post).toHaveBeenCalledWith("/api/mcp/set", { selectedIds, servers: [files] });
+  });
+
+  it.each(["myagents-browser", "playwright"])("pauses both browsers before launch when only %s is globally enabled", async id => {
+    const selectedIds = ["playwright", "files", "myagents-browser"];
+    mocks.config.config.mcpEnabledServers = [id, "files"];
+    mocks.config.config.mcpServers = [{ id: "files", name: "Files", type: "stdio", isBuiltin: false }];
+    render(<Harness active={false} initialMessage={{ ...launchMessage(), mcpEnabledServers: selectedIds }} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.input?.workspaceMcpEnabled).toEqual(selectedIds);
+    expect(mocks.post).toHaveBeenCalledWith("/api/mcp/set", {
+      selectedIds, servers: [expect.objectContaining({ id: "files" })],
+    });
+  });
+
+  it("retains paused browser choices when adopting a Sidecar's filtered list", async () => {
+    const metadata = { ...ownedMetadata(), mcpEnabledServers: ["myagents-browser", "playwright"] };
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation(async (path: string) => path === "/api/session/config"
+      ? { ...await get(path), mcpServerIds: ["adopted-mcp"] } : get(path));
+    mocks.realPicker = true;
+    render(<Harness metadata={metadata} sidecarConfigDisposition="adopt" />);
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(["adopted-mcp", ...metadata.mcpEnabledServers]));
+    expect(screen.getByText(i18n.t("settings:toolbox.browserSelection.conflict"))).toBeInTheDocument();
+  });
+
   it("uses execution identity over stale duplicate launch fields without requiring catalog membership", async () => {
     const futureModel = "gpt-future-model";
     render(

@@ -319,7 +319,7 @@ async function schedulePluginRestartLazy(): Promise<void> {
 }
 import type { SessionSource, TurnAnalyticsSource } from './types/session';
 import { isPendingSessionId } from '../shared/constants';
-import { MANAGED_BROWSER_MCP_ID } from '../shared/browserTools';
+import { MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from '../shared/browserTools';
 import {
   parseAgentFrontmatter,
   parseFullAgentContent,
@@ -640,12 +640,15 @@ import {
   mutateSessionUserTag,
   updateSessionMetadata,
   getAttachmentPath,
+  updateBrowserExecutionMarker,
 } from './SessionStore';
 import { deleteProductSessionWithRuntime } from './session-engine/dsh-delete';
 import { sessionUserTagFailureStatus } from './session-user-tag-http';
 import {
   findProjectAgentByWorkspacePath,
   getAllEffectiveProviders,
+  getAllMcpServers,
+  getEnabledMcpServerIds,
   getProviderSelectionError,
   loadConfig,
   resolveProviderEnv,
@@ -667,7 +670,7 @@ import {
   isManagedCodexProviderReady,
   managedCodexNotReadyMessage,
 } from './utils/managed-codex-readiness';
-import { buildSessionSnapshotPatchUpdates } from './utils/session-snapshot-patch';
+import { buildSessionSnapshotPatchUpdates, SessionMcpSelectionError } from './utils/session-snapshot-patch';
 import {
   resolveLastVisibleTurnPreview,
   shrinkSessionMessagesForClient,
@@ -728,6 +731,8 @@ import {
   stopOwnedTurnByQueueId,
 } from './session-engine';
 import { goalOrchestrator } from './session-engine';
+import { authorizeBrowserOperation, currentBrowserSelection } from './session-engine/browser-execution';
+import type { BrowserAction } from '../shared/browserSession';
 import { createTaskDispatchGuard } from './session-engine/task-turn-orchestrator';
 import { handleSessionEngineQueueRoute } from './routes/session-engine-queue';
 import { handleSessionEngineRuntimeRoute } from './routes/session-engine-runtime';
@@ -2609,7 +2614,14 @@ async function main() {
   > => {
     if (!browserHostPromise) {
       browserHostPromise = import('./browser-host').then(
-        ({ PlaywrightBrowserHost }) => new PlaywrightBrowserHost(port),
+        ({ PlaywrightBrowserHost }) => new PlaywrightBrowserHost(port, {
+          authorize: authorizeBrowserOperation,
+          marker: updateBrowserExecutionMarker,
+          stillSelected(target) {
+            const selected = currentBrowserSelection(getSessionEngine());
+            return selected?.sessionId === target.productSessionId && workspacePathsEqual(selected.workspacePath, target.workspacePath);
+          },
+        }),
       );
     }
     return browserHostPromise;
@@ -2628,7 +2640,7 @@ async function main() {
     // Explicit 127.0.0.1 for Rust proxy compatibility (IPv4).
     port,
     hostname: '127.0.0.1',
-    fetch: async (request) => {
+    fetch: async (request, env) => {
       // Pattern 6 (HTTP request boundary): each request runs inside an ALS
       // frame so any nested console.* call automatically gets correlation
       // fields injected. Renderer-side code (`tauriClient.ts`) attaches
@@ -2645,8 +2657,8 @@ async function main() {
       const tabId = request.headers.get('x-myagents-tab-id') ?? undefined;
       return withLogContext({ requestId, sessionId, tabId }, () =>
         sidecarRole === 'session'
-          ? sessionHibernation.dispatch(request, () => dispatchRequest(request))
-          : dispatchRequest(request),
+          ? sessionHibernation.dispatch(request, () => dispatchRequest(request, env?.outgoing))
+          : dispatchRequest(request, env?.outgoing),
       );
     },
   } as Parameters<typeof honoServe>[0]);
@@ -2703,7 +2715,7 @@ async function main() {
    * Original Hono fetch body, unchanged except for being moved into a named
    * function so the outer wrapper can run inside `withLogContext`.
    */
-  async function handleRequest(request: Request): Promise<Response> {
+  async function handleRequest(request: Request, outgoing?: import('./browser-host').BrowserHttpResponse): Promise<Response> {
     {
       const url = new URL(request.url);
       const pathname = url.pathname;
@@ -2758,10 +2770,13 @@ async function main() {
         return jsonResponse(body, status);
       }
       if (pathname === '/api/process/hibernate' && request.method === 'POST') {
+        if (browserHostPromise && (await browserHostPromise).browser.manual) {
+          return jsonResponse({ success: false, code: 'BROWSER_MANUAL' }, 423);
+        }
         return sessionHibernation.handle(request, getSessionEngine());
       }
       // Rust owns process-tree retirement. This bounded handshake lets the
-      // Global Sidecar checkpoint Browser identity before Windows closes its
+      // Session Sidecar drain browser operations before Windows closes its
       // Job Object; the generation header prevents a stale retirement from
       // shutting down a replacement process that reused the same port.
       if (
@@ -2792,46 +2807,33 @@ async function main() {
           );
         }
       }
-      if (
-        pathname === '/api/browser/session/retire' &&
-        request.method === 'POST'
-      ) {
-        const expectedGeneration =
-          process.env.MYAGENTS_SIDECAR_GENERATION?.trim();
-        const requestedGeneration = request.headers
-          .get('x-myagents-sidecar-generation')
-          ?.trim();
-        if (!expectedGeneration || requestedGeneration !== expectedGeneration) {
-          return jsonResponse(
-            { success: false, error: 'stale sidecar generation' },
-            409,
-          );
+      if (request.method === 'POST' && (pathname === '/api/session/browser' || pathname === '/api/browser/inspect')) {
+        const { hasValidInternalCliCredential } = await import('./external-cli-admission');
+        if (!hasValidInternalCliCredential(request)) return jsonResponse({ success: false }, 403);
+        if (pathname === '/api/browser/inspect') {
+          const { serverId } = await request.json().catch(() => ({}));
+          const server = getAllMcpServers().find(s => s.id === serverId);
+          if (!server || !getEnabledMcpServerIds().includes(server.id)) {
+            return jsonResponse({ success: false, code: 'BROWSER_DISABLED' });
+          }
+          const { inspectBrowser } = await import('./browser-host/diagnostic');
+          return jsonResponse(await inspectBrowser(server));
         }
-        const body = (await request.json().catch(() => null)) as {
-          productSessionId?: unknown;
+        const body = await request.json().catch(() => null) as {
+          action?: BrowserAction; sessionId?: string; instance?: string;
         } | null;
-        if (
-          typeof body?.productSessionId !== 'string' ||
-          !body.productSessionId.trim()
-        ) {
-          return jsonResponse(
-            { success: false, error: 'productSessionId is required' },
-            400,
-          );
+        const engine = getSessionEngine();
+        const sessionId = engine.getRuntimeIdentity().boundSessionId ?? engine.getCurrentSessionContext().sessionId;
+        if (!sessionId || body?.sessionId !== sessionId) return jsonResponse({ success: false }, 409);
+        if (!body.action || !['status', 'locate', 'takeover', 'resume', 'stop', 'close'].includes(body.action)) {
+          return jsonResponse({ success: false }, 400);
         }
-        try {
-          const browserHost = await ensureBrowserHost();
-          await browserHost.retireProductSession(body.productSessionId.trim());
-          return jsonResponse({ success: true });
-        } catch (error) {
-          return jsonResponse(
-            {
-              success: false,
-              error: error instanceof Error ? error.message : String(error),
-            },
-            500,
-          );
+        if (!browserHostPromise) {
+          return jsonResponse({ sessionId, revision: 0, page: 'idle', headless: false, active: false });
         }
+        const { browser } = await browserHostPromise;
+        if (browser.status().sessionId && browser.status().sessionId !== sessionId) return jsonResponse({ success: false }, 409);
+        return jsonResponse({ ...await browser.control(body.action, body.instance), sessionId });
       }
       // (removed) `POST /health/ready/retry` — pre-0.2.0 endpoint that reset
       // DeferredInitState to `pending` and returned 202 promising a re-run,
@@ -2888,14 +2890,11 @@ async function main() {
         return fr;
       }
 
-      // Runtime-only Streamable HTTP MCP data plane. The role gate admits
-      // this endpoint only on the Global Sidecar, and the Host validates a
-      // Rust-issued Session capability before creating any MCP connection or
-      // BrowserContext. It must be usable while Session runtimes are warming,
-      // so it intentionally precedes the deferred agent-state gate.
+      // Local discovery runs before the deferred gate. Tools recheck the
+      // active Session and selection immediately before Worker dispatch.
       if (pathname === '/mcp/playwright') {
         const browserHost = await ensureBrowserHost();
-        return browserHost.handleRequest(request);
+        return browserHost.handleRequest(request, outgoing);
       }
       // ── Deferred init gate ────────────────────────────────────────────────
       // All other routes depend on agent state (currentAgentDir, MCP servers,
@@ -4684,15 +4683,19 @@ async function main() {
             }
             payload.permissionMode = requestedPermissionMode;
           }
-          Object.assign(
-            updates,
-            buildSessionSnapshotPatchUpdates({
+          try {
+            Object.assign(updates, buildSessionSnapshotPatchUpdates({
               existing: existingMeta,
               payload,
               baseSnapshot,
               nowIso,
-            }),
-          );
+            }));
+          } catch (error) {
+            if (error instanceof SessionMcpSelectionError) {
+              return jsonResponse({ success: false, error: error.message }, error.status);
+            }
+            throw error;
+          }
 
           const expectedConfigSnapshotAt = existingMeta.configSnapshotAt;
           updated = await updateSessionMetadata(
@@ -5672,6 +5675,17 @@ async function main() {
               '[api/mcp/enable] Browser uses the application Browser Host',
             );
             return jsonResponse({ success: true });
+          }
+
+          if (server.id === STANDARD_PLAYWRIGHT_MCP_ID && server.isBuiltin) {
+            const { buildMcpStdioLaunchConfig } = await import('./utils/mcp-command');
+            try {
+              buildMcpStdioLaunchConfig(server);
+              return jsonResponse({ success: true });
+            } catch (error) {
+              return jsonResponse({ success: false, error: { type: 'invalid_config',
+                message: error instanceof Error ? error.message : 'Playwright unavailable' } });
+            }
           }
 
           // SSE/HTTP types: validate remote URL is reachable and protocol matches

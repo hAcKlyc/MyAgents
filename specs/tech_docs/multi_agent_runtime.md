@@ -4,6 +4,8 @@
 
 ## 1. 总体边界
 
+浏览器 MCP 的[接入与资源边界](./managed_browser.md)按产品 Session 生效。当前 Runtime 负责选择与原生工具观察，不能把 Worker 端口当作 MCP 入口。原生工具返回与轮次结算分别为未决操作提供收件和终态证据。工具关闭或浏览器故障不构成重放用户输入的理由。
+
 ```text
 routes
   -> session-engine/selector.ts
