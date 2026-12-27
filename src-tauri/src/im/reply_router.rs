@@ -714,6 +714,16 @@ impl ReplyRouter {
                     } else {
                         let _ = adapter.send_message(&chat_id, "(No response)").await;
                     }
+                } else if let Some(id) = slot.placeholder_id.take() {
+                    // Keep the final notification separate. Native adapters own draft/no-op
+                    // deletion, and a slow cleanup must not hold the reply router indefinitely.
+                    if adapter.bridge_context().is_none() {
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(1),
+                            adapter.delete_message(&chat_id, &id),
+                        )
+                        .await;
+                    }
                 }
                 slot.is_done = true;
                 Some(TerminalOutcome {
@@ -1578,7 +1588,11 @@ mod tests {
             Ok(())
         }
 
-        async fn delete_message(&self, _chat_id: &str, _message_id: &str) -> AdapterResult<()> {
+        async fn delete_message(&self, chat_id: &str, message_id: &str) -> AdapterResult<()> {
+            self.reply_operations
+                .lock()
+                .unwrap()
+                .push(json!({"kind":"delete","chat":chat_id,"id":message_id}));
             Ok(())
         }
 
@@ -2782,6 +2796,41 @@ mod tests {
             assert_eq!(received.try_recv().ok().as_deref(), expected, "{id}");
         }
         assert!(adapter.sent_messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn completed_reply_removes_only_its_own_activity_hint_once() {
+        let mut router = ReplyRouter::new(Default::default(), Default::default());
+        let adapter = RecordingAdapter::default();
+        for id in ["a", "b"] {
+            router.register(
+                id.into(),
+                id.into(),
+                "m".into(),
+                ImSourceType::Private,
+                None,
+                None,
+                None,
+            );
+            let activity = json!({"requestId":id,"type":"activity"});
+            router.dispatch(&activity, &adapter, 0).await;
+        }
+        for event in [
+            json!({"requestId":"a","type":"delta","data":"done"}),
+            json!({"requestId":"a","type":"block-end","data":""}),
+        ] {
+            router.dispatch(&event, &adapter, 0).await;
+        }
+        let end = json!({"requestId":"a","type":"complete"});
+        assert!(router.dispatch(&end, &adapter, 0).await.is_some());
+        assert!(router.dispatch(&end, &adapter, 0).await.is_none());
+        assert_eq!(adapter.sent_messages().last().unwrap().1, "done");
+        assert_eq!(
+            adapter.reply_operations(),
+            vec![json!({"kind":"delete","chat":"a","id":"sent-id"})]
+        );
+        assert!(router.slots["a"].placeholder_id.is_none());
+        assert!(router.slots["b"].placeholder_id.is_some());
     }
 
     #[tokio::test]
