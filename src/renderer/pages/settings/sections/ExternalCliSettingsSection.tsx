@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import {
+  CodeIcon,
   CopyIcon,
   EyeIcon,
   EyeOffIcon,
@@ -237,31 +238,29 @@ export function ExternalCliSettingsSection() {
       </section>
 
       <section className="settings-group">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="settings-group-title">{t('externalCli.usageTitle')}</h3>
-          {promptReady && (
-            <button
-              type="button"
-              disabled={!copiedHandoffPrompt}
-              onClick={() => void copy(copiedHandoffPrompt, 'externalCli.promptCopied')}
-              className="settings-action"
-            >
-              <CopyIcon size={14} />
-              {t('externalCli.copyPrompt')}
-            </button>
-          )}
-        </div>
-        <div className="settings-surface">
+        <div className="overflow-hidden rounded-lg border border-[var(--line)] bg-[var(--code-bg)] shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--code-header-bg)] px-4 py-2">
+            <h3 className="settings-label flex items-center gap-2">
+              <CodeIcon size={16} aria-hidden="true" />
+              {t('externalCli.usageTitle')}
+            </h3>
+            {promptReady && (
+              <button
+                type="button"
+                disabled={!copiedHandoffPrompt}
+                title={t('externalCli.copyPrompt')}
+                onClick={() => void copy(copiedHandoffPrompt, 'externalCli.promptCopied')}
+                className="settings-action"
+              >
+                <CopyIcon size={14} />
+                <span className="sr-only @[360px]:not-sr-only">{t('externalCli.copyPrompt')}</span>
+              </button>
+            )}
+          </div>
           {promptReady ? (
-            <>
-              <pre className="whitespace-pre-wrap break-words px-5 py-4 text-xs leading-5 text-[var(--ink)]">
-                {visibleHandoffPrompt}
-              </pre>
-              <p className="border-t border-[var(--line)] px-5 py-3 text-xs leading-5 text-[var(--ink-muted)]">
-                {t('externalCli.usageDescription')}
-                {copiedHandoffPrompt && <> {t('externalCli.copyHint')}</>}
-              </p>
-            </>
+            <pre className="select-text whitespace-pre-wrap px-5 py-4 font-mono text-sm leading-relaxed text-[var(--ink)] [overflow-wrap:anywhere]">
+              <code>{visibleHandoffPrompt}</code>
+            </pre>
           ) : (
             <p role="status" className="settings-hint px-5 py-4">
               {t(
@@ -276,6 +275,12 @@ export function ExternalCliSettingsSection() {
             </p>
           )}
         </div>
+        {promptReady && (
+          <p className="px-1 text-xs leading-5 text-[var(--ink-muted)]">
+            {t('externalCli.usageDescription')}
+            {copiedHandoffPrompt && <> {t('externalCli.copyHint')}</>}
+          </p>
+        )}
       </section>
     </div>
   );

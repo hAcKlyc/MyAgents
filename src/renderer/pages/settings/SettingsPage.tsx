@@ -15,6 +15,7 @@ import {
   CopyIcon,
   DownloadIcon,
   FolderOpenIcon,
+  HistoryIcon,
   ImageIcon,
   KeyIcon,
   LinkIcon,
@@ -5014,6 +5015,11 @@ function SettingsPage({
               {tSettings('sidebar.nav.channels')}
             </h1>
             <AgentIdentityConflicts />
+            <BotPlatformRegistry
+              projects={projects}
+              defaultWorkspacePath={config.defaultWorkspacePath}
+              onAddToWorkspace={handleAddBotToWorkspace}
+            />
             <ConnectedAgentWorkspaces
               projects={projects}
               agents={config.agents ?? []}
@@ -5021,11 +5027,6 @@ function SettingsPage({
               onOpenWorkspace={(project) =>
                 setOverlayAgent({ projectId: project.id, workspacePath: project.path })
               }
-            />
-            <BotPlatformRegistry
-              projects={projects}
-              defaultWorkspacePath={config.defaultWorkspacePath}
-              onAddToWorkspace={handleAddBotToWorkspace}
             />
           </div>
         )}
@@ -5743,63 +5744,72 @@ function SettingsPage({
           {activeSection === 'about' && (
             <>
               <h2 className="settings-page-title">{tSettings('sidebar.nav.about')}</h2>
-              <div className="flex flex-col gap-4">
-                <div className="settings-surface flex flex-wrap items-center justify-between gap-5 bg-gradient-to-r from-[var(--paper-inset)] to-[var(--paper-elevated)] p-6">
+              <div className="settings-surface overflow-hidden">
+                <div className="settings-about-cover">
                   <div className="min-w-0">
                     <h1
                       className="theme-product-wordmark theme-launcher-hero-title cursor-default select-none"
                       onClick={handleLogoTap}
                     >
                       <MyAgentsLogotype
-                        className="block w-full max-w-[218px]"
+                        className="block w-[clamp(152px,33cqi,232px)] max-w-full"
                         title="MyAgents"
                       />
                     </h1>
-                    <p className="mt-3 text-sm text-[var(--ink-muted)]">{tSettings('about.slogan')}</p>
+                    <p className="text-sm tracking-wide text-[var(--ink-secondary)]">{tSettings('about.slogan')}</p>
                   </div>
-                  <div className="flex min-w-0 flex-col items-start @[570px]:ml-auto @[570px]:items-end">
-                    <p className="mb-2 text-sm tabular-nums text-[var(--ink-secondary)]">
-                      Version {appVersion || '...'}
-                    </p>
-                    <div className="flex flex-wrap gap-2 @[570px]:justify-end">
-                      {!linuxDesktop && !propUpdateReady && !updateDownloading && (
+                </div>
+                <div className="px-5 @[540px]:px-7">
+                  <div className="py-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                      <p className="flex items-center gap-2 text-sm text-[var(--ink-muted)]">
+                        {tSettings('about.currentVersion')}
+                        <span className="settings-label tabular-nums">{appVersion || '...'}</span>
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <button
                           type="button"
-                          onClick={async () => {
-                            if (!onCheckForUpdate) {
-                              toast.error(tSettings('about.desktopOnly'));
-                              return;
-                            }
-                            const result = await onCheckForUpdate();
-                            if (result === 'up-to-date') {
-                              toast.info(tSettings('about.upToDate'));
-                            } else if (result === 'downloading') {
-                              toast.info(tSettings('about.foundDownloading'));
-                            } else if (result === 'error') {
-                              toast.error(tSettings('about.checkFailed'));
-                            }
-                          }}
-                          disabled={updateChecking}
-                          className="settings-action"
+                          aria-haspopup="dialog"
+                          onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
+                          className="inline-flex min-h-8 items-center gap-1.5 rounded-md text-sm text-[var(--ink-secondary)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
                         >
-                          {updateChecking ? (
-                            <span className="flex items-center gap-1">
-                              <LoaderIcon className="h-3 w-3 animate-spin" />
-                              {tSettings('about.checking')}
-                            </span>
-                          ) : (
-                            tSettings('about.checkUpdates')
-                          )}
+                          <HistoryIcon size={16} className="hidden @[360px]:block" />
+                          {tSettings('about.releaseNotes')}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        aria-haspopup="dialog"
-                        onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
-                        className="settings-action"
-                      >
-                        {tSettings('about.releaseNotes')}
-                      </button>
+                        {!linuxDesktop && !propUpdateReady && !updateDownloading && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!onCheckForUpdate) {
+                                toast.error(tSettings('about.desktopOnly'));
+                                return;
+                              }
+                              const result = await onCheckForUpdate();
+                              if (result === 'up-to-date') {
+                                toast.info(tSettings('about.upToDate'));
+                              } else if (result === 'downloading') {
+                                toast.info(tSettings('about.foundDownloading'));
+                              } else if (result === 'error') {
+                                toast.error(tSettings('about.checkFailed'));
+                              }
+                            }}
+                            disabled={updateChecking}
+                            className="settings-action"
+                          >
+                            {updateChecking ? (
+                              <span className="flex items-center gap-1">
+                                <LoaderIcon className="h-3 w-3 animate-spin" />
+                                {tSettings('about.checking')}
+                              </span>
+                            ) : (
+                              <>
+                                <RefreshIcon size={15} className="hidden @[360px]:block" />
+                                {tSettings('about.checkUpdates')}
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
                     {linuxDesktop && (
                       <p className="mt-2 text-xs text-[var(--ink-muted)]">
@@ -5821,7 +5831,7 @@ function SettingsPage({
                           </span>
                         </div>
                         {downloadProgress != null && (
-                          <div className="h-1.5 w-48 overflow-hidden rounded-full bg-[var(--paper-inset)]">
+                          <div className="h-1.5 overflow-hidden rounded-full bg-[var(--paper-inset)]">
                             <div
                               className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
                               style={{ width: `${downloadProgress}%` }}
@@ -5830,11 +5840,9 @@ function SettingsPage({
                         )}
                       </div>
                     )}
-                    {/* Hidden during silent replacement (updatePreparing) for the
-                                          same reason CustomTitleBar hides its button: pending bytes
-                                          are mid-replacement, click would hit inconsistent state. */}
+                    {/* As in CustomTitleBar, hide restart while the pending update is being replaced. */}
                     {!linuxDesktop && propUpdateReady && propUpdateVersion && !updatePreparing && (
-                      <div className="mt-3 flex flex-wrap items-center gap-2">
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                         <span className="text-sm text-[var(--success)]">
                           {tSettings('about.updateReady', {
                             version: propUpdateVersion,
@@ -5855,17 +5863,17 @@ function SettingsPage({
                       </div>
                     )}
                   </div>
-                </div>
-                <div className="settings-surface p-6">
-                  <p className="text-xs font-medium text-[var(--ink-muted)]">{tSettings('about.developerLabel')}</p>
-                  <div className="mt-3 space-y-2 text-sm leading-[1.7] text-[var(--ink-secondary)]">
-                    <p>{tSettings('about.developerParagraph1')}</p>
-                    <p>{tSettings('about.developerParagraph2')}</p>
-                    <p>{tSettings('about.developerParagraph3')}</p>
-                    <p className="pt-1 text-center text-base font-medium italic tracking-wide text-[var(--ink)]">
-                      {tSettings('about.developerQuote')}
-                    </p>
-                  </div>
+                  <article className="border-t border-[var(--line)] pt-5 pb-6">
+                    <h3 className="font-serif text-lg italic text-[var(--ink)]">{tSettings('about.developerLabel')}</h3>
+                    <div className="mt-3 space-y-3 text-sm leading-[1.75] text-[var(--ink-secondary)]">
+                      <p>{tSettings('about.developerParagraph1')}</p>
+                      <p>{tSettings('about.developerParagraph2')}</p>
+                      <p>{tSettings('about.developerParagraph3')}</p>
+                      <p className="pt-1 text-center text-base font-medium italic tracking-wide text-[var(--ink)]">
+                        {tSettings('about.developerQuote')}
+                      </p>
+                    </div>
+                  </article>
                 </div>
               </div>
 

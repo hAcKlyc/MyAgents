@@ -46,7 +46,7 @@ export function ConnectedAgentWorkspaces({
       <h2 className="settings-group-title">
         {t('agentSettings.botRegistry.connectedWorkspaces')}
       </h2>
-      <div className="grid grid-cols-1 gap-2 @[469px]:grid-cols-2 @[469px]:gap-3 @[669px]:grid-cols-3 @[669px]:gap-4">
+      <div className="grid grid-cols-1 gap-2 @[469px]:grid-cols-2 @[469px]:gap-3 @[669px]:gap-4">
         {workspaces.map(({ project, platforms }) => {
           const name = workspaceDisplayName(project);
           const action = t('agentSettings.botRegistry.openAgentSettings', { name });

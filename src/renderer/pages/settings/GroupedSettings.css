@@ -259,12 +259,31 @@
   color: var(--ink-secondary);
 }
 
+/* The panorama pairs a daylight scene above its night-time counterpart.
+   Crop the outer sky and lake, keeping the plane clear of the wordmark. */
+.settings-about-cover {
+  display: flex;
+  align-items: center;
+  min-height: clamp(116px, 25cqi, 176px);
+  padding: 0 28px 10px;
+  background: url('../../assets/settings/about-flight.webp') left 8% / max(100%, 440px) auto no-repeat;
+}
+
+html[data-color-scheme='dark'] .settings-about-cover {
+  background-position: left 87%;
+}
+
 .settings-sidebar:is([data-layout="narrow"],[data-layout="compact"]) + div .settings-page {
   --settings-gutter: 20px;
   padding-top: 16px;
 }
 
 @container settings-page (max-width: 540px) {
+  .settings-about-cover {
+    padding: 0 20px 20px;
+    background-position: left 3%;
+  }
+
   .settings-row {
     --settings-inset: 14px;
     flex-wrap: wrap;

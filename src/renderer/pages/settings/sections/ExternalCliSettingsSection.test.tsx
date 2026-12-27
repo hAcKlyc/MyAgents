@@ -172,9 +172,8 @@ describe('ExternalCliSettingsSection', () => {
     renderSection();
 
     expect(await screen.findByText('MYAGENTS_API_TOKEN')).toBeInTheDocument();
-    expect(
-      screen.getByText(/export MYAGENTS_API_TOKEN="<token>"/),
-    ).toBeInTheDocument();
+    const preview = screen.getByText(/export MYAGENTS_API_TOKEN="<token>"/);
+    expect(preview.matches('pre > code')).toBe(true);
     expect(
       screen.queryByText(/mae_real_secret_must_not_leak/),
     ).not.toBeInTheDocument();
@@ -190,6 +189,7 @@ describe('ExternalCliSettingsSection', () => {
         '请将 MYAGENTS_API_TOKEN 注入到环境变量：`export MYAGENTS_API_TOKEN="mae_real_secret_must_not_leak"`',
     );
     expect(copied).not.toContain('<token>');
+    expect(preview.textContent).toBe(copied.replace('mae_real_secret_must_not_leak', '<token>'));
   });
 
   it('shows the security warning in the access card only while enabled', async () => {
