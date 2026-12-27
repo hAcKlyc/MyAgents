@@ -24,6 +24,7 @@ const settingsMocks = vi.hoisted(() => ({
   patchProxySettings: vi.fn(),
   refreshConfig: vi.fn(),
   apiPostJson: vi.fn(),
+  apiGetJson: vi.fn(),
   invoke: vi.fn(),
 }));
 
@@ -111,7 +112,7 @@ vi.mock("@/config/configService", async () => {
 
 vi.mock("@/api/apiFetch", () => ({
   apiFetch: vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
-  apiGetJson: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  apiGetJson: settingsMocks.apiGetJson,
   apiPostJson: settingsMocks.apiPostJson,
 }));
 
@@ -168,6 +169,7 @@ describe('Ubuntu settings availability', () => {
       antigravity: { installed: false },
       'claude-code': { installed: false }, codex: { installed: false },
     } : undefined);
+    settingsMocks.apiGetJson.mockResolvedValue({ success: true, data: {} });
     settingsMocks.apiPostJson.mockResolvedValue({ success: true, data: { models: [] } });
     await i18n.changeLanguage('en-US');
   });
@@ -207,6 +209,55 @@ describe('Ubuntu settings availability', () => {
     expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith(patch);
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveFocus();
+  });
+
+  it('orders reading and startup controls, hiding the browser override when it has no effect', async () => {
+    settingsMocks.config.openChatLinksInSystemBrowser = false;
+    const view = () => <ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>;
+    const { rerender } = render(view());
+    const labels = Array.from(document.querySelectorAll('.settings-label'), node => node.textContent);
+    expect(labels.slice(3, 9)).toEqual([
+      'Reading size', 'Open web links in', 'Launch at login', 'Default workspace',
+      'Minimize to tray', 'Always prevent sleep',
+    ]);
+    expect(screen.getByText('Ctrl-click to open in the system browser.')).toBeInTheDocument();
+    settingsMocks.config = { ...settingsMocks.config, openChatLinksInSystemBrowser: true };
+    rerender(view());
+    expect(screen.queryByText('Ctrl-click to open in the system browser.')).not.toBeInTheDocument();
+  });
+
+  it('keeps the tray explanation and saves ordinary switches without success toasts', async () => {
+    const user = userEvent.setup();
+    settingsMocks.config.minimizeToTray = true;
+    settingsMocks.config.forceWakeLock = false;
+    render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const tray = screen.getByRole('button', { name: 'Minimize to tray' });
+    expect(tray).toHaveAccessibleDescription('Keep running in the background when the window closes.');
+    await user.click(tray);
+    await user.click(screen.getByRole('button', { name: 'Always prevent sleep' }));
+    expect(settingsMocks.updateConfig.mock.calls).toEqual([[{ minimizeToTray: false }], [{ forceWakeLock: true }]]);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('reveals only the latest successful log export and clears stale paths on retry', async () => {
+    const user = userEvent.setup();
+    const path = '/tmp/MyAgents-logs-2026-01-02-2.zip';
+    render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const button = await screen.findByRole('button', { name: 'Export logs' });
+    settingsMocks.apiGetJson.mockResolvedValueOnce({ success: true, path });
+    vi.stubGlobal('__TAURI__', {});
+    try {
+      await user.click(button);
+      expect(settingsMocks.apiGetJson).toHaveBeenCalledWith('/api/logs/export');
+      await user.click(await screen.findByRole('button', { name: 'Show in Folder' }));
+      expect(settingsMocks.invoke).toHaveBeenCalledWith('cmd_open_path_external', { fullPath: path, workspace: null });
+      settingsMocks.apiGetJson.mockRejectedValueOnce(new Error('archive failed'));
+      await user.click(button);
+      expect(await screen.findByText('Export failed. Please try again.')).toBeInTheDocument();
+      expect(screen.queryByText('Show in Folder')).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('uses the Agent workspace selector and the same defaultWorkspacePath as Launcher', async () => {

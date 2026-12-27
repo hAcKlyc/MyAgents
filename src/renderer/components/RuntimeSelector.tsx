@@ -20,6 +20,7 @@ import type { SystemCli, SystemCliUpdates } from '@/hooks/useSystemCliUpdates';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from '../../shared/config-types';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import { getPlatformHiddenProviderIds } from '@/utils/desktopPlatform';
+import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { openExternal } from '@/utils/openExternal';
 import type { RuntimeDetections } from '../../shared/types/runtime';
 import {
@@ -78,6 +79,8 @@ interface RuntimeSelectorProps {
   systemCliUpdates?: SystemCliUpdates;
   onChange: (runtime: RuntimeOption) => void;
   variant?: 'launcher' | 'panel' | 'new-chat';
+  /** Keep keyboard focus on this field after selection or Escape in settings. */
+  restoreTriggerFocus?: boolean;
   beforeOptions?: ReactNode;
   optionDisabledReason?: (option: RuntimeOption) => string | undefined;
   onOpenSettings?: () => void;
@@ -101,6 +104,7 @@ export default memo(function RuntimeSelector({
   onDetectAgain,
   systemCliUpdates,
   onChange,
+  restoreTriggerFocus = false,
   variant = 'launcher', beforeOptions, optionDisabledReason,
   onOpenSettings, onOpenChange, onNavigateToProvider,
   disabled = false,
@@ -131,6 +135,18 @@ export default memo(function RuntimeSelector({
   const isNewChat = variant === 'new-chat';
   const newChatTitle = isNewChat ? t('shell.header.newWithRuntime') : undefined;
 
+  // Only local actions return focus. Outside clicks and tab changes own their focus.
+  function dismissFromMenu() {
+    if (restoreTriggerFocus) triggerRef.current?.focus({ preventScroll: true });
+    setOpen(false);
+  }
+
+  function handleEscape(event: React.KeyboardEvent) {
+    if (!restoreTriggerFocus || !menuOpen || event.key !== 'Escape' || isImeComposingEvent(event)) return;
+    event.stopPropagation();
+    dismissFromMenu();
+  }
+
   // Register with close layer system so Cmd+W dismisses dropdown before closing Tab
   useCloseLayer(() => {
     if (menuOpen) { setOpen(false); return true; }
@@ -152,12 +168,14 @@ export default memo(function RuntimeSelector({
         type="button"
         aria-disabled={disabled}
         aria-expanded={menuOpen}
+        onKeyDown={handleEscape}
         onClick={(event) => {
           if (variant === 'launcher') event.stopPropagation();
           if (disabled) {
             onDisabledClick?.();
             return;
           }
+          if (restoreTriggerFocus && !menuOpen) event.currentTarget.focus({ preventScroll: true });
           setOpen(!menuOpen);
         }}
         className={`${variant === 'panel'
@@ -205,7 +223,7 @@ export default memo(function RuntimeSelector({
         {beforeOptions}
         {follow && (
           <button type="button" className="w-full px-3 py-2 text-left text-sm hover:bg-[var(--hover-bg)]"
-            aria-pressed={follow.selected} onClick={() => { setOpen(false); follow.onSelect(); }}>
+            aria-pressed={follow.selected} onKeyDown={handleEscape} onClick={() => { dismissFromMenu(); follow.onSelect(); }}>
             {follow.label}
           </button>
         )}
@@ -228,7 +246,7 @@ export default memo(function RuntimeSelector({
           const selectContent = (withUpdate: boolean) => (
             <button type="button" title={name} aria-pressed={selected}
               className={`flex min-w-0 items-center gap-3 px-3 py-3 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent)] ${withUpdate ? 'flex-1' : `w-full ${selectedStyle}`}`}
-              onClick={event => { event.stopPropagation(); setOpen(false); onChange(type); }}>
+              onClick={event => { event.stopPropagation(); dismissFromMenu(); onChange(type); }}>
               {content}
               {!ready && allowUnavailable && (
                 <span className="shrink-0 text-xs text-[var(--ink-muted)]">
@@ -251,7 +269,7 @@ export default memo(function RuntimeSelector({
             <span className="min-w-0 flex-1 truncate text-sm font-medium">{name}</span>
           </>;
           return (
-            <div key={type}>
+            <div key={type} onKeyDown={handleEscape}>
               {(index === 0 || availableOptions[index - 1].group !== group) && <>
                 {index > 0 && <div className="mx-3 my-2 h-px bg-[var(--line-subtle)]" />}
                 <RuntimeGroupHeading group={group} showsCliUpdates={!!systemCliUpdates} />

@@ -25,7 +25,6 @@ import {
   stat,
 } from 'fs/promises';
 import { isAsyncQuestionReply, type AsyncQuestionReply } from '../shared/asyncUserQuestions';
-import { spawn as subprocessSpawn } from './utils/subprocess';
 import { fileResponse, sniffMime } from './utils/file-response';
 import { lookupExternalAttachment } from './runtimes/tool-attachments';
 import {
@@ -694,6 +693,8 @@ import {
   getActiveUnifiedLogPath,
 } from './UnifiedLogger';
 import { getActiveSessionLogPath } from './AgentLogger';
+import { LOGS_DIR } from './logUtils';
+import { exportRecentLogs } from './log-export';
 import { runLogRetentionSweep, startPeriodicSweep } from './log-retention';
 import { broadcast, createSseClient, getClients } from './sse';
 import { imEventBus } from './utils/im-event-bus';
@@ -5191,63 +5192,13 @@ async function main() {
       // GET /api/logs/export - Export recent unified logs as zip
       if (pathname === '/api/logs/export' && request.method === 'GET') {
         try {
-          const { readdirSync, statSync } = await import('fs');
-          const { join: joinPath } = await import('path');
-          const { homedir } = await import('os');
-          const logsDir = joinPath(homedir(), '.myagents', 'logs');
-
-          // Collect last 3 days of unified-*.log files
-          const now = Date.now();
-          const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
-          const files = readdirSync(logsDir)
-            .filter((f) => f.startsWith('unified-') && f.endsWith('.log'))
-            .filter((f) => {
-              try {
-                return (
-                  now - statSync(joinPath(logsDir, f)).mtimeMs < threeDaysMs
-                );
-              } catch {
-                return false;
-              }
-            })
-            .sort();
-
-          if (files.length === 0) {
+          const zipPath = await exportRecentLogs(LOGS_DIR, join(homedir(), 'Desktop'));
+          if (!zipPath) {
             return jsonResponse(
               { success: false, error: '没有找到近3天的运行日志' },
               404,
             );
           }
-
-          // Output to Desktop
-          const desktopDir = joinPath(homedir(), 'Desktop');
-          const timestamp = new Date().toISOString().slice(0, 10);
-          const zipName = `MyAgents-logs-${timestamp}.zip`;
-          const zipPath = joinPath(desktopDir, zipName);
-
-          // Create zip using platform-appropriate command
-          const isWin = process.platform === 'win32';
-          const filePaths = files.map((f) => joinPath(logsDir, f));
-
-          // stdout/stderr must be ignored — zip/Compress-Archive emit per-file progress
-          // that can exceed the 64KB pipe buffer on large log sets and deadlock the
-          // child waiting for us to read.
-          if (isWin) {
-            const { default: AdmZip } = await import('adm-zip');
-            const zip = new AdmZip();
-            for (const filePath of filePaths) {
-              zip.addLocalFile(filePath);
-            }
-            zip.writeZip(zipPath);
-          } else {
-            // macOS/Linux: zip command
-            const proc = subprocessSpawn(['zip', '-j', zipPath, ...filePaths], {
-              stdout: 'ignore',
-              stderr: 'ignore',
-            });
-            await proc.exited;
-          }
-
           return jsonResponse({ success: true, path: zipPath });
         } catch (error) {
           return jsonResponse(

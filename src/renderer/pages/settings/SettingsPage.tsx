@@ -4,6 +4,8 @@ import { isAgentRuntimeSelectorAvailable } from '../../../shared/types/runtime';
 import { isProjectActiveForUser } from '@/config/types';
 import WorkspaceSelector, { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
 import AgentFunctionSettings from './sections/AgentFunctionSettings';
+import { GeneralToggle } from './components/GeneralToggle';
+import { NotificationSettings } from './sections/NotificationSettings';
 import { DshCollaborationSettings } from './DshCollaborationSettings';
 import { isLinuxDesktop } from '@/utils/desktopPlatform';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -12,6 +14,7 @@ import {
   ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
+  FolderOpenIcon,
   ImageIcon,
   KeyIcon,
   LinkIcon,
@@ -886,9 +889,39 @@ function SettingsPage({
   // Tauri: Downloads on first launch and caches locally, CDN in browser
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string | null>(null);
   const [qrCodeLoading, setQrCodeLoading] = useState(false);
-  const [logExporting, setLogExporting] = useState(false);
+  const [logExport, setLogExport] = useState<'idle' | 'exporting' | 'failed' | { path: string }>('idle');
   const [showBugReport, setShowBugReport] = useState(false);
   const helperAgentDefaults = useHelperAgentModelDefaults();
+
+  function reportSaveError() {
+    toast.error(tSettings('general.saveFailedRetry'));
+  }
+
+  async function saveGeneralSetting(patch: Partial<AppConfig>) {
+    try {
+      await updateConfig(patch);
+    } catch {
+      reportSaveError();
+    }
+  }
+
+  async function exportLogs() {
+    setLogExport('exporting');
+    try {
+      const result = await apiGetJson<{ success: boolean; path?: string }>('/api/logs/export');
+      setLogExport(result.success && result.path ? { path: result.path } : 'failed');
+    } catch {
+      setLogExport('failed');
+    }
+  }
+
+  async function revealLogArchive(path: string) {
+    try {
+      await invoke('cmd_open_path_external', { fullPath: path, workspace: null });
+    } catch {
+      toast.error(tSettings('general.logsRevealFailed', { path }));
+    }
+  }
 
   // Load QR code when entering about section
   useEffect(() => {
@@ -5208,7 +5241,7 @@ function SettingsPage({
           />
         )}
 
-        <div className="settings-page">
+        <div className="settings-page" data-section={activeSection}>
           {activeSection === 'shortcuts' && (
             <>
               <h2 className="settings-page-title">{tSettings('shortcuts.title')}</h2>
@@ -5332,7 +5365,7 @@ function SettingsPage({
                   <AppearanceModeControl
                     value={config.appearanceMode}
                     onChange={(mode) => {
-                      void updateConfig({ appearanceMode: mode });
+                      void updateConfig({ appearanceMode: mode }).catch(reportSaveError);
                     }}
                   />
 
@@ -5366,28 +5399,8 @@ function SettingsPage({
                     <CustomSelect
                       value={config.uiLanguage ?? 'system'}
                       options={languageOptions}
-                      onChange={async (value) => {
-                        await updateConfig({ uiLanguage: value as UiLanguage });
-                        toast.success(tSettings('general.languageChanged'));
-                      }}
+                      onChange={value => saveGeneralSetting({ uiLanguage: value as UiLanguage })}
                       triggerIcon={<GlobeIcon className="h-3.5 w-3.5" />}
-                      size="toolbar"
-                      className="settings-control w-56"
-                    />
-                  </div>
-
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <p className="settings-label">{tSettings('general.chatLinksTitle')}</p>
-                      <p className="settings-hint">{tSettings('general.chatLinksHint')}</p>
-                    </div>
-                    <CustomSelect
-                      value={config.openChatLinksInSystemBrowser === true ? 'system' : 'builtin'}
-                      options={[
-                        { value: 'builtin', label: tSettings('general.chatLinksBuiltin') },
-                        { value: 'system', label: tSettings('general.chatLinksSystem') },
-                      ]}
-                      onChange={value => updateConfig({ openChatLinksInSystemBrowser: value === 'system' })}
                       size="toolbar"
                       className="settings-control w-56"
                     />
@@ -5403,89 +5416,42 @@ function SettingsPage({
                               .catch(error => console.warn('[settings] Failed to sync reading size:', error));
                           }
                         })
-                        .catch(() => toast.error(tSettings('general.saveFailedRetry')));
+                        .catch(reportSaveError);
                     }}
                   />
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('general.chatLinksTitle')}</p>
+                      {!config.openChatLinksInSystemBrowser && (
+                        <p className="settings-hint">
+                          {tSettings('general.chatLinksHint', { key: isMac ? '⌘' : 'Ctrl' })}
+                        </p>
+                      )}
+                    </div>
+                    <CustomSelect
+                      value={config.openChatLinksInSystemBrowser === true ? 'system' : 'builtin'}
+                      options={[
+                        { value: 'builtin', label: tSettings('general.chatLinksBuiltin') },
+                        { value: 'system', label: tSettings('general.chatLinksSystem') },
+                      ]}
+                      onChange={value => saveGeneralSetting({ openChatLinksInSystemBrowser: value === 'system' })}
+                      size="toolbar"
+                      className="settings-control w-56"
+                    />
+                  </div>
                 </div>
               </section>
 
               <section className="settings-group">
                 <h3 className="settings-group-title">{tSettings('general.startupTitle')}</h3>
                 <div className="settings-surface">
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <p className="settings-label">{tSettings('general.autostartTitle')}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const success = await setAutostart(!autostartEnabled);
-                        if (success) {
-                          toast.success(
-                            autostartEnabled
-                              ? tSettings('general.autostartDisabled')
-                              : tSettings('general.autostartEnabled'),
-                          );
-                        } else {
-                          toast.error(tSettings('general.saveFailedRetry'));
-                        }
-                      }}
-                      disabled={autostartLoading}
-                      aria-label={tSettings('general.autostartTitle')}
-                      aria-pressed={autostartEnabled}
-                      className="settings-toggle"
-                    >
-                      <span />
-                    </button>
-                  </div>
-
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <p className="settings-label">{tSettings('general.minimizeToTrayTitle')}</p>
-                      <p className="settings-hint">{tSettings('general.minimizeToTrayDescription')}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        updateConfig({ minimizeToTray: !config.minimizeToTray });
-                        toast.success(
-                          config.minimizeToTray
-                            ? tSettings('general.minimizeToTrayDisabled')
-                            : tSettings('general.minimizeToTrayEnabled'),
-                        );
-                      }}
-                      aria-label={tSettings('general.minimizeToTrayTitle')}
-                      aria-pressed={config.minimizeToTray ?? false}
-                      className="settings-toggle"
-                    >
-                      <span />
-                    </button>
-                  </div>
-
-                  {/* Keep the battery and lid-close caveats visible before enabling the wake lock. */}
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <p className="settings-label">{tSettings('general.forceWakeTitle')}</p>
-                      <p className="settings-hint">{tSettings('general.forceWakeDescription')}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !config.forceWakeLock;
-                        updateConfig({ forceWakeLock: next });
-                        toast.success(
-                          next
-                            ? tSettings('general.forceWakeEnabled')
-                            : tSettings('general.forceWakeDisabled'),
-                        );
-                      }}
-                      aria-label={tSettings('general.forceWakeTitle')}
-                      aria-pressed={config.forceWakeLock ?? false}
-                      className="settings-toggle"
-                    >
-                      <span />
-                    </button>
-                  </div>
+                  <GeneralToggle
+                    label={tSettings('general.autostartTitle')}
+                    checked={autostartEnabled}
+                    disabled={autostartLoading}
+                    onChange={setAutostart}
+                  />
 
                   <div className="settings-row">
                     <div className="settings-copy">
@@ -5498,10 +5464,10 @@ function SettingsPage({
                         selectedProject={resolveDefaultWorkspaceProject(startupWorkspaceProjects, config.defaultWorkspacePath)}
                         defaultWorkspacePath={config.defaultWorkspacePath}
                         variant="panel"
+                        restoreTriggerFocus
                         onSelect={async (project) => {
                           try {
                             await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
-                            toast.success(tSettings('general.defaultWorkspaceSaved'));
                           } catch (error) {
                             console.error('[Settings] Failed to set default workspace:', error);
                             toast.warning(tSettings('toasts.setDefaultFailed', { ns: 'launcher' }));
@@ -5510,140 +5476,62 @@ function SettingsPage({
                       />
                     </div>
                   </div>
+
+                  <GeneralToggle
+                    label={tSettings('general.minimizeToTrayTitle')}
+                    hint={tSettings('general.minimizeToTrayDescription')}
+                    checked={config.minimizeToTray ?? false}
+                    onChange={minimizeToTray => updateConfig({ minimizeToTray })}
+                  />
+
+                  <GeneralToggle
+                    label={tSettings('general.forceWakeTitle')}
+                    hint={tSettings('general.forceWakeDescription')}
+                    checked={config.forceWakeLock ?? false}
+                    onChange={forceWakeLock => updateConfig({ forceWakeLock })}
+                  />
                 </div>
               </section>
 
-              <AgentFunctionSettings config={config} updateConfig={updateConfig} />
+              <AgentFunctionSettings config={config} updateConfig={saveGeneralSetting} />
 
-              <section className="settings-group">
-                <h3 className="settings-group-title">{tSettings('general.notificationTitle')}</h3>
-                <div className="settings-surface">
-                  <div className="settings-row">
-                    <div className="settings-copy">
-                      <p className="settings-label">{tSettings('general.notificationEnableTitle')}</p>
-                      <p className="settings-hint">{tSettings('general.notificationEnableDescription')}</p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const enabling = !config.osNotifications;
-                        updateConfig({ osNotifications: enabling });
-                        if (enabling && isTauriEnvironment()) {
-                          void invoke(
-                            'cmd_request_notification_permission',
-                          ).catch((error: unknown) => {
-                            console.warn(
-                              '[Notification] Permission request failed:',
-                              error,
-                            );
-                          });
-                        }
-                        toast.success(
-                          config.osNotifications
-                            ? tSettings('general.notificationDisabled')
-                            : tSettings('general.notificationEnabled'),
-                        );
-                      }}
-                      aria-label={tSettings('general.notificationEnableTitle')}
-                      aria-pressed={config.osNotifications ?? false}
-                      className="settings-toggle"
-                    >
-                      <span />
-                    </button>
-                  </div>
-
-                  {config.osNotifications && (
-                    <>
-                      <div className="settings-row">
-                        <div className="settings-copy">
-                          <p className="settings-label">{tSettings('general.notificationSoundTitle')}</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            updateConfig({
-                              notificationSound: !config.notificationSound,
-                            });
-                            toast.success(
-                              config.notificationSound
-                                ? tSettings('general.notificationSoundDisabled')
-                                : tSettings('general.notificationSoundEnabled'),
-                            );
-                          }}
-                          aria-label={tSettings('general.notificationSoundTitle')}
-                          aria-pressed={config.notificationSound ?? false}
-                          className="settings-toggle"
-                        >
-                          <span />
-                        </button>
-                      </div>
-
-                      <div className="settings-row">
-                        <div className="settings-copy">
-                          <p className="settings-label">{tSettings('general.notificationBadgeTitle')}</p>
-                          <p className="settings-hint">{tSettings('general.notificationBadgeDescription')}</p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const enabled = config.notificationBadge ?? false;
-                            updateConfig({ notificationBadge: !enabled });
-                            toast.success(
-                              enabled
-                                ? tSettings('general.notificationBadgeDisabled')
-                                : tSettings('general.notificationBadgeEnabled'),
-                            );
-                          }}
-                          aria-label={tSettings('general.notificationBadgeTitle')}
-                          aria-pressed={config.notificationBadge ?? false}
-                          className="settings-toggle"
-                        >
-                          <span />
-                        </button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </section>
+              <NotificationSettings active={isActive !== false} config={config} updateConfig={updateConfig} />
 
               <div className="settings-surface">
                 <div className="settings-row">
                   <div className="settings-copy">
                     <h3 className="settings-label">{tSettings('general.logsTitle')}</h3>
-                    <p className="settings-hint">{tSettings('general.logsDescription')}</p>
+                    {typeof logExport === 'object' ? (
+                      <div className="settings-hint settings-inline-feedback">
+                        {isTauriEnvironment() ? (
+                          <>
+                            <span role="status">
+                              <CheckIcon className="h-3.5 w-3.5 text-[var(--success)]" />
+                              {tSettings('general.logsExported')}
+                            </span>
+                            <button type="button" onClick={() => void revealLogArchive(logExport.path)}>
+                              {tSettings('general.logsReveal')}<FolderOpenIcon className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        ) : (
+                          <span role="status">{tSettings('general.logsExportedPath', { path: logExport.path })}</span>
+                        )}
+                      </div>
+                    ) : logExport === 'failed' ? (
+                      <div className="settings-hint" role="alert">
+                        <span className="text-[var(--error)]">{tSettings('general.logsExportFailedRetry')}</span>
+                      </div>
+                    ) : (
+                      <p className="settings-hint">{tSettings('general.logsDescription')}</p>
+                    )}
                   </div>
                   <button
                     type="button"
-                    onClick={async () => {
-                      setLogExporting(true);
-                      try {
-                        const result = await apiGetJson<{
-                          success: boolean;
-                          path?: string;
-                          error?: string;
-                        }>('/api/logs/export');
-                        if (result.success && result.path) {
-                          toast.success(
-                            tSettings('general.logsExported', {
-                              path: result.path,
-                            }),
-                          );
-                        } else {
-                          toast.error(
-                            result.error ||
-                              tSettings('general.logsExportFailed'),
-                          );
-                        }
-                      } catch {
-                        toast.error(tSettings('general.logsExportFailedRetry'));
-                      } finally {
-                        setLogExporting(false);
-                      }
-                    }}
-                    disabled={logExporting}
+                    onClick={exportLogs}
+                    disabled={logExport === 'exporting'}
                     className="settings-action shrink-0"
                   >
-                    {logExporting ? (
+                    {logExport === 'exporting' ? (
                       <>
                         <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
                         {tSettings('general.logsExporting')}

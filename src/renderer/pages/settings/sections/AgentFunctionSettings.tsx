@@ -1,12 +1,10 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { useRuntimeDetections } from "@/hooks/useRuntimeDetections";
 import { useTranslation } from "react-i18next";
 import RuntimeSelector from "@/components/RuntimeSelector";
 import {
   normalizeChatQueueResponseMode,
   type AppConfig,
 } from "@/config/types";
-import type { RuntimeDetections } from "../../../../shared/types/runtime";
 import {
   AGENT_RUNTIME_DISTRIBUTION_POLICY,
   defaultIntegratedRuntimeType,
@@ -22,26 +20,7 @@ export default function AgentFunctionSettings({
   updateConfig,
 }: AgentFunctionSettingsProps) {
   const { t: tSettings } = useTranslation("settings");
-  const [detections, setDetections] = useState<RuntimeDetections>({
-    builtin: { installed: true },
-    dsh: { installed: false },
-    antigravity: { installed: false },
-    "claude-code": { installed: false },
-    codex: { installed: false },
-  });
-  useEffect(() => {
-    let active = true;
-    void invoke<RuntimeDetections>("cmd_detect_runtimes")
-      .then((result) => {
-        if (active) setDetections(result);
-      })
-      .catch((error) =>
-        console.error("[runtime] Default environment detection failed:", error),
-      );
-    return () => {
-      active = false;
-    };
-  }, []);
+  const { detections, detecting, detectionFailed } = useRuntimeDetections();
   const responseMode = normalizeChatQueueResponseMode(config.chatQueueResponseMode);
 
   return (
@@ -60,7 +39,10 @@ export default function AgentFunctionSettings({
                 config.defaultIntegratedRuntime,
               )}
               detections={detections}
+              detecting={detecting}
+              detectionFailed={detectionFailed}
               variant="panel"
+              restoreTriggerFocus
               integratedOnly
               onChange={(runtime) =>
                 void updateConfig({
@@ -74,11 +56,7 @@ export default function AgentFunctionSettings({
         <div className="settings-row">
           <div className="settings-copy">
             <p className="settings-label">{tSettings("general.queueModeTitle")}</p>
-            <p className="settings-hint">
-              {responseMode === "turn"
-                ? tSettings("general.queueTurnDescription")
-                : tSettings("general.queueRealtimeDescription")}
-            </p>
+            <p className="settings-hint">{tSettings("general.queueModeDescription")}</p>
           </div>
           <div className="settings-segment" role="group" aria-label={tSettings("general.queueModeTitle")}>
             {(["realtime", "turn"] as const).map((mode) => (
@@ -88,7 +66,7 @@ export default function AgentFunctionSettings({
                 aria-pressed={responseMode === mode}
                 onClick={() => void updateConfig({ chatQueueResponseMode: mode })}
               >
-                {mode === "turn" ? tSettings("general.queueTurn") : tSettings("general.queueRealtime")}
+                {mode === "turn" ? tSettings("general.queueSendTurn") : tSettings("general.queueSendRealtime")}
               </button>
             ))}
           </div>

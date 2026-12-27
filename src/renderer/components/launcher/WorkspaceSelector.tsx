@@ -32,6 +32,7 @@ import { useTranslation } from 'react-i18next';
 import { Popover } from '@/components/ui/Popover';
 import { type Project } from '@/config/types';
 import { getFolderName } from '@/types/tab';
+import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { shortenPathForDisplay } from '@/utils/pathDetection';
 import { workspacePathsEqual } from '@/../shared/workspacePath';
 import WorkspaceIcon from './WorkspaceIcon';
@@ -43,6 +44,8 @@ interface WorkspaceSelectorProps {
     onSelect: (project: Project) => void;
     onAddFolder?: () => void;
     variant?: 'launcher' | 'panel';
+    /** Keep keyboard focus on this field after selection or Escape in settings. */
+    restoreTriggerFocus?: boolean;
     /** Let settings that store a workspace override clear it and follow the default. */
     followDefault?: { label: string; onSelect: () => void };
     /** Promote a project to default workspace. When omitted (e.g. caller has no
@@ -87,16 +90,25 @@ export default function WorkspaceSelector({
     onAddFolder,
     onSetDefault,
     variant = 'launcher',
+    restoreTriggerFocus = false,
     followDefault,
 }: WorkspaceSelectorProps) {
     const { t } = useTranslation('launcher');
     const [isOpen, setIsOpen] = useState(false);
     const triggerRef = useRef<HTMLButtonElement>(null);
 
+    function handleEscape(event: React.KeyboardEvent) {
+        if (!restoreTriggerFocus || !isOpen || event.key !== 'Escape' || isImeComposingEvent(event)) return;
+        event.stopPropagation();
+        triggerRef.current?.focus({ preventScroll: true });
+        setIsOpen(false);
+    }
+
     const handleSelect = useCallback((project: Project) => {
+        if (restoreTriggerFocus) triggerRef.current?.focus({ preventScroll: true });
         onSelect(project);
         setIsOpen(false);
-    }, [onSelect]);
+    }, [onSelect, restoreTriggerFocus]);
 
     // Single sorted list: default first, others by lastOpened desc. Memoized
     // to avoid re-sorting on every render — list size scales with project
@@ -124,7 +136,11 @@ export default function WorkspaceSelector({
                 ref={triggerRef}
                 type="button"
                 aria-expanded={isOpen}
-                onClick={() => setIsOpen(!isOpen)}
+                onKeyDown={handleEscape}
+                onClick={(event) => {
+                    if (restoreTriggerFocus && !isOpen) event.currentTarget.focus({ preventScroll: true });
+                    setIsOpen(!isOpen);
+                }}
                 className={`${variant === 'panel'
                     ? 'flex w-full min-w-0 items-center gap-3 rounded-lg border border-[var(--line)] px-3 py-2 text-sm text-[var(--ink)]'
                     : 'inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)]'
@@ -154,12 +170,13 @@ export default function WorkspaceSelector({
                  *  Popover's DEFAULT_CHROME ships `overflow-hidden` for
                  *  rounded-corner clipping; nested div is the correct way to
                  *  add scroll without fighting Tailwind's class order. */}
-                <div className="max-h-72 overflow-y-auto py-1">
+                <div className="max-h-72 overflow-y-auto py-1" onKeyDown={handleEscape}>
                     {followDefault && (
                         <button
                             type="button"
                             aria-pressed={!selectedProject}
                             onClick={() => {
+                                if (restoreTriggerFocus) triggerRef.current?.focus({ preventScroll: true });
                                 followDefault.onSelect();
                                 setIsOpen(false);
                             }}

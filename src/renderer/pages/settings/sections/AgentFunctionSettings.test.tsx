@@ -19,11 +19,11 @@ describe('Agent function settings', () => {
     const user = userEvent.setup();
     const updateConfig = vi.fn().mockResolvedValue(undefined);
     render(<AgentFunctionSettings config={{}} updateConfig={updateConfig} />);
-    expect(screen.getByText('Agent 功能设置')).toBeInTheDocument();
-    expect(screen.getByText('默认 Agent 运行环境').compareDocumentPosition(screen.getByText('队列响应模式')))
+    expect(screen.getByText('Agent 行为')).toBeInTheDocument();
+    expect(screen.getByText('默认运行环境').compareDocumentPosition(screen.getByText('AI 工作时发送新消息')))
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-    expect(screen.getByText('修改后默认以此运行环境运行，可在 Agent 设置中单独修改')).toBeInTheDocument();
-    await waitFor(() => expect(invoke).toHaveBeenCalledWith('cmd_detect_runtimes'));
+    expect(screen.getByText('仅用于未指定运行环境的 Agent 新对话，已有会话不变。')).toBeInTheDocument();
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('cmd_detect_runtimes', { force: false }));
     expect(updateConfig).not.toHaveBeenCalled();
     const trigger = screen.getByRole('button', { name: 'MyAgents (Claude Agent SDK)' });
     await user.click(trigger);
@@ -41,12 +41,29 @@ describe('Agent function settings', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
+  it('distinguishes a pending or failed runtime check from an uninstalled runtime', async () => {
+    const user = userEvent.setup();
+    let rejectDetection!: (error: Error) => void;
+    vi.mocked(invoke).mockReturnValueOnce(new Promise((_, reject) => { rejectDetection = reject; }));
+    const updateConfig = vi.fn();
+    render(<AgentFunctionSettings config={{}} updateConfig={updateConfig} />);
+    await user.click(screen.getByRole('button', { name: 'MyAgents (Claude Agent SDK)' }));
+    expect(screen.getByText('正在检测…')).toBeInTheDocument();
+    rejectDetection(new Error('unavailable'));
+    expect(await screen.findByText('检测失败')).toBeInTheDocument();
+    expect(screen.queryByText('未安装')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /MyAgents \(DeepSeek Harness\)/ })).toBeDisabled();
+    expect(updateConfig).not.toHaveBeenCalled();
+  });
+
   it('keeps the queue control independent of the default runtime', async () => {
     const user = userEvent.setup();
     const updateConfig = vi.fn().mockResolvedValue(undefined);
     render(<AgentFunctionSettings config={{ defaultIntegratedRuntime: 'dsh', chatQueueResponseMode: 'realtime' }} updateConfig={updateConfig} />);
     expect(screen.getByRole('button', { name: 'MyAgents (DeepSeek Harness)' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: '轮次响应' }));
+    expect(screen.getByText('仅影响你手动发送的消息')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '尽快发送' })).toHaveAttribute('aria-pressed', 'true');
+    await user.click(screen.getByRole('button', { name: '本轮结束后' }));
     expect(updateConfig).toHaveBeenCalledExactlyOnceWith({ chatQueueResponseMode: 'turn' });
   });
 });

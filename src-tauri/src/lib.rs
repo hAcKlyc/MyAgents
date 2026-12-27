@@ -644,7 +644,9 @@ pub fn run() {
             floating_ball::cmd_fb_open_desktop_pet_settings,
             // OS notification + click-to-foreground deep-link (v0.2.14)
             notification::cmd_show_notification,
+            notification::cmd_get_notification_permission,
             notification::cmd_request_notification_permission,
+            notification::cmd_open_notification_settings,
             notification_badge::cmd_set_notification_badge,
             app_route::cmd_take_pending_app_route,
             space_cloud::notifications::cmd_notification_get_snapshot,

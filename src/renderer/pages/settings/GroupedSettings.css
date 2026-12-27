@@ -198,6 +198,34 @@
   outline-offset: 2px;
 }
 
+.settings-inline-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.settings-inline-feedback > :is(span, button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.settings-inline-feedback > button {
+  color: var(--accent);
+  border-radius: var(--theme-radius-sm);
+}
+
+.settings-inline-feedback > button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.settings-inline-feedback > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .settings-shortcut {
   display: inline-flex;
   align-items: center;
@@ -261,6 +289,25 @@
 
   .settings-proxy-fields > :first-child {
     grid-column: 1 / -1;
+  }
+}
+
+/* Keep integrated runtime names legible before switching to stacked controls. */
+.settings-page[data-section="general"] .settings-control {
+  max-width: 100%;
+}
+
+.settings-page[data-section="general"] .settings-hint {
+  text-wrap: pretty;
+}
+
+@container settings-page (max-width: 490px) {
+  .settings-page[data-section="general"] .settings-row > :is(.settings-control, .settings-segment, .appearance-options) {
+    width: 100%;
+  }
+
+  .settings-page[data-section="general"] .settings-segment > button {
+    flex: 1 1 0;
   }
 }
 
