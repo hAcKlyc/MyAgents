@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
@@ -171,23 +172,76 @@ describe('Ubuntu settings availability', () => {
     await i18n.changeLanguage('en-US');
   });
 
+  it.each([
+    {
+      current: 'Simplified Chinese',
+      choices: ['System', 'Simplified Chinese', 'English'],
+      next: 'English',
+      patch: { uiLanguage: 'en-US' },
+    },
+    {
+      current: 'System default browser',
+      choices: ['Built-in browser', 'System default browser'],
+      next: 'Built-in browser',
+      patch: { openChatLinksInSystemBrowser: false },
+    },
+  ])('preserves the General selector for $current across dismissal and selection', async ({ current, choices, next, patch }) => {
+    const user = userEvent.setup();
+    settingsMocks.config.uiLanguage = 'zh-CN';
+    settingsMocks.config.openChatLinksInSystemBrowser = true;
+    const { container } = render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const trigger = await screen.findByRole('button', { name: current });
+    await user.click(trigger);
+    // The options are portaled, separate from the trigger and appearance mode buttons.
+    const options = screen.getAllByRole('button').filter(button => !container.contains(button));
+    expect(options.map(item => item.textContent)).toEqual(choices);
+    expect(options.filter(item => item.querySelector('[data-selected-indicator]')).map(item => item.textContent))
+      .toEqual([current]);
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(settingsMocks.updateConfig).not.toHaveBeenCalled();
+
+    await user.click(trigger);
+    await user.click(screen.getByRole('button', { name: next }));
+    expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith(patch);
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
+
   it('uses the Agent workspace selector and the same defaultWorkspacePath as Launcher', async () => {
+    const user = userEvent.setup();
     const project = (id: string, displayName: string, extra: Partial<Project> = {}): Project => ({
       id, name: id, displayName, path: `/agents/${id}`, lastOpened: '2026-10-02T00:00:00Z',
       providerId: null, permissionMode: null, ...extra,
     });
-    stableProjects.push(project('alpha', 'Agent Alpha'), project('beta', 'Agent Beta'),
+    stableProjects.push(project('beta', 'Agent Beta'), project('alpha', 'Agent Alpha'),
+      project('gamma', 'Agent Gamma', { lastOpened: '2026-10-03T00:00:00Z' }),
       project('hidden', 'Hidden Agent', { hidden: true }),
       project('archived', 'Archived Agent', { archivedAt: '2026-10-01T00:00:00Z' }));
     settingsMocks.config.defaultWorkspacePath = '/agents/alpha';
     render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
     const trigger = await screen.findByRole('button', { name: 'Agent Alpha' });
-    fireEvent.click(trigger);
+    await user.click(trigger);
     expect(screen.getByText('Agent Workspaces')).toBeInTheDocument();
     expect(screen.queryByText('Hidden Agent')).not.toBeInTheDocument();
     expect(screen.queryByText('Archived Agent')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Agent Beta/ }));
-    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ defaultWorkspacePath: '/agents/beta' })));
+    const options = screen.getAllByRole('button', { name: /^Agent (Alpha|Beta|Gamma)/ }).filter(item => item !== trigger);
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAccessibleName(/Agent Alpha/);
+    expect(within(options[0]).getByText('Default')).toBeInTheDocument();
+    expect(options[1]).toHaveAccessibleName(/Agent Gamma/);
+    expect(options[2]).toHaveAccessibleName(/Agent Beta/);
+    expect(options.map(item => item.getAttribute('aria-pressed'))).toEqual(['true', 'false', 'false']);
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(settingsMocks.updateConfig).not.toHaveBeenCalled();
+    await user.click(trigger);
+    await user.click(screen.getByRole('button', { name: /Agent Beta/ }));
+    expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith({
+      defaultWorkspacePath: '/agents/beta', defaultWorkspaceProjectId: 'beta',
+    });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('redirects a saved desktop-pet route and removes unsupported/update controls without changing config', async () => {

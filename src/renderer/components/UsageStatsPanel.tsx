@@ -1,21 +1,14 @@
 /**
  * UsageStatsPanel - Global token usage statistics panel for Settings page
  */
-import {
-  ArrowDownLeftIcon,
-  ArrowUpRightIcon,
-  ChartIcon,
-  DatabaseIcon,
-  LoaderIcon,
-  MessageIcon,
-  UserIcon,
-} from '@/components/icons';
+import { LoaderIcon } from '@/components/icons';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { getGlobalStats, type GlobalStats } from '@/api/sessionClient';
 import { getAllProviders } from '@/config/services/providerService';
 import { formatTokens } from '@/utils/formatTokens';
+import './UsageStatsPanel.css';
 
 type TimeRange = '7d' | '30d' | '60d';
 
@@ -104,28 +97,25 @@ export default function UsageStatsPanel() {
             : null;
 
     return (
-        <div className="space-y-6">
-            {/* Header */}
-            <div className="flex items-center justify-between">
-                <div>
-                    <h2 className="text-lg font-semibold text-[var(--ink)]">{t('usageStats.title')}</h2>
-                    <p className="mt-1 text-sm text-[var(--ink-muted)]">{t('usageStats.description')}</p>
-                </div>
-                <div className="flex items-center gap-2">
+        <div className="@container space-y-6 text-[var(--ink)] tabular-nums">
+            <header className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="settings-page-title">{t('usageStats.title')}</h2>
+                <div className="flex flex-wrap items-center justify-end gap-3">
                     {isLoading && stats && (
                         <span className="flex items-center gap-1.5 text-xs text-[var(--ink-muted)]" role="status">
                             <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
                             {t('usageStats.loading')}
                         </span>
                     )}
-                    <div className="flex gap-1 rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-1">
+                    <div className="flex gap-0.5 rounded-md bg-[var(--paper-inset)] p-0.5">
                         {TIME_RANGES.map((r) => (
                             <button
                                 key={r}
                                 onClick={() => setRange(r)}
-                                className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                                aria-pressed={range === r}
+                                className={`min-h-7 rounded-sm px-3 text-xs font-medium transition-colors @sm:min-w-15 ${
                                     range === r
-                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
+                                        ? 'bg-[var(--paper-elevated)] text-[var(--ink)] shadow-xs'
                                         : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
                                 }`}
                             >
@@ -134,7 +124,7 @@ export default function UsageStatsPanel() {
                         ))}
                     </div>
                 </div>
-            </div>
+            </header>
 
             {isLoading && !stats ? (
                 <div className="flex h-48 items-center justify-center gap-2 text-[var(--ink-muted)]" role="status">
@@ -147,17 +137,18 @@ export default function UsageStatsPanel() {
                 </div>
             ) : stats ? (
                 <>
-                    {/* Summary Cards */}
-                    <SummaryCards stats={stats} totalTokens={totalTokens} />
-
-                    {/* Daily Trend Chart */}
-                    <DailyTrendChart daily={stats.daily} totalTokens={totalTokens} />
+                    <section
+                        className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4 @2xl:px-6 @2xl:py-5"
+                        aria-label={t('usageStats.description')}
+                    >
+                        <SummaryMetrics stats={stats} totalTokens={totalTokens} />
+                        <DailyTrendChart daily={stats.daily} />
+                    </section>
 
                     {/* Model Distribution Table */}
                     <ModelTable
                         key={loadedStats?.range}
                         byModel={stats.byModel}
-                        totalTokens={totalTokens}
                         providerInfoMap={providerInfoMap}
                     />
                 </>
@@ -166,60 +157,30 @@ export default function UsageStatsPanel() {
     );
 }
 
-// ============= Summary Cards =============
-
-function SummaryCards({ stats, totalTokens }: { stats: GlobalStats; totalTokens: number }) {
+function SummaryMetrics({ stats: { summary }, totalTokens }: { stats: GlobalStats; totalTokens: number }) {
     const { t } = useTranslation('app');
-    const cards = [
-        {
-            label: t('usageStats.summary.totalTokens'),
-            value: formatTokens(totalTokens),
-            icon: ChartIcon,
-        },
-        {
-            label: t('usageStats.summary.inputTokens'),
-            value: formatTokens(stats.summary.totalInputTokens),
-            icon: ArrowUpRightIcon,
-        },
-        {
-            label: t('usageStats.summary.outputTokens'),
-            value: formatTokens(stats.summary.totalOutputTokens),
-            icon: ArrowDownLeftIcon,
-        },
-        {
-            label: t('usageStats.summary.cacheInput'),
-            value: formatTokens(stats.summary.totalCacheReadTokens + stats.summary.totalCacheCreationTokens),
-            icon: DatabaseIcon,
-        },
-        {
-            label: t('usageStats.summary.turnCount'),
-            value: String(stats.summary.turnCount),
-            icon: MessageIcon,
-        },
-        {
-            label: t('usageStats.summary.humanQueryCount'),
-            value: String(stats.summary.humanQueryCount),
-            icon: UserIcon,
-        },
+    const metrics = [
+        [t('usageStats.summary.totalTokens'), formatTokens(totalTokens)],
+        [t('usageStats.summary.inputTokens'), formatTokens(summary.totalInputTokens)],
+        [t('usageStats.summary.outputTokens'), formatTokens(summary.totalOutputTokens)],
+        [t('usageStats.summary.cacheInput'), formatTokens(summary.totalCacheReadTokens + summary.totalCacheCreationTokens)],
+        [t('usageStats.summary.turnCount'), String(summary.turnCount)],
+        [t('usageStats.summary.humanQueryCount'), String(summary.humanQueryCount)],
     ];
 
     return (
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            {cards.map((card) => (
-                <div
-                    key={card.label}
-                    className="rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4"
-                >
-                    <div className="flex items-center gap-2 text-[var(--ink-muted)]">
-                        <card.icon className="h-4 w-4" />
-                        <span className="text-xs">{card.label}</span>
-                    </div>
-                    <div className="mt-2 text-2xl font-semibold text-[var(--ink)]">
-                        {card.value}
-                    </div>
+        <dl className="usage-metrics grid grid-cols-2 gap-3 border-b border-[var(--line)] pb-5 @sm:grid-cols-3">
+            {metrics.map(([label, value], index) => (
+                <div key={label} className="self-end">
+                    <dt className="text-xs leading-5 text-[var(--ink-muted)]">{label}</dt>
+                    <dd className={`mt-1 leading-8 tracking-tight ${index === 0
+                        ? 'text-2xl font-semibold @2xl:text-3xl'
+                        : 'text-lg font-medium @2xl:text-xl'}`}>
+                        {value}
+                    </dd>
                 </div>
             ))}
-        </div>
+        </dl>
     );
 }
 
@@ -236,7 +197,7 @@ interface TooltipState {
     humanQueryCount: number;
 }
 
-function DailyTrendChart({ daily, totalTokens }: { daily: GlobalStats['daily']; totalTokens: number }) {
+function DailyTrendChart({ daily }: { daily: GlobalStats['daily'] }) {
     const { t } = useTranslation('app');
     const containerRef = useRef<HTMLDivElement>(null);
     const [tooltip, setTooltip] = useState<TooltipState | null>(null);
@@ -247,13 +208,13 @@ function DailyTrendChart({ daily, totalTokens }: { daily: GlobalStats['daily']; 
         setHoveredIndex(null);
     }, []);
 
-    const handleBarHover = useCallback((e: React.MouseEvent<SVGRectElement>, index: number, day: GlobalStats['daily'][number]) => {
+    const handleBarHover = useCallback((e: React.MouseEvent<HTMLDivElement>, index: number, day: GlobalStats['daily'][number]) => {
         const containerEl = containerRef.current;
         if (!containerEl) return;
         const rect = containerEl.getBoundingClientRect();
         setTooltip({
             x: e.clientX - rect.left,
-            y: e.clientY - rect.top - 10,
+            y: e.clientY - rect.top,
             containerWidth: containerEl.clientWidth,
             date: day.date,
             inputTokens: day.inputTokens,
@@ -264,134 +225,105 @@ function DailyTrendChart({ daily, totalTokens }: { daily: GlobalStats['daily']; 
         setHoveredIndex(index);
     }, []);
 
+    const heading = <h3 className="text-base font-semibold">{t('usageStats.dailyTrend')}</h3>;
     if (daily.length === 0) {
         return (
-            <div>
-                <div className="mb-3 flex items-center justify-between">
-                    <h3 className="text-sm font-semibold text-[var(--ink)]">{t('usageStats.dailyTrend')}</h3>
-                </div>
-                <div className="flex h-48 items-center justify-center rounded-lg border border-[var(--line)] text-sm text-[var(--ink-muted)]">
+            <div className="pt-5">
+                {heading}
+                <div className="flex h-48 items-center justify-center text-sm text-[var(--ink-muted)]">
                     {t('usageStats.empty')}
                 </div>
             </div>
         );
     }
 
+    // Four equal intervals. Round each step up to a single significant digit.
     const maxTotal = Math.max(...daily.map(d => d.inputTokens + d.outputTokens), 1);
-
-    const chartHeight = 200;
-    const chartPaddingTop = 16;
-    const chartPaddingX = 12;
-
-    // Use a fixed viewBox width; bars scale proportionally with xMidYMax meet
-    const svgWidth = 800;
-    const dayCount = daily.length;
-    const barGap = Math.max(2, Math.min(8, (svgWidth - chartPaddingX * 2) / dayCount * 0.15));
-    const barWidth = Math.max(4, ((svgWidth - chartPaddingX * 2) - (dayCount - 1) * barGap) / dayCount);
-
-    // X-axis label rotation — degrades gracefully when bars get tight:
-    //   • barSlot ≥ 26 (~7-day range): horizontal, anchor middle
-    //   • 16 ≤ barSlot < 26 (~30-day range): tilt -45°, anchor end
-    //   • barSlot < 16 (~60-day range): vertical -90°, anchor end
-    // Bottom padding grows with rotation so rotated labels don't get clipped.
-    const barSlot = barWidth + barGap;
-    const labelAngle = barSlot >= 26 ? 0 : barSlot >= 16 ? -45 : -90;
-    const chartPaddingBottom = labelAngle === 0 ? 28 : labelAngle === -45 ? 44 : 56;
-    const barAreaHeight = chartHeight - chartPaddingTop - chartPaddingBottom;
-
+    const unit = 10 ** Math.max(0, Math.floor(Math.log10(maxTotal / 4)));
+    const step = Math.ceil(maxTotal / (4 * unit)) * unit;
+    // Sample real dates only. Some ranges omit days without usage.
+    const labelCount = Math.min(7, daily.length);
     return (
-        <div>
-            <div className="mb-3 flex items-center justify-between">
-                <h3 className="text-sm font-semibold text-[var(--ink)]">{t('usageStats.dailyTrend')}</h3>
-                <span className="text-xs text-[var(--ink-muted)]">
-                    {t('usageStats.totalConsumption', { tokens: formatTokens(totalTokens) })}
-                </span>
+        <div className="usage-trend pt-5">
+            <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
+                {heading}
+                <div className="flex gap-4 text-xs text-[var(--ink-muted)]">
+                    <span className="flex items-center gap-1.5">
+                        <span className="size-2.5 rounded bg-[var(--usage-input)]" />
+                        {t('usageStats.legend.input')}
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                        <span className="size-2.5 rounded bg-[var(--usage-output)]" />
+                        {t('usageStats.legend.output')}
+                    </span>
+                </div>
             </div>
             <div
                 ref={containerRef}
-                className="relative rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-4"
+                className="usage-plot relative mr-3 mb-7 ml-12 text-xs text-[var(--ink-muted)]"
                 onMouseLeave={handleMouseLeave}
             >
-                <svg
-                    width="100%"
-                    height={chartHeight}
-                    viewBox={`0 0 ${svgWidth} ${chartHeight}`}
-                    preserveAspectRatio="xMidYMax meet"
-                    className="w-full"
-                >
+                {[0, 1, 2, 3, 4].map(tick => (
+                    <div
+                        key={tick}
+                        className={`absolute w-full border-t border-[var(--line)] ${tick ? 'border-dashed' : ''}`}
+                        style={{ bottom: `${tick * 25}%` }}
+                        aria-hidden="true"
+                    >
+                        <span className="absolute right-full mr-2 -translate-y-1/2">
+                            {formatTokens(tick * step).replace(/\.0([KM])$/, '$1')}
+                        </span>
+                    </div>
+                ))}
+                <div className="absolute inset-0 flex" role="list" aria-label={t('usageStats.dailyTrend')}>
                     {daily.map((day, i) => {
-                        const x = chartPaddingX + i * (barWidth + barGap);
                         const total = day.inputTokens + day.outputTokens;
-                        const totalH = Math.max((total / maxTotal) * barAreaHeight, 2);
-                        const inputH = total > 0 ? (day.inputTokens / total) * totalH : totalH / 2;
-                        const outputH = totalH - inputH;
-                        const barY = chartPaddingTop + barAreaHeight - totalH;
-                        const isHovered = hoveredIndex === i;
-                        const dateLabel = day.date.slice(5); // "MM-DD"
-
                         return (
-                            <g key={day.date}>
-                                {/* Hover hitbox */}
-                                <rect
-                                    x={x}
-                                    y={chartPaddingTop}
-                                    width={barWidth}
-                                    height={barAreaHeight}
-                                    fill="transparent"
-                                    onMouseMove={(e) => handleBarHover(e, i, day)}
-                                    style={{ cursor: 'pointer' }}
-                                />
-                                {/* Input (bottom) */}
-                                <rect
-                                    x={x}
-                                    y={barY + outputH}
-                                    width={barWidth}
-                                    height={inputH}
-                                    rx={0}
-                                    fill={isHovered ? 'var(--accent)' : 'var(--accent-warm-muted)'}
-                                    pointerEvents="none"
-                                    style={{ transition: 'fill 0.15s' }}
-                                />
-                                {/* Output (top) */}
-                                <rect
-                                    x={x}
-                                    y={barY}
-                                    width={barWidth}
-                                    height={outputH}
-                                    rx={barWidth > 4 ? 3 : 1}
-                                    fill={isHovered ? 'var(--accent)' : 'var(--accent)'}
-                                    opacity={isHovered ? 0.7 : 0.4}
-                                    pointerEvents="none"
-                                    style={{ transition: 'opacity 0.15s' }}
-                                />
-                                {/* X-axis label — rotates when bars get crowded.
-                                    Pivot is the bar's bottom-center; with `textAnchor="end"`
-                                    the rotated label hangs down-left from that point, which
-                                    reads naturally for both -45° tilt and -90° vertical. */}
-                                <text
-                                    x={x + barWidth / 2}
-                                    y={chartHeight - 6}
-                                    textAnchor={labelAngle === 0 ? 'middle' : 'end'}
-                                    transform={labelAngle ? `rotate(${labelAngle} ${x + barWidth / 2} ${chartHeight - 6})` : undefined}
-                                    fill="var(--ink-muted)"
-                                    fontSize="9"
-                                    fontFamily="inherit"
-                                    pointerEvents="none"
-                                >
-                                    {dateLabel}
-                                </text>
-                            </g>
+                            <div
+                                key={day.date}
+                                role="listitem"
+                                aria-label={day.date}
+                                className={`flex flex-1 cursor-crosshair items-end justify-center rounded-t ${hoveredIndex === i ? 'bg-[var(--accent-warm-subtle)]' : ''}`}
+                                onMouseMove={(e) => handleBarHover(e, i, day)}
+                            >
+                                {total ? (
+                                    <div
+                                        className="flex min-h-0.5 w-2/3 max-w-12 flex-col overflow-hidden rounded-t"
+                                        style={{ height: `${total / step * 25}%` }}
+                                    >
+                                        <span className="bg-[var(--usage-output)]" style={{ flexGrow: day.outputTokens }} />
+                                        <span className="bg-[var(--usage-input)]" style={{ flexGrow: day.inputTokens }} />
+                                    </div>
+                                ) : (
+                                    <span className="h-0.5 w-1/2 max-w-3 rounded bg-[var(--line-strong)]" />
+                                )}
+                            </div>
                         );
                     })}
-                </svg>
+                </div>
+                {Array.from({ length: labelCount }, (_, i) => {
+                    const index = Math.round(i * (daily.length - 1) / Math.max(1, labelCount - 1));
+                    const minor = labelCount > 4 && i % 2 === 1 && i !== labelCount - 1;
+                    return (
+                        <span
+                            key={index}
+                            className={`absolute top-full mt-2 -translate-x-1/2 whitespace-nowrap ${minor ? 'hidden @lg:block' : ''}`}
+                            style={{ left: `${(index + 0.5) / daily.length * 100}%` }}
+                        >
+                            {daily[index].date.slice(5)}
+                        </span>
+                    );
+                })}
 
                 {/* Tooltip */}
                 {tooltip && (
                     <div
-                        className="pointer-events-none absolute z-10 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 shadow-lg"
+                        role="tooltip"
+                        className="pointer-events-none absolute z-10 w-max max-w-full rounded-md border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 shadow-md"
                         style={{
-                            left: Math.min(tooltip.x, (tooltip.containerWidth || 300) - 180),
-                            top: Math.max(tooltip.y - 70, 4),
+                            left: tooltip.x < tooltip.containerWidth / 2 ? tooltip.x + 12 : undefined,
+                            right: tooltip.x >= tooltip.containerWidth / 2 ? tooltip.containerWidth - tooltip.x + 12 : undefined,
+                            top: `clamp(0px, ${tooltip.y - 60}px, 100% - 120px)`,
                         }}
                     >
                         <div className="text-xs font-medium text-[var(--ink)]">{tooltip.date}</div>
@@ -403,18 +335,6 @@ function DailyTrendChart({ daily, totalTokens }: { daily: GlobalStats['daily']; 
                         </div>
                     </div>
                 )}
-
-                {/* Legend */}
-                <div className="mt-2 flex items-center justify-center gap-4 text-xs text-[var(--ink-muted)]">
-                    <div className="flex items-center gap-1.5">
-                        <div className="h-2.5 w-2.5 rounded-sm" style={{ backgroundColor: 'var(--accent-warm-muted)' }} />
-                        <span>{t('usageStats.legend.input')}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                        <div className="h-2.5 w-2.5 rounded-sm opacity-40" style={{ backgroundColor: 'var(--accent)' }} />
-                        <span>{t('usageStats.legend.output')}</span>
-                    </div>
-                </div>
             </div>
         </div>
     );
@@ -425,9 +345,8 @@ function DailyTrendChart({ daily, totalTokens }: { daily: GlobalStats['daily']; 
 const ALL_VENDOR = '__all__';
 const OTHER_VENDOR = '__other__';
 
-function ModelTable({ byModel, totalTokens, providerInfoMap }: {
+function ModelTable({ byModel, providerInfoMap }: {
     byModel: GlobalStats['byModel'];
-    totalTokens: number;
     providerInfoMap: Record<string, ProviderDisplayInfo>;
 }) {
     const { t } = useTranslation('app');
@@ -474,20 +393,31 @@ function ModelTable({ byModel, totalTokens, providerInfoMap }: {
         (sum, [, data]) => sum + data.inputTokens + data.outputTokens, 0,
     );
 
+    const highest = filteredModels[0]?.[1];
+    const maxTokens = highest ? highest.inputTokens + highest.outputTokens : 0;
+
     return (
-        <div>
-            <div className="mb-3 flex flex-wrap items-center gap-2">
-                <h3 className="mr-1 text-sm font-semibold text-[var(--ink)]">{t('usageStats.modelDistribution')}</h3>
+        <section>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-semibold">{t('usageStats.modelDistribution')}</h3>
+                    {selectedVendor !== ALL_VENDOR && (
+                        <span className="text-xs text-[var(--ink-muted)]">
+                            {t('usageStats.totalConsumption', { tokens: formatTokens(filteredTotal) })}
+                        </span>
+                    )}
+                </div>
                 {vendors.length > 2 && (
-                    <div className="flex gap-1 rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-1">
+                    <div className="flex flex-wrap gap-0.5">
                         {vendors.map((v) => (
                             <button
                                 key={v}
                                 onClick={() => setSelectedVendor(v)}
-                                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                                aria-pressed={selectedVendor === v}
+                                className={`min-h-7 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                                     selectedVendor === v
-                                        ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                                        : 'text-[var(--ink-muted)] hover:text-[var(--ink)]'
+                                        ? 'bg-[var(--paper-inset)] text-[var(--ink)]'
+                                        : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                                 }`}
                             >
                                 {v === ALL_VENDOR ? t('usageStats.vendors.all') : v === OTHER_VENDOR ? t('usageStats.vendors.other') : v}
@@ -495,69 +425,55 @@ function ModelTable({ byModel, totalTokens, providerInfoMap }: {
                         ))}
                     </div>
                 )}
-                <span className="ml-auto text-xs text-[var(--ink-muted)]">
-                    {t('usageStats.totalConsumption', { tokens: formatTokens(selectedVendor === ALL_VENDOR ? totalTokens : filteredTotal) })}
-                </span>
             </div>
-            <div className="overflow-x-auto rounded-lg border border-[var(--line)]">
-                <table className="w-full text-sm">
-                    <thead className="bg-[var(--paper-elevated)]">
+            <div className="overflow-x-auto rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)]">
+                <table className="usage-models w-full text-sm">
+                    <thead className="bg-[var(--paper)] text-xs font-medium text-[var(--ink-muted)]">
                         <tr>
-                            <th className="px-4 py-2 text-left text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.model')}
-                            </th>
-                            <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.totalTokens')}
-                            </th>
-                            <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.input')}
-                            </th>
-                            <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.output')}
-                            </th>
-                            <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.cacheInput')}
-                            </th>
-                            <th className="px-4 py-2 text-right text-xs font-medium text-[var(--ink-muted)]">
-                                {t('usageStats.table.count')}
-                            </th>
+                            <th>{t('usageStats.table.model')}</th>
+                            <th>{t('usageStats.table.totalTokens')}</th>
+                            <th>{t('usageStats.table.input')}</th>
+                            <th>{t('usageStats.table.output')}</th>
+                            <th>{t('usageStats.table.cacheInput')}</th>
+                            <th>{t('usageStats.table.count')}</th>
                         </tr>
                     </thead>
-                    <tbody className="divide-y divide-[var(--line)]">
+                    <tbody className="text-[var(--ink-secondary)]">
                         {filteredModels.map(([key, data]) => {
                             const providerInfo = data.providerId ? providerInfoMap[data.providerId] : undefined;
                             const providerLabel = providerInfo?.name ?? data.providerId;
+                            const tokens = data.inputTokens + data.outputTokens;
                             return (
-                            <tr key={key}>
-                                <td className="px-4 py-2 text-[var(--ink)]">
-                                    <div>{data.model ?? key}</div>
-                                    {providerLabel && (
-                                        <div className="mt-0.5 text-xs text-[var(--ink-muted)]">
-                                            {providerLabel}
+                                <tr key={key} className="border-t border-[var(--line-subtle)] hover:bg-[var(--hover-bg)]">
+                                    <td className="text-[var(--ink)]">
+                                        <div>{data.model ?? key}</div>
+                                        {providerLabel && (
+                                            <div className="text-xs text-[var(--ink-muted)]">{providerLabel}</div>
+                                        )}
+                                    </td>
+                                    <td className="font-medium text-[var(--ink)]">
+                                        <div className="ml-auto flex max-w-32 items-center justify-end gap-3">
+                                            {maxTokens > 0 && (
+                                                <span className="mr-auto hidden h-1 w-14 rounded bg-[var(--line-subtle)] @2xl:block" aria-hidden="true">
+                                                    <span
+                                                        className="block h-full rounded bg-[var(--accent)] opacity-70"
+                                                        style={{ width: `${tokens / maxTokens * 100}%` }}
+                                                    />
+                                                </span>
+                                            )}
+                                            {formatTokens(tokens)}
                                         </div>
-                                    )}
-                                </td>
-                                <td className="px-4 py-2 text-right font-medium text-[var(--ink)]">
-                                    {formatTokens(data.inputTokens + data.outputTokens)}
-                                </td>
-                                <td className="px-4 py-2 text-right text-[var(--ink-muted)]">
-                                    {formatTokens(data.inputTokens)}
-                                </td>
-                                <td className="px-4 py-2 text-right text-[var(--ink-muted)]">
-                                    {formatTokens(data.outputTokens)}
-                                </td>
-                                <td className="px-4 py-2 text-right text-[var(--ink-muted)]">
-                                    {formatTokens(data.cacheReadTokens + data.cacheCreationTokens)}
-                                </td>
-                                <td className="px-4 py-2 text-right text-[var(--ink-muted)]">
-                                    {data.count}
-                                </td>
-                            </tr>
+                                    </td>
+                                    <td>{formatTokens(data.inputTokens)}</td>
+                                    <td>{formatTokens(data.outputTokens)}</td>
+                                    <td>{formatTokens(data.cacheReadTokens + data.cacheCreationTokens)}</td>
+                                    <td>{data.count}</td>
+                                </tr>
                             );
                         })}
                     </tbody>
                 </table>
             </div>
-        </div>
+        </section>
     );
 }

@@ -1,0 +1,91 @@
+.settings-row.appearance-row {
+  flex-wrap: wrap;
+  padding-block: 18px 14px;
+}
+
+.appearance-options {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  width: min(100%, 20.75rem);
+}
+
+.appearance-options button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 6px;
+}
+
+.appearance-preview {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1.84;
+  overflow: hidden;
+  border-radius: var(--theme-radius-sm);
+}
+
+.appearance-options button[aria-pressed="true"] .appearance-preview {
+  box-shadow: 0 0 0 2px var(--paper-elevated), 0 0 0 4px var(--accent);
+}
+
+.appearance-options button[aria-pressed="false"]:hover .appearance-preview {
+  box-shadow: 0 0 0 2px var(--paper-elevated), 0 0 0 3px var(--line-strong);
+}
+
+/* One paired landscape. The system option shows half of each scene. */
+.appearance-scene {
+  position: absolute;
+  inset: 0;
+  background: url('../../../assets/settings/appearance.webp') 62% top / auto 203% no-repeat;
+  color-scheme: light;
+}
+
+.appearance-night {
+  background-position: 62% bottom;
+  color-scheme: dark;
+}
+
+.appearance-scene + .appearance-night {
+  clip-path: inset(0 0 0 50%);
+}
+
+/* The window pictured inside the preview must keep its illustrated scheme,
+   regardless of which scheme is active on the surrounding page. */
+.appearance-scene::before {
+  content: '';
+  position: absolute;
+  inset: 35% 26% 0 9%;
+  border-radius: 5px 5px 0 0;
+  --rail: color-mix(in srgb, CanvasText 8%, Canvas);
+  --rule: color-mix(in srgb, CanvasText 22%, Canvas);
+  background:
+    linear-gradient(var(--accent), var(--accent)) 6% 35% / 21% 13% no-repeat,
+    linear-gradient(var(--rule), var(--rule)) 72% 37% / 42% 7% no-repeat,
+    linear-gradient(var(--rule), var(--rule)) 59% 58% / 29% 7% no-repeat,
+    linear-gradient(to right, var(--rail) 32%, Canvas 32%);
+  box-shadow: var(--theme-shadow-sm);
+}
+
+.appearance-scene::after {
+  content: '';
+  position: absolute;
+  top: 43%;
+  left: 13%;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--error);
+  box-shadow: 5px 0 var(--warning), 10px 0 var(--success);
+}
+
+@container settings-page (max-width: 540px) {
+  .appearance-options {
+    width: min(100%, 17rem);
+    gap: 12px;
+  }
+}
+
+@container settings-page (max-width: 460px) {
+  .appearance-options {
+    width: 100%;
+  }
+}

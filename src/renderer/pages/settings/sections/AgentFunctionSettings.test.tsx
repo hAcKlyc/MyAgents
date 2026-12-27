@@ -25,11 +25,20 @@ describe('Agent function settings', () => {
     expect(screen.getByText('修改后默认以此运行环境运行，可在 Agent 设置中单独修改')).toBeInTheDocument();
     await waitFor(() => expect(invoke).toHaveBeenCalledWith('cmd_detect_runtimes'));
     expect(updateConfig).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'MyAgents (Claude Agent SDK)' }));
+    const trigger = screen.getByRole('button', { name: 'MyAgents (Claude Agent SDK)' });
+    await user.click(trigger);
+    const options = screen.getAllByRole('button', { name: /^MyAgents \(/ }).filter(item => item !== trigger);
+    expect(options.map(item => item.textContent)).toEqual(['MyAgents (Claude Agent SDK)', 'MyAgents (DeepSeek Harness)']);
+    expect(options.map(item => item.getAttribute('aria-pressed'))).toEqual(['true', 'false']);
     expect(screen.queryByText('Codex CLI')).not.toBeInTheDocument();
     expect(screen.queryByText('Claude Code CLI')).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(updateConfig).not.toHaveBeenCalled();
+    await user.click(trigger);
     await user.click(screen.getByRole('button', { name: /MyAgents \(DeepSeek Harness\)/ }));
     expect(updateConfig).toHaveBeenCalledExactlyOnceWith({ defaultIntegratedRuntime: 'dsh' });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('keeps the queue control independent of the default runtime', async () => {

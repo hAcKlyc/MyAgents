@@ -1,8 +1,6 @@
 import {
   CheckIcon,
-  DownloadIcon,
   ExternalIcon as ExternalLinkIcon,
-  FolderOpenIcon,
   LinkIcon,
   LoaderIcon,
   RefreshIcon,
@@ -18,6 +16,7 @@ import { useTranslation } from 'react-i18next';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { ExternalLink } from '@/components/ExternalLink';
 import OverlayBackdrop from '@/components/OverlayBackdrop';
+import Tip from '@/components/Tip';
 import { useToast } from '@/components/Toast';
 import WorkspaceSelector from '@/components/launcher/WorkspaceSelector';
 import { isProjectActiveForUser, type Project } from '@/config/types';
@@ -96,13 +95,7 @@ export function PetStyleCard({
     const previewActive = previewHovered || previewFocused;
 
     return (
-        <div
-            className={`group relative rounded-xl border bg-[var(--paper)] transition-all ${
-                active
-                    ? 'border-[var(--accent)] shadow-[0_0_0_3px_var(--accent-warm-subtle)]'
-                    : 'border-[var(--line)] hover:border-[var(--ink-subtle)] hover:bg-[var(--paper-elevated)]'
-            }`}
-        >
+        <div className="group relative min-w-0">
             <button
                 type="button"
                 onClick={onSelect}
@@ -111,27 +104,35 @@ export function PetStyleCard({
                 onFocus={() => setPreviewFocused(true)}
                 onBlur={() => setPreviewFocused(false)}
                 disabled={deleting}
-                className={`flex min-h-28 w-full items-center gap-4 rounded-xl p-4 text-left transition-opacity disabled:cursor-wait disabled:opacity-70 ${
-                    removable ? 'pr-12' : ''
+                aria-pressed={active}
+                className={`flex h-full w-full items-center gap-4 rounded-lg border py-2 pr-10 pl-3.5 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:cursor-wait disabled:opacity-70 @[461px]:flex-col @[461px]:gap-2.5 @[461px]:px-3 @[461px]:pt-3 @[461px]:pb-4 @[461px]:text-center ${
+                    active
+                        ? 'border-[var(--accent)] bg-[color-mix(in_srgb,var(--accent)_4%,var(--paper-elevated))] ring-2 ring-[var(--accent-warm-subtle)]'
+                        : 'border-[var(--line)] bg-[var(--paper-elevated)] hover:border-[var(--line-strong)]'
                 }`}
             >
-                <div className="flex h-20 w-20 shrink-0 items-center justify-center">
+                {active && (
+                    <span className="absolute top-1/2 right-3 z-10 grid size-4.5 -translate-y-1/2 place-items-center rounded-full bg-[var(--accent)] text-[var(--on-accent)] @[461px]:top-3 @[461px]:translate-y-0">
+                        <CheckIcon aria-hidden="true" className="size-3.5" strokeWidth={2.5} />
+                    </span>
+                )}
+                {/* The atlas uses fixed frame offsets. Scale the entire preview without
+                    changing those offsets or the native desktop pet's display size. */}
+                <div className="grid h-21 shrink-0 place-items-center @[461px]:h-30 @[660px]:h-38">
                     <PetSprite
                         pack={pack}
+                        className="@[461px]:scale-[1.4] @[660px]:scale-[1.8]"
                         animation="idle"
                         playback={derivePetPreviewPlayback(previewActive)}
                         title={pack.displayName}
                     />
                 </div>
-                <div className="min-w-0 flex-1">
-                    <div className="flex min-w-0 items-center gap-2">
-                        <span className="line-clamp-1 min-w-0 text-base font-semibold text-[var(--ink)]">
-                            {pack.displayName}
-                        </span>
-                        {active && <CheckIcon className="h-4 w-4 shrink-0 text-[var(--accent)]" />}
-                    </div>
+                <div className="min-w-0 max-w-full">
+                    <span title={pack.displayName} className={`block truncate text-sm font-medium ${active ? 'text-[color-mix(in_srgb,var(--accent)_82%,var(--ink))]' : 'text-[var(--ink)]'}`}>
+                        {pack.displayName}
+                    </span>
                     {description && (
-                        <p className="mt-1 line-clamp-2 text-sm leading-6 text-[var(--ink-muted)]">
+                        <p title={description} className="mt-1 line-clamp-2 text-xs leading-relaxed text-[var(--ink-muted)] [overflow-wrap:anywhere]">
                             {description}
                         </p>
                     )}
@@ -145,7 +146,7 @@ export function PetStyleCard({
                         onDelete();
                     }}
                     disabled={deleting}
-                    className={`absolute right-3 top-3 inline-flex h-8 w-8 items-center justify-center rounded-full border border-[var(--line)] bg-[var(--paper-elevated)] text-[var(--ink-muted)] shadow-sm transition-all hover:border-[var(--error)] hover:bg-[var(--error-bg)] hover:text-[var(--error)] focus:opacity-100 focus:outline-none focus:ring-2 focus:ring-[var(--error-subtle)] disabled:cursor-wait ${
+                    className={`compact-action absolute top-1 left-1 z-10 bg-[var(--paper-elevated)] text-[var(--ink-muted)] transition-opacity hover:bg-[var(--error-bg)] hover:text-[var(--error)] focus:opacity-100 disabled:cursor-wait @[461px]:top-2 @[461px]:left-2 ${
                         deleting ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
                     }`}
                     aria-label={t('floatingBallPet.deletePackAria', { name: pack.displayName })}
@@ -541,7 +542,7 @@ export default function FloatingBallPetSettings() {
     }, [importPaths, registerZone, unregisterZone]);
 
     return (
-        <div className="mx-auto max-w-4xl px-4 py-8 sm:px-8">
+        <div className="settings-page settings-page-wide">
             <PetdexImportDialog
                 open={petdexDialogOpen}
                 value={petdexUrl}
@@ -559,198 +560,157 @@ export default function FloatingBallPetSettings() {
                     setDeleteTarget(null);
                 }}
             />
-            <div className="mb-8">
-                <h2 className="text-xl font-semibold text-[var(--ink)]">{t('floatingBallPet.title')}</h2>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-[var(--ink-muted)]">
-                    {t('floatingBallPet.description')}
-                </p>
-            </div>
+            <h2 className="settings-page-title">{t('floatingBallPet.title')}</h2>
 
-            <div className="space-y-6">
-                <section className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 sm:p-5">
-                    <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
-                        <div>
-                            <h3 className="text-base font-medium text-[var(--ink)]">{t('floatingBallPet.enableTitle')}</h3>
-                            <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                                {t('floatingBallPet.enableDescription')}
-                            </p>
-                        </div>
-                        <button
-                            type="button"
-                            onClick={() => void setEnabled(!config.floatingBallEnabled)}
-                            className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                                config.floatingBallEnabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-                            }`}
-                            aria-pressed={!!config.floatingBallEnabled}
-                        >
-                            <span
-                                className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                                    config.floatingBallEnabled ? 'translate-x-5' : 'translate-x-0'
-                                }`}
-                            />
-                        </button>
+            <section className="settings-surface">
+                <div className="settings-row">
+                    <div className="settings-copy">
+                        <p className="settings-label">{t('floatingBallPet.enableTitle')}</p>
                     </div>
-                </section>
-
-                <section className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 sm:p-5">
-                    <h3 className="text-base font-medium text-[var(--ink)]">{t('floatingBallPet.generalTitle')}</h3>
-                    <div className="mt-4 flex flex-col items-stretch gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
-                        <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium text-[var(--ink)]">{t('floatingBallPet.workspaceBindingTitle')}</p>
-                            <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                                {t('floatingBallPet.workspaceBindingDescription')}
-                            </p>
-                        </div>
-                        <div className="w-full shrink-0 sm:w-72">
-                            <WorkspaceSelector
-                                projects={workspaceProjects}
-                                selectedProject={boundProject}
-                                defaultWorkspacePath={config.defaultWorkspacePath}
-                                variant="panel"
-                                onSelect={setWorkspaceBinding}
-                                followDefault={{
-                                    label: t('floatingBallPet.followDefaultWorkspace'),
-                                    onSelect: () => void setWorkspaceBinding(null),
-                                }}
-                            />
-                        </div>
+                    <button
+                        type="button"
+                        onClick={() => void setEnabled(!config.floatingBallEnabled)}
+                        className="settings-toggle"
+                        aria-label={t('floatingBallPet.enableTitle')}
+                        aria-pressed={!!config.floatingBallEnabled}
+                    >
+                        <span />
+                    </button>
+                </div>
+                <div className="settings-row">
+                    <div className="settings-copy">
+                        <p className="settings-label">{t('floatingBallPet.workspaceBindingTitle')}</p>
+                        <p className="settings-hint">{t('floatingBallPet.workspaceBindingDescription')}</p>
                     </div>
-                    <div className="mt-4 flex flex-col items-start gap-4 border-t border-[var(--line)] pt-4 sm:flex-row sm:items-center sm:justify-between sm:gap-6">
-                        <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium text-[var(--ink)]">{t('floatingBallPet.hoverPeekTitle')}</p>
-                            <p className="mt-1 text-sm text-[var(--ink-muted)]">
-                                {t('floatingBallPet.hoverPeekDescription')}
-                            </p>
-                        </div>
-                        <button
-                            type="button"
-                            onClick={async () => {
-                                const next = !hoverPeekEnabled;
-                                await updateConfig({ floatingBallHoverPeekEnabled: next });
-                                notifyBallConfigChanged();
-                                toast.success(next
-                                    ? t('floatingBallPet.toasts.hoverPeekEnabled')
-                                    : t('floatingBallPet.toasts.hoverPeekDisabled'));
+                    <div className="settings-control w-60">
+                        <WorkspaceSelector
+                            projects={workspaceProjects}
+                            selectedProject={boundProject}
+                            defaultWorkspacePath={config.defaultWorkspacePath}
+                            variant="panel"
+                            onSelect={setWorkspaceBinding}
+                            followDefault={{
+                                label: t('floatingBallPet.followDefaultWorkspace'),
+                                onSelect: () => void setWorkspaceBinding(null),
                             }}
-                            className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                                hoverPeekEnabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-                            }`}
-                            aria-pressed={hoverPeekEnabled}
-                        >
-                            <span
-                                className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                                    hoverPeekEnabled ? 'translate-x-5' : 'translate-x-0'
-                                }`}
-                            />
-                        </button>
+                        />
                     </div>
-                </section>
+                </div>
+                <div className="settings-row">
+                    <div className="settings-copy">
+                        <p className="settings-label">{t('floatingBallPet.hoverPeekTitle')}</p>
+                        <p className="settings-hint">{t('floatingBallPet.hoverPeekDescription')}</p>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={async () => {
+                            const next = !hoverPeekEnabled;
+                            await updateConfig({ floatingBallHoverPeekEnabled: next });
+                            notifyBallConfigChanged();
+                            toast.success(next
+                                ? t('floatingBallPet.toasts.hoverPeekEnabled')
+                                : t('floatingBallPet.toasts.hoverPeekDisabled'));
+                        }}
+                        className="settings-toggle"
+                        aria-label={t('floatingBallPet.hoverPeekTitle')}
+                        aria-pressed={hoverPeekEnabled}
+                    >
+                        <span />
+                    </button>
+                </div>
+            </section>
 
-                <section className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 sm:p-5">
-                    <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between sm:gap-4">
-                        <div>
-                            <h3 className="text-base font-medium text-[var(--ink)]">{t('floatingBallPet.petStyleTitle')}</h3>
-                            <p className="mt-1 max-w-2xl text-sm leading-6 text-[var(--ink-muted)]">
-                                {t('floatingBallPet.petStyleDescription')}
-                            </p>
-                        </div>
+            <section className="settings-group">
+                <div className="flex items-center justify-between gap-4">
+                    <h3 className="settings-group-title">{t('floatingBallPet.petStyleTitle')}</h3>
+                    <Tip label={t('floatingBallPet.refreshImported')} align="end">
                         <button
                             type="button"
                             onClick={() => void refreshInstalled()}
-                            className="self-end rounded-lg p-2 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] sm:self-auto"
-                            title={t('floatingBallPet.refreshImported')}
+                            className="compact-action text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
+                            aria-label={t('floatingBallPet.refreshImported')}
                         >
-                            {loadingInstalled ? <LoaderIcon className="h-4 w-4 animate-spin" /> : <RefreshIcon className="h-4 w-4" />}
+                            {loadingInstalled ? <LoaderIcon className="size-4 animate-spin" /> : <RefreshIcon className="size-4" />}
+                        </button>
+                    </Tip>
+                </div>
+
+                <div className="grid grid-cols-1 gap-2.5 @[461px]:grid-cols-3 @[461px]:gap-3 @[660px]:gap-4">
+                    {stylePacks.map((pack) => (
+                        <PetStyleCard
+                            key={pack.id}
+                            pack={pack}
+                            active={(config.floatingBallAppearance ?? 'pet') === 'pet' && selectedPetId === pack.id}
+                            deleting={deletingPetId === pack.id}
+                            removable={pack.source === 'imported'}
+                            onSelect={() => void selectPetPack(pack)}
+                            onDelete={() => setDeleteTarget(pack)}
+                        />
+                    ))}
+                </div>
+
+                <div
+                    ref={dropZoneRef}
+                    className={`mt-1.5 flex flex-wrap items-center justify-center gap-3 rounded-lg border border-dashed px-3 py-4 transition-colors @[660px]:justify-between @[660px]:px-4.5 ${
+                        isDragging && activeZoneId === 'floating-pet-import'
+                            ? 'border-[var(--accent)] bg-[var(--accent-warm-subtle)]'
+                            : 'border-[var(--line-strong)]'
+                    }`}
+                >
+                    <Tip label={t('floatingBallPet.dropImportDescription')} disabled={isDragging} wrap>
+                        <span tabIndex={0} aria-description={t('floatingBallPet.dropImportDescription')} className="flex items-center gap-2.5 rounded-md text-sm text-[var(--ink-muted)] focus-visible:outline-2 focus-visible:outline-[var(--accent)]">
+                            <UploadCloudIcon className="size-5 shrink-0" />
+                            {t('floatingBallPet.dropImportTitle')}
+                        </span>
+                    </Tip>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                        <button
+                            type="button"
+                            onClick={() => void importFromCodex()}
+                            disabled={importing}
+                            className="settings-action"
+                        >
+                            {importing && <LoaderIcon className="size-4 animate-spin" />}
+                            {t('floatingBallPet.importFromCodex')}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => void chooseFile()}
+                            disabled={importing}
+                            className="settings-action"
+                        >
+                            {t('floatingBallPet.chooseZip')}
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setPetdexDialogOpen(true)}
+                            disabled={importing}
+                            className="settings-action"
+                        >
+                            {t('floatingBallPet.importFromPetdex')}
                         </button>
                     </div>
-
-                    <div className="grid gap-3 md:grid-cols-2">
-                        {stylePacks.map((pack) => (
-                            <PetStyleCard
-                                key={pack.id}
-                                pack={pack}
-                                active={(config.floatingBallAppearance ?? 'pet') === 'pet' && selectedPetId === pack.id}
-                                deleting={deletingPetId === pack.id}
-                                removable={pack.source === 'imported'}
-                                onSelect={() => void selectPetPack(pack)}
-                                onDelete={() => setDeleteTarget(pack)}
-                            />
-                        ))}
-                    </div>
-
-                    <div
-                        ref={dropZoneRef}
-                        className={`mt-5 rounded-xl border border-dashed p-8 transition-colors ${
-                            isDragging && activeZoneId === 'floating-pet-import'
-                                ? 'border-[var(--accent)] bg-[var(--accent-warm-subtle)]'
-                                : 'border-[var(--line-strong)] bg-[var(--paper)]'
-                        }`}
-                    >
-                        <div className="flex min-h-44 w-full flex-col items-center justify-center text-center">
-                            <UploadCloudIcon className="h-8 w-8 text-[var(--ink-muted)]" />
-                            <h4 className="mt-4 text-base font-semibold text-[var(--ink)]">{t('floatingBallPet.dropImportTitle')}</h4>
-                            <p className="mt-2 max-w-xl whitespace-normal break-words text-sm leading-6 text-[var(--ink-muted)]">
-                                {t('floatingBallPet.dropImportDescription')}
-                            </p>
-                            <div className="mt-5 flex w-full flex-col items-stretch gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-2 shadow-sm lg:w-auto lg:flex-row lg:items-center lg:gap-3">
-                                <button
-                                    type="button"
-                                    onClick={() => void importFromCodex()}
-                                    disabled={importing}
-                                    className="inline-flex w-full min-w-0 flex-wrap items-center justify-center gap-2 whitespace-normal rounded-lg bg-[var(--button-primary-bg)] px-4 py-2 text-sm font-semibold text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-wait disabled:opacity-70 lg:w-auto"
-                                >
-                                    {importing ? <LoaderIcon className="h-4 w-4 animate-spin" /> : <DownloadIcon className="h-4 w-4" />}
-                                    {t('floatingBallPet.importFromCodex')}
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => void chooseFile()}
-                                    disabled={importing}
-                                    className="inline-flex w-full min-w-0 flex-wrap items-center justify-center gap-2 whitespace-normal rounded-lg border border-[var(--line)] bg-[var(--paper)] px-4 py-2 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--paper-inset)] disabled:cursor-wait disabled:opacity-70 lg:w-auto"
-                                >
-                                    <FolderOpenIcon className="h-4 w-4" />
-                                    {t('floatingBallPet.chooseZip')}
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => setPetdexDialogOpen(true)}
-                                    disabled={importing}
-                                    className="inline-flex w-full min-w-0 flex-wrap items-center justify-center gap-2 whitespace-normal rounded-lg border border-[var(--line)] bg-[var(--paper)] px-4 py-2 text-sm font-semibold text-[var(--ink)] transition-colors hover:bg-[var(--paper-inset)] disabled:cursor-wait disabled:opacity-70 lg:w-auto"
-                                >
-                                    <LinkIcon className="h-4 w-4" />
-                                    {t('floatingBallPet.importFromPetdex')}
-                                </button>
-                            </div>
-                        </div>
-                    </div>
-                </section>
-
-                <section className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-4 sm:p-5">
-                    <h3 className="text-base font-medium text-[var(--ink)]">{t('floatingBallPet.downloadSitesTitle')}</h3>
-                    <div className="mt-4 grid gap-3 md:grid-cols-2">
+                </div>
+                <nav aria-label={t('floatingBallPet.downloadSitesTitle')} className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-[var(--ink-muted)]">
+                    <span>{t('floatingBallPet.downloadSitesTitle')}</span>
+                    <Tip label={t('floatingBallPet.petdexSiteDescription')}>
                         <ExternalLink
                             href="https://petdex.dev"
-                            className="flex items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-sm text-[var(--ink)] transition-colors hover:border-[var(--ink-subtle)] hover:bg-[var(--paper-inset)]"
+                            className="inline-flex items-center gap-1 py-1 text-[var(--ink-secondary)] transition-colors hover:text-[var(--accent)]"
                         >
-                            <span>
-                                <span className="block font-semibold">Petdex</span>
-                                <span className="mt-1 block text-[var(--ink-muted)]">{t('floatingBallPet.petdexSiteDescription')}</span>
-                            </span>
-                            <ExternalLinkIcon className="h-4 w-4 text-[var(--ink-muted)]" />
+                            Petdex <ExternalLinkIcon className="size-3" />
                         </ExternalLink>
+                    </Tip>
+                    <Tip label={t('floatingBallPet.githubSiteDescription')}>
                         <ExternalLink
                             href="https://github.com/topics/codex-pet"
-                            className="flex items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--paper)] p-4 text-sm text-[var(--ink)] transition-colors hover:border-[var(--ink-subtle)] hover:bg-[var(--paper-inset)]"
+                            className="inline-flex items-center gap-1 py-1 text-[var(--ink-secondary)] transition-colors hover:text-[var(--accent)]"
                         >
-                            <span>
-                                <span className="block font-semibold">GitHub Topic</span>
-                                <span className="mt-1 block text-[var(--ink-muted)]">{t('floatingBallPet.githubSiteDescription')}</span>
-                            </span>
-                            <ExternalLinkIcon className="h-4 w-4 text-[var(--ink-muted)]" />
+                            GitHub Topic <ExternalLinkIcon className="size-3" />
                         </ExternalLink>
-                    </div>
-                </section>
-            </div>
+                    </Tip>
+                </nav>
+            </section>
         </div>
     );
 }

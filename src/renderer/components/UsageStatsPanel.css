@@ -1,0 +1,74 @@
+@container (min-width: 44rem) {
+  .usage-metrics {
+    grid-template-columns: 1.2fr 1fr 1fr 1.25fr 1fr 1fr;
+  }
+
+  .usage-metrics > :nth-child(4) {
+    border-inline-start: 1px solid var(--line);
+    padding-inline-start: 3cqw;
+  }
+}
+
+.usage-trend {
+  --usage-input: color-mix(in srgb, var(--accent-warm) 38%, var(--paper-elevated));
+  --usage-output: color-mix(in srgb, var(--accent) 92%, var(--paper-elevated));
+}
+
+[data-color-scheme='dark'] .usage-trend {
+  --usage-input: color-mix(in srgb, var(--accent-warm) 52%, var(--paper-elevated));
+  --usage-output: color-mix(in srgb, var(--accent) 82%, var(--ink));
+}
+
+.usage-plot {
+  height: clamp(144px, 20cqw, 180px);
+}
+
+.usage-models :is(th, td) {
+  padding: 8px;
+  text-align: end;
+  white-space: nowrap;
+}
+
+.usage-models th {
+  padding-block: 10px;
+  font-weight: inherit;
+}
+
+.usage-models :is(th, td):first-child {
+  padding-inline-start: 20px;
+  text-align: start;
+  min-width: 9rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.usage-models :is(th, td):last-child {
+  padding-inline-end: 20px;
+}
+
+/* Keep each value identifiable when the numeric columns scroll. */
+@container (max-width: 36rem) {
+  .usage-models :is(th, td) {
+    padding-inline: 6px;
+  }
+
+  .usage-models :is(th, td):last-child {
+    padding-inline-end: 12px;
+  }
+
+  .usage-models :is(th, td):first-child {
+    position: sticky;
+    inset-inline-start: 0;
+    padding-inline-start: 12px;
+    background-color: var(--paper-elevated);
+    box-shadow: 1px 0 var(--line);
+  }
+
+  .usage-models th:first-child {
+    background-color: var(--paper);
+  }
+
+  .usage-models tbody tr:hover td:first-child {
+    background-image: linear-gradient(var(--hover-bg), var(--hover-bg));
+  }
+}

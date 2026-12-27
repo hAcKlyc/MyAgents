@@ -42,11 +42,11 @@ export function ConnectedAgentWorkspaces({
   if (!workspaces.length) return null;
 
   return (
-    <section className="@container mb-7">
-      <h2 className="text-base leading-6 font-semibold text-[var(--ink)]">
+    <section className="settings-group @container">
+      <h2 className="settings-group-title">
         {t('agentSettings.botRegistry.connectedWorkspaces')}
       </h2>
-      <div className="mt-3 grid grid-cols-1 gap-2 @[469px]:grid-cols-2 @[469px]:gap-3 @[669px]:grid-cols-3 @[669px]:gap-4">
+      <div className="grid grid-cols-1 gap-2 @[469px]:grid-cols-2 @[469px]:gap-3 @[669px]:grid-cols-3 @[669px]:gap-4">
         {workspaces.map(({ project, platforms }) => {
           const name = workspaceDisplayName(project);
           const action = t('agentSettings.botRegistry.openAgentSettings', { name });
@@ -61,7 +61,7 @@ export function ConnectedAgentWorkspaces({
               aria-description={description.join(' · ')}
               title={action}
               onClick={() => onOpenWorkspace(project)}
-              className="flex min-w-0 items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-3 text-left text-sm text-[var(--ink)] transition-colors hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--line))] hover:bg-[var(--accent-warm-subtle)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] @[469px]:p-3.5 @[669px]:p-4"
+              className="flex min-w-0 items-center gap-3 rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] p-3 text-left text-sm text-[var(--ink)] transition-colors hover:border-[color-mix(in_srgb,var(--accent)_55%,var(--line))] hover:bg-[var(--accent-warm-subtle)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] @[469px]:p-3.5 @[669px]:p-4"
             >
               <span className="relative shrink-0">
                 <WorkspaceIcon icon={project.icon} size={34} className="@max-[469px]:size-6.5" />

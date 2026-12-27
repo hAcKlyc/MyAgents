@@ -10,7 +10,7 @@
 | --- | --- |
 | 侧栏、Tab、工作区、会话树 | [窗口布局](design/app_shell.md#2-布局与响应式) · [Tab](design/app_shell.md#3-顶部-tab) · [全局侧栏](design/app_shell.md#4-全局侧栏) · [工作区与会话树](design/app_shell.md#5-工作区与会话树) |
 | 账号、通知、小助理、搜索、文件树与工作 Agent | [Shell 弹层](design/app_shell.md#7-通知小助理与-shell-弹层) · [历史搜索与右侧工作区](design/app_shell.md#8-搜索与右侧工作区) |
-| 全局设置、Agent 模式与新对话默认值 | [设置](design/app_shell.md#settings) · [Agent 设置](design/app_shell.md#10-agent-设置) · [输入区配置范围](design/launcher_and_composer.md#配置作用范围) |
+| 全局设置、Agent 模式与新对话默认值 | [分组式设置](#58-分组式设置) · [设置](design/app_shell.md#settings) · [Agent 设置](design/app_shell.md#10-agent-设置) · [输入区配置范围](design/launcher_and_composer.md#配置作用范围) |
 | 渠道、主对话绑定与 Team AI | [消息渠道](design/app_shell.md#消息渠道与绑定) · [Team AI 聊天管理](design/app_shell.md#team-ai) |
 | 技能与工具、技能与命令、子 Agent | [全局与工作区操作范围](design/app_shell.md#技能与工具) · [文件与能力](design/app_shell.md#文件与能力) |
 | 协作空间、Space Goal、Issue、工具市集、跨设备开放 | [Space](design/app_shell.md#space-协作空间) · [AgentNet](design/app_shell.md#agentnet-多设备组网) |
@@ -135,6 +135,20 @@
 界面用 [自绘图标](../src/renderer/components/icons/AppIcons.tsx)，沿用 20 格画布、圆头圆角和选中填色。文件用 [FileIcon](../src/renderer/components/file-icon/)，工作区头像用 `WorkspaceIcon`，创建和编辑共用 `WorkspaceIconGrid`。Runtime 标识和模型名称分开表达。
 
 稳定文案进入 [i18n](tech_docs/i18n_architecture.md)。保留用户内容、日志和上游原始报错。时间与数量按语言环境格式化，窄窗和长译文下仍可辨认对象、状态和主动作。
+
+### 5.8 分组式设置
+
+在[全局设置](design/app_shell.md#settings)中，按用户需要一起比较或调整的偏好分组。使用[分组式设置样式](../src/renderer/pages/settings/GroupedSettings.css)统一页面、分组和行。模型供应商、消息渠道、宠物样式等独立资源保留各自的卡片，统计图表和明细表按可用宽度排版。
+
+| 层级 | 排版与行为 |
+| --- | --- |
+| 页面 | 页面标题 20px，组间留白 24px。表单正文最宽 704px，图表与资源列表最宽 832px。两种页面以较宽内容区的左缘为起点，切换时标题保持对齐 |
+| 分组 | 16px 半粗体标题放在容器外，组内共享一层 `paper-elevated` 底色和 `line` 描边。标题与内容之间留约 10px。独立设置行可省去重复的组标题 |
+| 设置行 | 左侧为 14px 设置名，右侧为当前值或操作。普通行至少 52px，有说明时约 68px 起。行间细线随内容左右内缩 20px。允许长译文和错误信息撑高行 |
+| 辅助说明 | 12px，使用 `ink-muted`。只补充影响范围、条件、例外与后果。保留凭据权限、耗电和需要重启等重要提示。用「外观模式」和选项表达明暗选择即可 |
+| 控件 | 紧凑表单控件高约 32–36px。开关、分段选择和下拉菜单按第 5.6 节选用。只读快捷键用静态键帽，可录入的组合键提供编辑标记与焦点反馈 |
+
+以实际内容区宽度响应。窄窗优先收紧内边距，空间不足时控件换到下一行。布局样式只作用于收起的控件，菜单内部继续由原组件负责。检查长选项、分组、图标和色块、当前值、禁用原因、滚动位置、键盘操作以及 Esc 关闭后焦点返回。亮暗主题和中英文都应覆盖。
 
 ## 6. 布局与滚动
 

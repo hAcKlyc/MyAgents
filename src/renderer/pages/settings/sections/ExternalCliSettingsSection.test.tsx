@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -280,15 +282,26 @@ describe('ExternalCliSettingsSection', () => {
   });
 
   it('anchors the toggle thumb inside the fixed-width settings track', async () => {
+    const user = userEvent.setup();
+    // Vitest stubs CSS imports. Load the shared track styles to check both positions.
+    const css = readFileSync(resolve(__dirname, '../GroupedSettings.css'), 'utf8');
+    render(<style>{css}</style>);
     renderSection();
 
     const toggle = await screen.findByRole('switch');
-    expect(toggle).toHaveClass('h-6', 'w-11', 'shrink-0');
-    expect(toggle.querySelector('span')).toHaveClass(
-      'left-0.5',
-      'top-0.5',
-      'translate-x-0',
-      'bg-[var(--toggle-thumb)]',
-    );
+    await waitFor(() => expect(toggle).toBeEnabled());
+    const thumb = toggle.querySelector('span')!;
+    const trackStyle = getComputedStyle(toggle);
+    const thumbStyle = getComputedStyle(thumb);
+    expect(trackStyle.position).toBe('relative');
+    expect(thumbStyle.position).toBe('absolute');
+    expect(thumbStyle.top).toBe(thumbStyle.left);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+    expect(thumbStyle.transform).not.toContain('translateX');
+
+    await user.click(toggle);
+    await waitFor(() => expect(toggle).toHaveAttribute('aria-checked', 'true'));
+    const travel = parseFloat(trackStyle.width) - parseFloat(thumbStyle.width) - 2 * parseFloat(thumbStyle.left);
+    expect(getComputedStyle(thumb).transform).toBe(`translateX(${travel}px)`);
   });
 });

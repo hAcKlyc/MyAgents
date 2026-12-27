@@ -51,8 +51,9 @@ export function ThemePresetSelect({
       onChange={persistTheme}
       disabled={isSaving}
       showSelectedSuffix
-      size="md"
-      className="w-56 shrink-0"
+      size="toolbar"
+      className="settings-control w-56"
+      popoverMinWidth={224}
     />
   );
 }

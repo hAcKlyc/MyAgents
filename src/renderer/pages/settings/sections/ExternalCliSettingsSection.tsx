@@ -6,7 +6,6 @@ import {
   LoaderIcon,
   RefreshIcon,
   ShieldAlertIcon,
-  TerminalIcon,
 } from '@/components/icons';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -164,149 +163,119 @@ export function ExternalCliSettingsSection() {
       : '';
 
   return (
-    <div className="mx-auto max-w-3xl space-y-6 px-8 py-8">
-      <div>
-        <div className="flex items-center gap-2">
-          <TerminalIcon className="h-5 w-5 text-[var(--ink-secondary)]" />
-          <h2 className="text-lg font-semibold text-[var(--ink)]">
-            {t('externalCli.title')}
-          </h2>
-        </div>
-        <p className="mt-1 text-sm text-[var(--ink-muted)]">
-          {t('externalCli.description')}
-        </p>
-      </div>
-
-      <section className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-        <div className="flex items-center justify-between gap-4">
-          <div>
-            <h3 className="text-sm font-semibold text-[var(--ink)]">
-              {t('externalCli.enableTitle')}
-            </h3>
-            <p className="mt-1 text-xs text-[var(--ink-muted)]">
-              {t('externalCli.enableDescription')}
-            </p>
-          </div>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={state?.enabled === true}
-            disabled={!state || busy}
-            onClick={() => void updateEnabled(!(state?.enabled === true))}
-            className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${state?.enabled ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'} disabled:opacity-50`}
-          >
-            <span
-              className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${state?.enabled ? 'translate-x-5' : 'translate-x-0'}`}
-            />
-          </button>
-        </div>
-
-        {state?.enabled && (
-          <div className="mt-5 space-y-4 border-t border-[var(--line)] pt-5">
-            <div>
-              <label className="text-xs font-medium text-[var(--ink-muted)]">
-                {t('externalCli.tokenLabel')}
-              </label>
-              <div className="mt-1 flex gap-2">
-                <code className="min-w-0 flex-1 overflow-hidden text-ellipsis rounded-lg bg-[var(--paper-inset)] px-3 py-2 text-xs text-[var(--ink)]">
-                  {revealed ? state.token : '••••••••••••••••••••••••'}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => setRevealed((value) => !value)}
-                  className="rounded-lg border border-[var(--line)] p-2 text-[var(--ink-muted)] hover:text-[var(--ink)]"
-                  aria-label={t(
-                    revealed
-                      ? 'externalCli.hideToken'
-                      : 'externalCli.showToken',
-                  )}
-                >
-                  {revealed ? (
-                    <EyeOffIcon className="h-4 w-4" />
-                  ) : (
-                    <EyeIcon className="h-4 w-4" />
-                  )}
-                </button>
-                <button
-                  type="button"
-                  disabled={!state.token}
-                  onClick={() =>
-                    void copy(state.token ?? '', 'externalCli.tokenCopied')
-                  }
-                  className="rounded-lg border border-[var(--line)] p-2 text-[var(--ink-muted)] hover:text-[var(--ink)] disabled:opacity-50"
-                  aria-label={t('externalCli.copyToken')}
-                >
-                  <CopyIcon className="h-4 w-4" />
-                </button>
-              </div>
-              <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                {t('externalCli.createdAt', { value: createdAt })}
-              </p>
+    <div className="settings-page">
+      <h2 className="settings-page-title">{t('externalCli.title')}</h2>
+      <section className="settings-group">
+        <h3 className="settings-group-title">{t('externalCli.permissions')}</h3>
+        <div className="settings-surface">
+          <div className="settings-row">
+            <div className="settings-copy">
+              <p className="settings-label">{t('externalCli.enableTitle')}</p>
+              <p className="settings-hint">{t('externalCli.enableDescription')}</p>
             </div>
             <button
               type="button"
-              disabled={busy}
-              onClick={() => void resetToken()}
-              className="inline-flex items-center gap-2 rounded-lg border border-[var(--line)] px-3 py-2 text-sm font-medium text-[var(--ink)] hover:bg-[var(--paper-inset)] disabled:opacity-50"
+              role="switch"
+              aria-label={t('externalCli.enableTitle')}
+              aria-checked={state?.enabled === true}
+              disabled={!state || busy}
+              onClick={() => void updateEnabled(!(state?.enabled === true))}
+              className="settings-toggle"
             >
-              {busy ? (
-                <LoaderIcon className="h-4 w-4 animate-spin" />
-              ) : (
-                <RefreshIcon className="h-4 w-4" />
-              )}
-              {t('externalCli.resetToken')}
+              <span />
             </button>
-            <div className="flex gap-2 rounded-lg bg-[var(--warning-bg)] p-3 text-xs text-[var(--warning)]">
-              <ShieldAlertIcon className="mt-0.5 h-4 w-4 shrink-0" />
-              <p>{t('externalCli.securityWarning')}</p>
-            </div>
           </div>
-        )}
+
+          {state?.enabled && (
+            <div className="settings-row">
+              <div className="w-full space-y-2 pb-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <code className="text-xs text-[var(--ink-secondary)]">{t('externalCli.tokenLabel')}</code>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void resetToken()}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 text-xs text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] disabled:opacity-50"
+                  >
+                    {busy ? <LoaderIcon size={14} className="animate-spin" /> : <RefreshIcon size={14} />}
+                    {t('externalCli.resetToken')}
+                  </button>
+                </div>
+                <div className="flex flex-wrap items-start gap-2">
+                  <div className="flex min-w-0 flex-1 basis-48 items-center rounded-lg border border-[var(--line)] bg-[var(--paper)] pl-3">
+                    <code className={`min-w-0 flex-1 py-1.5 text-xs text-[var(--ink)] ${revealed ? 'break-all' : 'overflow-hidden whitespace-nowrap'}`}>
+                      {revealed ? state.token : '••••••••••••••••••••••••'}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => setRevealed((value) => !value)}
+                      className="compact-action"
+                      aria-label={t(revealed ? 'externalCli.hideToken' : 'externalCli.showToken')}
+                    >
+                      {revealed ? <EyeOffIcon size={16} /> : <EyeIcon size={16} />}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!state.token}
+                    onClick={() => void copy(state.token ?? '', 'externalCli.tokenCopied')}
+                    className="settings-action"
+                  >
+                    <CopyIcon size={14} />
+                    {t('externalCli.copyToken')}
+                  </button>
+                </div>
+                <p className="settings-hint">{t('externalCli.createdAt', { value: createdAt })}</p>
+                <div className="flex gap-2 pt-2 text-xs leading-5 text-[var(--ink-secondary)]">
+                  <ShieldAlertIcon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--warning)]" />
+                  <p>{t('externalCli.securityWarning')}</p>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </section>
 
-      <section className="space-y-4 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-        <div>
-          <h3 className="text-sm font-semibold text-[var(--ink)]">
-            {t('externalCli.usageTitle')}
-          </h3>
-          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-            {t('externalCli.usageDescription')}
-          </p>
+      <section className="settings-group">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="settings-group-title">{t('externalCli.usageTitle')}</h3>
+          {promptReady && (
+            <button
+              type="button"
+              disabled={!copiedHandoffPrompt}
+              onClick={() => void copy(copiedHandoffPrompt, 'externalCli.promptCopied')}
+              className="settings-action"
+            >
+              <CopyIcon size={14} />
+              {t('externalCli.copyPrompt')}
+            </button>
+          )}
         </div>
-        {promptReady ? (
-          <div>
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-medium text-[var(--ink-muted)]">
-                {t('externalCli.promptLabel')}
+        <div className="settings-surface">
+          {promptReady ? (
+            <>
+              <pre className="whitespace-pre-wrap break-words px-5 py-4 text-xs leading-5 text-[var(--ink)]">
+                {visibleHandoffPrompt}
+              </pre>
+              <p className="border-t border-[var(--line)] px-5 py-3 text-xs leading-5 text-[var(--ink-muted)]">
+                {t('externalCli.usageDescription')}
+                {copiedHandoffPrompt && <> {t('externalCli.copyHint')}</>}
               </p>
-              <button
-                type="button"
-                disabled={!copiedHandoffPrompt}
-                onClick={() =>
-                  void copy(copiedHandoffPrompt, 'externalCli.promptCopied')
-                }
-                className="text-xs text-[var(--accent)] hover:underline disabled:cursor-not-allowed disabled:text-[var(--ink-faint)] disabled:no-underline"
-              >
-                {t('externalCli.copyPrompt')}
-              </button>
-            </div>
-            <pre className="mt-1 whitespace-pre-wrap break-words rounded-lg bg-[var(--paper-inset)] p-3 text-xs leading-5 text-[var(--ink)]">
-              {visibleHandoffPrompt}
-            </pre>
-          </div>
-        ) : (
-          <p role="status" className="text-xs text-[var(--ink-muted)]">
-            {t(
-              refreshing
-                ? 'externalCli.promptLoading'
-                : loadFailed
-                  ? 'externalCli.promptLoadFailed'
-                  : state
-                    ? 'externalCli.guideUnavailable'
-                    : 'externalCli.promptLoading',
-            )}
-          </p>
-        )}
+            </>
+          ) : (
+            <p role="status" className="settings-hint px-5 py-4">
+              {t(
+                refreshing
+                  ? 'externalCli.promptLoading'
+                  : loadFailed
+                    ? 'externalCli.promptLoadFailed'
+                    : state
+                      ? 'externalCli.guideUnavailable'
+                      : 'externalCli.promptLoading',
+              )}
+            </p>
+          )}
+        </div>
       </section>
     </div>
   );
