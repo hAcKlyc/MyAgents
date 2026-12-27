@@ -103,6 +103,23 @@ describe('locked config mutations', () => {
         expect(JSON.parse(disk.files.get(config)!)).toMatchObject({ ...raw, showDevTools: true });
     });
 
+    it('persists the creation choice once, independently of the developer UI or later changes', async () => {
+        disk.files.set(config, JSON.stringify({ ...raw, newAgentIntegratedRuntime: 'dsh' }));
+        const first = { id: 'a', name: 'A', path: '/a', agentId: 'one', providerId: 'anthropic-api' };
+        disk.files.set(projects, JSON.stringify([first]));
+        await reconcilePersistedAgentWorkspaceIdentities();
+        await atomicModifyConfig(c => ({ ...c, newAgentIntegratedRuntime: 'claude-agent-sdk' }));
+        disk.files.set(projects, JSON.stringify([first, { id: 'b', name: 'B', path: '/b', agentId: 'two' }]));
+        await reconcilePersistedAgentWorkspaceIdentities();
+        expect(JSON.parse(disk.files.get(config)!)).toMatchObject({
+            showDevTools: false,
+            agents: [
+                { id: 'one', runtime: 'dsh', runtimePreference: { family: 'integrated', id: 'dsh' } },
+                { id: 'two', runtime: 'builtin', runtimePreference: { family: 'integrated', id: 'claude-agent-sdk' } },
+            ],
+        });
+    });
+
     it('derives the public projection and private fields from a single read', async () => {
         disk.files.set(config, JSON.stringify(raw));
         const result = await change();

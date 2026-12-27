@@ -78,10 +78,9 @@ export function resolveAgentConfigMutation(current: AgentConfig, mutation: Agent
     const legacyBase = current.runtimePreference?.family === 'integrated'
       ? runtimeTypeForAgentRuntimePreference(current.runtimePreference)
       : current.runtime === 'builtin' || current.runtime === 'dsh' ? current.runtime : undefined;
-    if (legacyBase) Object.assign(patch, buildRuntimeChangePatch(current.runtimeConfig, legacyBase));
-    else if (current.runtime !== undefined || current.runtimePreference || current.runtimeConfig) {
-      const { runtimeConfig } = buildRuntimeChangePatch(current.runtimeConfig, 'builtin');
-      Object.assign(patch, { runtime: undefined, runtimePreference: undefined, runtimeConfig });
+    // Leaving managed Codex must not put an existing Agent back into implicit inheritance.
+    if (legacyBase || current.runtime !== undefined || current.runtimePreference || current.runtimeConfig) {
+      Object.assign(patch, buildRuntimeChangePatch(current.runtimeConfig, legacyBase ?? 'builtin'));
     }
   }
   if (runtimeConfigPatch) {

@@ -3,7 +3,7 @@ import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { isAgentRuntimeSelectorAvailable } from '../../../shared/types/runtime';
 import { isProjectActiveForUser } from '@/config/types';
 import WorkspaceSelector, { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
-import AgentFunctionSettings from './sections/AgentFunctionSettings';
+import AgentFunctionSettings, { NewAgentRuntimeSetting } from './sections/AgentFunctionSettings';
 import { GeneralToggle } from './components/GeneralToggle';
 import { NotificationSettings } from './sections/NotificationSettings';
 import { DshCollaborationSettings } from './DshCollaborationSettings';
@@ -6031,6 +6031,9 @@ function SettingsPage({
                     <span />
                   </button>
                 </div>
+                {config.showDevTools && (
+                  <NewAgentRuntimeSetting config={config} updateConfig={saveGeneralSetting} />
+                )}
                 <div className="settings-row">
                   <div className="settings-copy">
                     <p className="settings-label">{tSettings('about.developer.cronTaskTitle')}</p>

@@ -166,7 +166,7 @@
     },
     "agentFeaturesTitle": "Agent 行为",
     "defaultRuntimeTitle": "默认运行环境",
-    "defaultRuntimeDescription": "仅用于未指定运行环境的 Agent 新对话，已有会话不变。",
+    "defaultRuntimeDescription": "仅用于新建工作区，已有工作区和对话不变。关闭开发者模式后仍生效。",
     "queueModeTitle": "AI 工作时发送新消息",
     "queueModeDescription": "仅影响你手动发送的消息",
     "queueSendRealtime": "尽快发送",

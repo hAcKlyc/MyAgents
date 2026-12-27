@@ -1062,9 +1062,10 @@ export interface AppConfig {
   showChatHistoryEntry?: boolean;
   /** Only ordinary HTTP(S) links inside Chat follow this preference. */
   openChatLinksInSystemBrowser?: boolean;
-  /** Agent 未明确选择运行环境时，新 Session 使用的 Integrated Runtime。
-   *  已有 Session 保持冻结 identity；Provider 固定运行要求仍优先。 */
+  /** 仅供 v3 迁移前的兼容读取。迁移将旧偏好固化到 Agent 后删除此字段。 */
   defaultIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
+  /** 开发者选项，仅初始化新工作区的 Agent，隐藏开发者入口不改变此值。 */
+  newAgentIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
   experimentalSplitView?: boolean; // 实验性：文件预览在右侧分屏而非弹窗
   /** 实验室：显示 Team AI 面板入口。默认关闭；只控制导航，不停用 Agent 或 Channel。 */
   teamAiPanelEnabled?: boolean;

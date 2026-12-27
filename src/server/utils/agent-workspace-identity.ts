@@ -60,6 +60,7 @@ function projectBuildOptions(config: AdminAppConfig) {
       asProjectBuildSource(project),
       {
         agentId: requestedAgentId,
+        newAgentIntegratedRuntime: config.newAgentIntegratedRuntime,
         defaultPermissionMode: config.defaultPermissionMode,
       },
     ) as AgentConfig as AgentConfigSlim,
@@ -298,6 +299,7 @@ function buildAgentForPersistedProject(
 ): AgentConfigSlim {
   return buildAgentForProject(asProjectBuildSource(project), {
     agentId: requestedAgentId,
+    newAgentIntegratedRuntime: config.newAgentIntegratedRuntime,
     defaultPermissionMode: config.defaultPermissionMode,
     ...(options.suppressTemplateDefaults ? { agentDefaults: {} } : {}),
   }) as AgentConfig as AgentConfigSlim;

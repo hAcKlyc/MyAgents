@@ -183,8 +183,8 @@ export function resolveAgentRuntimeSelection(
 
 /**
  * Resolve the **agent-config** effective runtime through the build distribution
- * and its selector policy. Agents without an explicit choice use the configured
- * Default Integrated Runtime; displaying that default does not persist a preference.
+ * and its selector policy. The optional root fallback is for pre-migration data.
+ * New workspaces persist their own preference at creation.
  *
  * SCOPE — this is the spawn runtime for a NEW session (and the pre-session
  * fallback), NOT the authoritative runtime of an EXISTING session. It mirrors

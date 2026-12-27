@@ -28,7 +28,7 @@ Renderer / IM / Task / Goal / Inbox
 
 ## 2. Runtime 选择与冻结身份
 
-正式发行版始终开放 Runtime 选择。在普通 API Provider 上，Agent 的显式 `runtimePreference` 优先；未显式选择时采用通用设置的 `defaultIntegratedRuntime`，缺失或不在允许列表内时回落到构建默认值（仅包含 Claude Agent SDK 与 DSH 两项，且不自动写回 Agent）。
+正式发行版始终开放工作区 Runtime 选择。新工作区创建时写入 Agent 的 `runtimePreference`，默认 Claude Agent SDK，开发者可将后续工作区的初始值改为 DeepSeek Harness。历史工作区按[运行环境迁移规则](multi_agent_runtime.md#4-runtime-身份与来源)保留原有偏好。
 
 Provider 约束优先于通用默认：官方 Anthropic 订阅/API 使用 Claude Agent SDK，`codex-sub` 使用托管 Codex（Managed Codex），其余 Provider 按声明的 API family 与模型能力解析，不得为选用 DSH 而将固定 Provider 伪装成普通 API。启动页与工作区设置展示 Agent 偏好；选用 Codex 订阅时由托管 Codex 管理模型与权限，调整内置 Runtime 仅更新基础偏好，切回普通 API 后按新偏好生效，操作顺序不影响最终结果。
 

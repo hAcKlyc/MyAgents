@@ -70,7 +70,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
   const runtimeHelpRef = useRef<HTMLButtonElement>(null);
 
   const runtimeDetection = useRuntimeDetections();
-  // Unset Agents follow the root default; explicit choices remain authoritative.
+  // The legacy root value only applies before the startup migration pins the Agent preference.
   const agentRuntimeConfig = agent?.runtimeConfig as RuntimeConfig | undefined;
   const selectedRuntime = resolveAgentRuntimeSelection(agent, config.defaultIntegratedRuntime);
   const usesManagedCodexProvider = agentUsesManagedCodexProvider(agent);

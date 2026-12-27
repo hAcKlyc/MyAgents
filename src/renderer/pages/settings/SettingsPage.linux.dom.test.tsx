@@ -358,9 +358,10 @@ describe('Ubuntu settings availability', () => {
     expect(screen.queryByText(String(i18n.t('general.defaultRuntimeTitle', { ns: 'settings' })))).not.toBeInTheDocument();
   });
 
-  it('keeps the default Runtime in General without requiring Developer mode', async () => {
+  it('shows the new workspace runtime only with Developer mode enabled', async () => {
     settingsMocks.linux = false;
-    render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+    settingsMocks.config.newAgentIntegratedRuntime = 'dsh';
+    const { rerender } = render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
 
     const navigation = screen.getByRole('navigation');
     const developerLabel = String(i18n.t('sidebar.nav.developer', { ns: 'settings' }));
@@ -375,9 +376,16 @@ describe('Ubuntu settings availability', () => {
     expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
     fireEvent.click(developerTab);
 
-    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
-    fireEvent.click(within(navigation).getByRole('button', { name: String(i18n.t('sidebar.nav.general', { ns: 'settings' })) }));
     expect(screen.getByText(runtimeLabel)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'MyAgents (DeepSeek Harness)' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('about.developer.devModeTitle', { ns: 'settings' })) }));
+    expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith({ showDevTools: false });
+    settingsMocks.config = { ...settingsMocks.config, showDevTools: false };
+    rerender(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
+    expect(settingsMocks.config.newAgentIntegratedRuntime).toBe('dsh');
+    fireEvent.click(within(navigation).getByRole('button', { name: String(i18n.t('sidebar.nav.general', { ns: 'settings' })) }));
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
     expect(screen.getByText(String(i18n.t('general.agentFeaturesTitle', { ns: 'settings' })))).toBeInTheDocument();
     fireEvent.click(developerTab);
     expect(screen.getByText(String(i18n.t('about.developer.devModeTitle', { ns: 'settings' })))).toBeInTheDocument();

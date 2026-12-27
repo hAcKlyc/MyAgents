@@ -1,10 +1,12 @@
 import {
   PRESET_TEMPLATES,
+  type AppConfig,
   type Project,
   type WorkspaceTemplate,
   type WorkspaceTemplateAgentDefaults,
 } from './config-types';
 import { DEFAULT_HEARTBEAT_CONFIG } from './types/im';
+import { initialAgentRuntime } from './integrated-runtimes/distribution-policy';
 import { teamMemorySettings } from './proactiveAgentPolicy';
 import type { AgentConfig } from './types/agent';
 import { readLegacyAgentWorkspacePath } from './legacyAgentWorkspace';
@@ -496,6 +498,7 @@ export function resolveAgentWorkspaceClaimConflict<
 
 export interface BuildAgentForProjectOptions {
   agentId?: string;
+  newAgentIntegratedRuntime?: AppConfig['newAgentIntegratedRuntime'];
   defaultPermissionMode?: string;
   agentDefaults?: WorkspaceTemplateAgentDefaults;
   templates?: readonly WorkspaceTemplate[];
@@ -526,6 +529,7 @@ export function buildAgentForProject(
   return {
     id: options.agentId ?? crypto.randomUUID(),
     name: project.displayName || project.name,
+    ...initialAgentRuntime(options.newAgentIntegratedRuntime),
     icon: project.icon,
     enabled: agentDefaults?.enabled ?? false,
     ...(agentDefaults?.enabled && project.purpose !== 'team-ai'

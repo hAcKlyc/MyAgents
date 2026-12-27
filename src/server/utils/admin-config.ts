@@ -191,6 +191,7 @@ export interface AdminAppConfig {
   disabledProviderIds?: string[];
   // Agent
   agentRuntimePreferenceSchemaVersion?: number;
+  newAgentIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
   unlinkedAgentCleanup0519?: true;
   agents?: AgentConfigSlim[];
   defaultPermissionMode?: string;

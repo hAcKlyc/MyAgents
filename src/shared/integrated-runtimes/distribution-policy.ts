@@ -111,6 +111,15 @@ export function defaultIntegratedRuntimeType(
   );
 }
 
+/** Persist both Agent fields without applying a temporary Provider constraint. */
+export function initialAgentRuntime(configured?: unknown) {
+  const id = resolveDefaultIntegratedRuntime(AGENT_RUNTIME_DISTRIBUTION_POLICY, configured);
+  return {
+    runtime: integratedRuntimeType(id),
+    runtimePreference: { family: "integrated" as const, id },
+  };
+}
+
 export function isRuntimeAllowedByDistribution(
   policy: AgentRuntimeDistributionPolicy,
   runtime: DistributionRuntimeType,

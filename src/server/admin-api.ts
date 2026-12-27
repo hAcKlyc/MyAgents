@@ -53,7 +53,7 @@ import {
   isDshProviderEligible,
   providerRequiresClaudeSdk,
 } from '../shared/integrated-runtimes/provider-constraints';
-import { AGENT_RUNTIME_DISTRIBUTION_POLICY, integratedRuntimeType, isRuntimeSelectorAvailable, isRuntimeAllowedByDistribution, resolveDefaultIntegratedRuntime } from '../shared/integrated-runtimes/distribution-policy';
+import { AGENT_RUNTIME_DISTRIBUTION_POLICY, initialAgentRuntime, integratedRuntimeType, isRuntimeSelectorAvailable, isRuntimeAllowedByDistribution, resolveDefaultIntegratedRuntime } from '../shared/integrated-runtimes/distribution-policy';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import {
   IMAGE_UNDERSTANDING_TOOL_ID,
@@ -1768,6 +1768,7 @@ export async function handleAgentCreate(payload: {
     const currentConfig = loadConfig();
     const dryDraft: AgentConfigSlim = {
       id: 'draft-agent',
+      ...initialAgentRuntime(currentConfig.newAgentIntegratedRuntime),
       name: name || 'Workspace',
       enabled: false,
       permissionMode: (currentConfig.defaultPermissionMode as PermissionMode | undefined) ?? 'auto',

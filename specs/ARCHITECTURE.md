@@ -86,7 +86,7 @@ Product Session ID 用于路由、持久化和事件隔离。底层 session/thre
 
 | 需要判断的问题 | 依据 |
 | --- | --- |
-| 新对话默认用什么 | Agent 的 `runtimePreference`、全局默认值及供应商和分发策略。发起时的显式选择仍须满足可用性约束 |
+| 新对话默认用什么 | Agent 的 `runtimePreference` 及供应商和分发策略。开发者设置仅在创建工作区时初始化该偏好。发起时的显式选择仍须满足可用性约束 |
 | 已有对话实际绑定什么 | 会话的 `runtimeBinding`。缺失绑定的旧数据按兼容规则解析。已有绑定不兼容时保留历史读取，禁止静默改用当前默认 Runtime |
 | 同名 Runtime 来自哪里 | [Runtime 类型与来源](../src/shared/types/runtime.ts)共同判定。托管 Codex 与系统 Codex CLI 都是 `codex`，分别来自 `managed-provider` 和 `system-cli` |
 | 操作交给谁执行 | 路由经 [SessionEngine](../src/server/session-engine/index.ts) 调用，由 [selector](../src/server/session-engine/selector.ts) 选择执行适配层。路由处理器不自行分流 |

@@ -166,7 +166,7 @@
     },
     "agentFeaturesTitle": "Agent behavior",
     "defaultRuntimeTitle": "Default runtime",
-    "defaultRuntimeDescription": "Applies to new conversations with agents that have no runtime set. Existing conversations keep their runtime.",
+    "defaultRuntimeDescription": "Applies only to new workspaces, even when developer mode is off. Existing workspaces and conversations stay unchanged.",
     "queueModeTitle": "When the AI is busy",
     "queueModeDescription": "Only applies to messages you send yourself.",
     "queueSendRealtime": "Send ASAP",

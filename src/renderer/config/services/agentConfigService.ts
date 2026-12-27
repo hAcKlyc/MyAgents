@@ -1,4 +1,5 @@
 import { MAX_WORKER_AGENTS, normalizeWorkerAgent, type WorkerAgentDraft } from '../../../shared/workerAgents';
+import { initialAgentRuntime } from '../../../shared/integrated-runtimes/distribution-policy';
 import { getDefaultRuntimePermissionMode, resolveEffectiveRuntime, runtimeSourceForRuntimeType } from '../../../shared/types/runtime';
 import { resolveAgentConfigMutation, type AgentConfigMutation, type ReasoningEffortSource } from '../../../shared/agentConfigMutation';
 import { applyBuiltinBrowserExecutionToolToggle, hasBrowserSelectionConflict, introducesBrowserSelectionConflict, projectBrowserSelection } from '../../../shared/browserTools';
@@ -191,6 +192,8 @@ export function migrateImBotConfigsToAgents(config: AppConfig, projects: Project
       buildAgent: (_source, requestedId): AgentConfig => ({
         id: requestedId || crypto.randomUUID(),
         name: primary.name || project.displayName || project.name,
+        // Legacy standalone bots only supported the SDK.
+        ...initialAgentRuntime(),
         enabled: groupBots.some(bot => bot.enabled),
         providerId: primary.providerId,
         model: primary.model,
@@ -312,6 +315,7 @@ export function ensureAllProjectsHaveAgent(
   const result = reconcileAgentWorkspaceIdentities(projects, config.agents ?? [], {
     buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
       agentId: requestedAgentId,
+      newAgentIntegratedRuntime: config.newAgentIntegratedRuntime,
       defaultPermissionMode,
     }),
   });
@@ -356,6 +360,7 @@ export async function reconcilePersistedAgentWorkspaceIdentitiesLocked(
       const resolution = reconcileAgentWorkspaceIdentities(projects, current.agents ?? [], {
         buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
           agentId: requestedAgentId,
+          newAgentIntegratedRuntime: current.newAgentIntegratedRuntime,
           defaultPermissionMode: current.defaultPermissionMode,
           agentDefaults: options.agentDefaultsByProjectId?.get(project.id),
         }),

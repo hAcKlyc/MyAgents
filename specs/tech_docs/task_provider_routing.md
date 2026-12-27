@@ -43,7 +43,7 @@ Rust `validate_task_execution_routing()` 在所有 create、update 与启动迁�
 | --- | --- |
 | 指定了 `providerId` 但缺少 `model` | 拒绝 |
 | 外部 Runtime（Claude Code / Codex / Antigravity）与内置 `providerId` 同时出现 | 拒绝 |
-| 指定了 `providerId` 但未指定 `runtime` | Rust 保存时按目标 Provider 自动绑定：官方 Anthropic API/订阅绑定 `builtin`（Claude Agent SDK）；通用 API 供应商跟随工作区内置引擎偏好（工作区选外部或托管环境时使用全局默认内置引擎）；未知、禁用或协议不兼容供应商直接拒绝 |
+| 指定了 `providerId` 但未指定 `runtime` | Rust 保存时按目标 Provider 自动绑定：官方 Anthropic API/订阅绑定 `builtin`（Claude Agent SDK）；通用 API 供应商跟随工作区内置引擎偏好（工作区选外部或托管环境时使用构建默认 Claude Agent SDK，开发者的新工作区初始值不参与任务路由）；未知、禁用或协议不兼容供应商直接拒绝 |
 | `runtimeConfig.source = 'managed-provider'` 且 `runtime !== 'codex'` | 拒绝 |
 | `runtime = 'dsh'` 显式 `source` 不是 `integrated`，或其他 Runtime 声明 `integrated` | 拒绝 |
 | 历史 Cron 携带旧 `provider_env` 凭据快照 | 不复制凭据；迁移后标记 `Blocked` 要求用户重选 |

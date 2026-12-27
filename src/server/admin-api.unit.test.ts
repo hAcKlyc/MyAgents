@@ -2596,7 +2596,7 @@ describe('admin-api agent set configuration intent', () => {
 
   it.each([
     { runtime: 'builtin', runtimePreference: { family: 'integrated', id: 'dsh' }, base: 'dsh' },
-    { runtime: 'codex', runtimePreference: undefined, base: undefined },
+    { runtime: 'codex', runtimePreference: undefined, base: 'builtin' },
   ])('restores the integrated base when the CLI leaves managed Codex ($runtime)', async ({ runtime, runtimePreference, base }) => {
     writeJson(join(scratch, '.myagents', 'config.json'), {
       providerApiKeys: { deepseek: 'fixture-key' },
@@ -2611,6 +2611,7 @@ describe('admin-api agent set configuration intent', () => {
     const saved = (readConfig().agents as Record<string, unknown>[])[0];
     expect(saved.providerId).toBe('deepseek');
     expect(saved.runtime).toBe(base);
+    expect(saved.runtimePreference).toEqual({ family: 'integrated', id: base === 'dsh' ? 'dsh' : 'claude-agent-sdk' });
     expect(saved).not.toHaveProperty('runtimeConfig');
   });
 
@@ -5672,7 +5673,9 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
     process.env.HOME = safeHome;
     try {
       mkdirSync(join(safeHome, '.myagents'), { recursive: true });
-      writeJson(join(safeHome, '.myagents', 'config.json'), { defaultPermissionMode: 'auto', agents: [] });
+      writeJson(join(safeHome, '.myagents', 'config.json'), {
+        defaultPermissionMode: 'auto', agents: [], newAgentIntegratedRuntime: 'dsh', showDevTools: false,
+      });
       writeJson(join(safeHome, '.myagents', 'projects.json'), []);
       const { handleAgentCreate } = await import('./admin-api');
 
@@ -5705,6 +5708,8 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
         id: createdData.agentId,
         name: 'Code Reviewer',
         enabled: false,
+        runtime: 'dsh',
+        runtimePreference: { family: 'integrated', id: 'dsh' },
       });
 
       // Repeating with the same name must fail closed with WORKSPACE_ALREADY_EXISTS (never create -2).
