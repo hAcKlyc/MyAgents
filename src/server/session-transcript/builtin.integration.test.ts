@@ -2400,6 +2400,38 @@ describe('live Claude reasoning effort', () => {
     expect(state.query).toHaveBeenCalledOnce();
   });
 
+  it('attaches cold Playwright only after the SDK turn and its background work drain', async () => {
+    await writeBrowserGrant(true);
+    const workspace = join(state.home, 'browser-hook');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    const pending = Promise.withResolvers<void>();
+    state.backgroundTask = true;
+    state.backgroundTaskGate = pending.promise;
+    const register = vi.fn(async () => ({ added: ['playwright'], removed: [], errors: {} }));
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), setMcpServers: register,
+      mcpServerStatus: async () => register.mock.calls.length
+        ? [{ name: 'playwright', status: 'connected', tools: [{ name: 'browser_navigate' }] }] : [],
+    }));
+    agent.setMcpServers([{ id: 'playwright', name: 'Playwright', type: 'stdio', command: 'npx',
+      args: ['@playwright/mcp@0.0.68'], isBuiltin: true }]);
+    try {
+      await send('read independent file');
+      await vi.waitFor(() => expect(state.events.some(([event]) => event === 'chat:message-complete')).toBe(true));
+      expect(register).not.toHaveBeenCalled();
+      expect(state.queryInputEnded).toBe(0);
+    } finally {
+      state.backgroundTask = false;
+      pending.resolve();
+    }
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    await send('next question');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+    expect(state.query).toHaveBeenCalledOnce();
+    expect(register).toHaveBeenCalledOnce();
+  });
+
   it.each([true, false])('keeps one Playwright launch and preserves other MCPs with prewarm disabled=%s', async preWarmDisabled => {
     await writeBrowserGrant(true);
     const workspace = join(state.home, 'browser-start');
@@ -2407,6 +2439,8 @@ describe('live Claude reasoning effort', () => {
     await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled });
     const pending = Promise.withResolvers<{ added: string[]; removed: string[]; errors: Record<string, string> }>();
     const register = vi.fn((_servers: Record<string, unknown>) => pending.promise);
+    const beforeTerminal = Promise.withResolvers<void>();
+    state.beforeResult.mockImplementationOnce(() => beforeTerminal.promise);
     state.query.mockImplementation(args => ({
       ...fakeQuery(args), setMcpServers: register,
       mcpServerStatus: async () => [
@@ -2421,6 +2455,9 @@ describe('live Claude reasoning effort', () => {
     try {
       if (!preWarmDisabled) await vi.waitFor(() => expect(state.query).toHaveBeenCalledOnce(), { timeout: 4_000 });
       await send('first');
+      await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledOnce());
+      expect(register).not.toHaveBeenCalled();
+      beforeTerminal.resolve();
       await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
       expect(state.sdkInputs).toHaveLength(1);
       const { mcpServers } = state.query.mock.calls[0][0].options;
@@ -2451,6 +2488,7 @@ describe('live Claude reasoning effort', () => {
       }
       expect(register).toHaveBeenCalledTimes(preWarmDisabled ? 1 : 0);
     } finally {
+      beforeTerminal.resolve();
       pending.resolve({ added: ['playwright'], removed: [], errors: {} });
     }
   });

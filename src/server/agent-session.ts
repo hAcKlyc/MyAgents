@@ -4654,9 +4654,9 @@ async function mutateSdkMcpForQuery(targetQuery: Query): Promise<QueryMcpMutatio
   }
 }
 
-/** Cold stdio discovery can block the SDK's first model request. The first
- * system/init proves the user input was consumed. Hot-add the one optional
- * preset then, preserving the entire map (SDK servers omitted here are lost).
+/** The SDK processes setMcpServers and hook responses on the same control
+ * stream. A cold Playwright handshake can hold even a local Read for 30s.
+ * Attach only to an idle Query and preserve its entire desired server map.
  * This addition has no authority to restart the Query or replay any input. */
 function addColdPlaywright(
   target: Query,
@@ -11715,10 +11715,18 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     const deferPlaywright = browserAdmission && (!preWarm || browserAdmission.state === 'queued' || browserAdmission.state === 'denied');
     const browserCapability = Object.hasOwn(sdkMcpServersInitial, MANAGED_BROWSER_MCP_ID)
       ? { hostGeneration: builtBrowserHostGeneration, token: builtBrowserCapabilityToken } : undefined;
+    let attachPending = deferPlaywright;
     const attachPlaywright = (target: Query) => {
-      if (!deferPlaywright || !browserAdmission) return;
+      if (!attachPending || !browserAdmission) return;
+      attachPending = false;
       const install = () => {
         if (builtinMcpAdmissions.get('browser') !== browserAdmission || browserAdmission.state === 'denied') return;
+        // A grant may arrive after another turn or SDK background task has started.
+        if (isTurnInFlight() || hasQueryBackgroundWork(target) || hasQueuedOrInFlightWork()
+          || queueState.promotedItemInFlight) {
+          attachPending = true;
+          return;
+        }
         addColdPlaywright(target, sdkMcpServersInitial, sdkMcpMapFingerprint(sdkMcpServersInitial, initialMcpBuildFailures));
       };
       if (browserAdmission.state === 'queued') void browserAdmission.demand.ready.then(install);
@@ -12667,6 +12675,15 @@ async function startStreamingSession(preWarm = false): Promise<void> {
       }
     };
 
+    const onBackgroundQuiescent = () => {
+      if (builtinQueryWorkspaceChanged()) schedulePostTerminalQueueDrain('complete');
+      if (deferredRewindResult) retireRewoundQueryWhenQuiescent();
+      else {
+        applyDeferredRestartIfNeeded();
+        if (activeQuery) attachPlaywright(activeQuery);
+      }
+    };
+
     // ── API response watchdog ──────────────────────────────────────────
     // Detects hung API connections AND hung MCP tool calls.
     // Heartbeat (15s ping) keeps the SSE alive, so Rust's 60s read_timeout
@@ -12898,7 +12915,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         if (!systemInitReceived) {
           systemInitReceived = true;
           clearTimeout(startupTimeoutId);
-          if (!preWarm && activeQuery) attachPlaywright(activeQuery);
         }
         const canonicalSessionId = !lifecycleState.preWarming
           ? await ensureSessionMetadataForSdkSystemInit(nextSystemInit, activeQueryAuthority)
@@ -13037,9 +13053,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
           replaceQueryBackgroundActivity(activeQuery, sdkMessage.tasks);
           if (wasWorking && !hasQueryBackgroundWork(activeQuery)) {
             lastBuiltinBackgroundCompletion = Date.now();
-            if (builtinQueryWorkspaceChanged()) schedulePostTerminalQueueDrain('complete');
-            if (deferredRewindResult) retireRewoundQueryWhenQuiescent();
-            else applyDeferredRestartIfNeeded();
+            onBackgroundQuiescent();
           }
         }
         const taskMsg = sdkMessage as { subtype?: string; task_id?: string; run_id?: string;
@@ -13086,9 +13100,7 @@ async function startStreamingSession(preWarm = false): Promise<void> {
             // Liveness settlement belongs to the task run, not to whether this
             // event added display information to an existing notification.
             if (completion.becameQuiescent && lifecycleState.query === activeQuery) {
-              if (builtinQueryWorkspaceChanged()) schedulePostTerminalQueueDrain('complete');
-              if (deferredRewindResult) retireRewoundQueryWhenQuiescent();
-              else applyDeferredRestartIfNeeded();
+              onBackgroundQuiescent();
             }
           }
         }
@@ -14001,6 +14013,8 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         const handling = await builtinTurnLifecycle.handleSdkResult(resultMessage, recoverRejectedReloadAnchor);
         if (rewindInputGate && handling !== 'retrying') {
           retireRewoundQueryInput(rewindInputGate);
+        } else if (!rewindInputGate && handling !== 'retrying' && activeQuery) {
+          attachPlaywright(activeQuery);
         }
       } else if (!KNOWN_MESSAGE_TYPES.has(sdkMessage.type) && !warnedUnknownMessageTypes.has(sdkMessage.type)) {
         // Top-level half of the unknown-message sentinel (the system-subtype
@@ -14682,7 +14696,7 @@ async function* messageGenerator(
               status.name === STANDARD_PLAYWRIGHT_MCP_ID && status.status === 'pending'), () => true),
           ...(cancellation ? [cancellation.then(() => false)] : []),
           new Promise<boolean>(resolve => {
-            deadline = setTimeout(() => resolve(true), pendingWarm ? BROWSER_DISCOVERY_BUDGET_MS : 2_000);
+            deadline = setTimeout(() => resolve(true), BROWSER_DISCOVERY_BUDGET_MS);
           }),
         ]);
       } finally {
