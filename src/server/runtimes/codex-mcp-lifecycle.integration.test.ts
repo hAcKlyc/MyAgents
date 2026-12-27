@@ -426,6 +426,73 @@ describe('Codex process MCP lifecycle', () => {
     await runtime.stopSession(proc);
   });
 
+  it.each(['managed-provider', 'system-cli'] as const)(
+    'keeps cached %s browser catalogs withdrawn until a newer call or connection succeeds', async runtimeSource => {
+      const base = rpcCall.getMockImplementation()!;
+      const name = 'myagents-browser';
+      await mkdir(join(fixture.home, '.myagents'), { recursive: true });
+      await writeFile(join(fixture.home, '.myagents', 'config.json'), JSON.stringify({ mcpEnabledServers: [name] }));
+      if (runtimeSource === 'system-cli') {
+        fixture.spawn.mockReturnValueOnce({ exited: Promise.resolve(0), stdout: new Response('[]').body! });
+      }
+      const status = (name: string, status: string) => notify('mcpServer/startupStatus/updated', {
+        name, status, threadId: 'native-thread',
+      });
+      rpcCall.mockImplementation(async (method, params, timeout) => {
+        if (method === 'initialize') return { userAgent: 'codex_cli_rs/0.177.3' };
+        if (method === 'thread/start') status(name, 'ready');
+        if (method === 'mcpServerStatus/list') return { data: [
+          { name, tools: { browser_snapshot: {} } }, { name: 'fixture', tools: { lookup: {} } },
+        ] };
+        return base(method, params, timeout);
+      });
+      const proc = await runtime.startSession({
+        sessionId: 'browser-outage', workspacePath: fixture.home, scenario: { type: 'desktop' }, runtimeSource,
+        mcpServers: [{ id: name, type: 'stdio', name, command: '__browser_host__', isBuiltin: true }],
+      }, event => events.push(event));
+      const item = (phase: string, turnId: string, fields = {}) => notify('item/' + phase, {
+        threadId: 'native-thread', turnId, item: {
+          type: 'mcpToolCall', server: name, id: 'call-1', tool: 'browser_snapshot', ...fields,
+        },
+      });
+      const fail = { status: 'failed', error: { message: 'tool call error: Transport send error: HTTP status 503' } };
+      const ok = { status: 'completed', result: { content: [{ type: 'text', text: 'ok' }] } };
+      const browser = () => latest()?.servers.find(s => s.id === name);
+      try {
+        await vi.waitFor(() => expect(browser()).toMatchObject({ state: 'ready', toolCount: 1 }));
+        for (const terminal of [
+          { status: 'failed', result: { isError: true, content: [{ type: 'text', text: 'locator timed out' }] } },
+          { status: 'failed', error: { message: 'user declined tool call' } },
+        ]) {
+          item('started', 'action');
+          item('completed', 'action', terminal);
+          expect(browser()).toMatchObject({ state: 'ready', toolCount: 1 });
+        }
+        item('started', 'late');
+        item('started', 'outage');
+        item('completed', 'outage', fail);
+        expect(browser()).toMatchObject({ state: 'failed', toolCount: 0, errorCode: 'MCP_CONNECTION_FAILED' });
+        item('completed', 'late', ok);
+        status('fixture', 'ready');
+        await vi.waitFor(() => expect(latest()?.tools).toContain('mcp__fixture__lookup'));
+        expect(browser()).toMatchObject({ state: 'failed', toolCount: 0 });
+        expect(latest()?.tools).not.toContain('mcp__myagents-browser__browser_snapshot');
+        item('started', 'fresh');
+        item('completed', 'fresh', ok);
+        await vi.waitFor(() => expect(browser()).toMatchObject({ state: 'ready', toolCount: 1 }));
+        item('completed', 'outage', fail);
+        expect(browser()).toMatchObject({ state: 'ready', toolCount: 1 });
+        item('started', 'pending');
+        status(name, 'starting');
+        status(name, 'ready');
+        item('completed', 'pending', fail);
+        await vi.waitFor(() => expect(browser()).toMatchObject({ state: 'ready', toolCount: 1 }));
+      } finally {
+        await runtime.stopSession(proc);
+      }
+    },
+  );
+
   it('invalidates callable catalogs on deliberate stop and rejects late ready events', async () => {
     const process = await start();
     expect(latest()?.tools).toEqual(['mcp__fixture__lookup']);

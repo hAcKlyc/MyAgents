@@ -381,6 +381,15 @@ function isCodexMcpAuthUnavailable(value: unknown): boolean {
     || status.includes('required');
 }
 
+// Codex reports a failed MCP transport in item.error. A returned tool error
+// (for example, a missing locator), cancellation or refusal is not a lost connection.
+function isCodexBrowserTransportError(item: Record<string, unknown>): boolean {
+  if (item.result || !item.error) return false;
+  const message = (stringValue(item.error) ?? stringValue(objectValue(item.error).message) ?? '').slice(0, 8_192);
+  return classifyMcpFailure(message) === 'MCP_CONNECTION_FAILED'
+    || /\btransport (?:send error|receive error|closed|disconnected)\b/i.test(message);
+}
+
 /** Build the UI-facing catalog from tools Codex reports on explicitly ready servers. */
 export function buildCodexMcpToolCatalog(
   servers: readonly CodexMcpServerStatus[],
@@ -4096,6 +4105,9 @@ export class CodexRuntime implements AgentRuntime {
     let reportedNativeMcpNames: string[] | undefined;
     const extensionToolCatalog = extensionSnapshot?.dynamicTools.map(tool => tool.name) ?? [];
     let mcpCatalogRevision = 0;
+    // At most one product browser is projected. Ignore older completions
+    // after a newer call or a native restart, even if another turn reuses an ID.
+    let latestBrowserCall: string | undefined;
     let mcpDispatch: import('../../shared/mcpEffectiveState').McpEffectiveSnapshot['dispatch'] = {
       state: browserCapabilityInitiallyUnavailable
         ? 'released'
@@ -4260,6 +4272,38 @@ export class CodexRuntime implements AgentRuntime {
     };
     publishMcpEffective();
 
+    const observeBrowserCall = (method: string, params: Record<string, unknown>): void => {
+      const item = objectValue(params.item);
+      const name = stringValue(item.server);
+      if (item.type !== 'mcpToolCall' || !name || !browserIds.has(name) || !launchConfig.mcpServerNames.includes(name)) return;
+      const key = codexTraceId(params, stringValue(item.id), stringValue(params.turnId));
+      if (method === 'item/started') {
+        latestBrowserCall = key;
+        return;
+      }
+      if (!key || key !== latestBrowserCall) return;
+      latestBrowserCall = undefined;
+      // Codex may answer mcpServerStatus/list entirely from its startup cache.
+      // Only a new connection or a successful call proves transport recovery.
+      if (isCodexBrowserTransportError(item)) {
+        liveMcpStates.set(name, 'failed');
+        mcpFailureCodes.set(name, 'MCP_CONNECTION_FAILED');
+        readyMcpServerNames.delete(name);
+        observedMcpToolCounts.delete(name);
+        const prefix = `mcp__${name}__`;
+        publishMcpToolCatalog(lastNativeMcpToolCatalog.filter(tool => !tool.startsWith(prefix)));
+      } else {
+        if (item.status !== 'completed' || !item.result || item.error || objectValue(item.result).isError) return;
+        if (!catalogFailures.has(name) && mcpFailureCodes.get(name) !== 'MCP_CONNECTION_FAILED') return;
+        liveMcpStates.set(name, 'ready');
+        mcpFailureCodes.delete(name);
+        readyMcpServerNames.add(name);
+      }
+      mcpCatalogRevision += 1;
+      publishMcpEffective();
+      scheduleMcpToolCatalogRefresh();
+    };
+
     // Wire up notification handler to emit UnifiedEvents
     codexProc.rpc.setNotificationHandler((method, params) => {
       if (codexProc.exited) return;
@@ -4275,6 +4319,7 @@ export class CodexRuntime implements AgentRuntime {
             && (status.status === 'ready' || status.status === 'failed')) {
             playwright?.settle(status.status);
           }
+          if (browserIds.has(status.name)) latestBrowserCall = undefined;
           catalogFailures.delete(status.name);
           if (status.status === 'failed') {
             mcpFailureCodes.set(status.name, classifyMcpFailure(status.error, status.failureReason));
@@ -4340,20 +4385,9 @@ export class CodexRuntime implements AgentRuntime {
       }
       const notifParams = params as Record<string, unknown> | undefined;
       const itemThreadId = stringValue(notifParams?.threadId);
-      if (method === 'item/completed') {
-        const item = notifParams?.item as { type?: string; server?: string; error?: unknown } | undefined;
-        if (item?.type === 'mcpToolCall' && item.server && browserIds.has(item.server)
-          && (!itemThreadId || itemThreadId === codexProc.threadId) && (item.error || catalogFailures.has(item.server))) {
-          if (item.error) {
-            catalogFailures.add(item.server);
-            observedMcpToolCounts.delete(item.server);
-            const prefix = `mcp__${item.server}__`;
-            publishMcpToolCatalog(lastNativeMcpToolCatalog.filter(tool => !tool.startsWith(prefix)));
-          }
-          mcpCatalogRevision += 1;
-          publishMcpEffective();
-          scheduleMcpToolCatalogRefresh();
-        }
+      if (notifParams && itemThreadId === codexProc.threadId && browserIds.size
+        && (method === 'item/started' || method === 'item/completed')) {
+        observeBrowserCall(method, notifParams);
       }
       const isItemNotification = method.startsWith('item/');
       // Async attachment completions must cross the same owner boundary as the
