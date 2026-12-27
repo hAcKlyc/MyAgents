@@ -503,8 +503,9 @@ test("shared batch client rejects a false successful terminal", () => {
 test(
   "shared live client measures the triggering ACK before stable final",
   { skip: process.platform === "win32" },
-  async () => {
+  async t => {
     const root = mkdtempSync(join(tmpdir(), "myagents-live-client-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
     const worker = join(root, "fixture-worker.mjs");
     writeFileSync(
       worker,
@@ -555,6 +556,7 @@ process.stdin.on("end", () => process.exit(0));
 `,
     );
     chmodSync(worker, 0o700);
+    // Keep the normal end-to-end deadline, including worker startup.
     const options = {
       workerPath: worker,
       nativeManifestPath: "fixture-native",
@@ -571,7 +573,6 @@ process.stdin.on("end", () => process.exit(0));
       ],
       frameSamples: 320,
       realtime: true,
-      timeoutMs: 2_000,
     };
     await assert.rejects(
       runMediaWorkerLive({
@@ -591,7 +592,6 @@ process.stdin.on("end", () => process.exit(0));
     assert.ok(summary.measurements[0].lastSpeechToVadMs >= 50);
     assert.ok(summary.measurements[0].vadToSegmentFinalMs >= 0);
     assert.equal(JSON.stringify(summary).includes("fixture transcript"), false);
-    rmSync(root, { recursive: true, force: true });
   },
 );
 

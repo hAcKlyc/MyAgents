@@ -7,6 +7,14 @@ pub struct CronExecutePayload {
     pub task_id: String,
     /// Ordinary SessionEngine queue identity for this concrete Task turn.
     pub queue_id: String,
+    #[serde(default)]
+    pub scheduled: bool,
+    #[serde(default)]
+    pub fixed_session: bool,
+    #[serde(default)]
+    pub budget: Option<crate::task::TaskEndConditions>,
+    #[serde(default)]
+    pub progress: Option<String>,
     pub prompt: String,
     /// Product-owned hidden maintenance marker from Task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,14 +81,27 @@ pub struct GoalExecutePayload {
     pub expected_control_revision: u64,
 }
 
-/// Cron task execution response from Sidecar
+/// Pre-prompt failure reported by SessionEngine once startup cleanup finishes.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStartupFailure {
+    pub phase: String,
+    pub reason: String,
+    pub started_at_ms: i64,
+    pub elapsed_ms: u64,
+    pub timeout_ms: u64,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTurnResponse {
     pub success: bool,
     /// Runtime adapter accepted this exact Task queue id.
     #[serde(default)]
-    pub turn_dispatched: bool,
+    pub turn_dispatched: Option<bool>,
+    /// Present only after the runtime retired a worker before its first prompt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub startup_failure: Option<RuntimeStartupFailure>,
     /// The exact runtime turn may still be alive. The scheduler must retain
     /// its queue identity until a later stop request confirms termination.
     #[serde(default)]
@@ -115,7 +136,8 @@ pub type GoalExecuteResponse = BackgroundTurnResponse;
 fn unconfirmed_transport_response(session_id: &str, error: String) -> BackgroundTurnResponse {
     BackgroundTurnResponse {
         success: false,
-        turn_dispatched: false,
+        turn_dispatched: None,
+        startup_failure: None,
         termination_unconfirmed: true,
         error: Some(error),
         code: Some("transport_unconfirmed".to_string()),
@@ -125,6 +147,33 @@ fn unconfirmed_transport_response(session_id: &str, error: String) -> Background
         output_text: None,
         goal_channel_delivery_expected: false,
         session_id: Some(session_id.to_string()),
+    }
+}
+
+// Both the response and serde errors can contain private model output. Keep
+// business fields on the receipt and expose only controlled transport errors.
+fn parse_background_response<'a>(
+    body: &str,
+    status: u16,
+    session_id: &str,
+    trace: PerfTrace<'a>,
+) -> (BackgroundTurnResponse, PerfTrace<'a>) {
+    let trace = trace.size_bytes(body.len() as u64).detail("statusCode", status);
+    match serde_json::from_str::<BackgroundTurnResponse>(body) {
+        Ok(mut result) => {
+            result.status.get_or_insert(status);
+            let trace = trace
+                .status(if result.success { "ok" } else { "error" })
+                .detail("aiRequestedExit", result.ai_requested_exit.unwrap_or(false));
+            (result, trace)
+        }
+        Err(_) => (
+            unconfirmed_transport_response(
+                session_id,
+                "[sidecar] Failed to parse background response JSON".into(),
+            ),
+            trace.status("error").detail("error", "invalid_response"),
+        ),
     }
 }
 
@@ -138,11 +187,16 @@ fn runtime_source_from_runtime_config(
     }
 }
 
+pub enum TaskSidecarAccess {
+    Reserved(Arc<SessionLifecycleGuard>),
+    /// The same claim already owns this Sidecar. Never re-add it after Stop.
+    Retained,
+}
+
 enum BackgroundSidecarAccess {
     /// Task reservation already owns the Session metadata-birth lifecycle.
     Reserved(Arc<SessionLifecycleGuard>, Option<crate::session_metadata::SessionWorkspace>),
-    /// Goal dispatch attached its owner and revalidated state before entering
-    /// the shared transport.
+    /// A Goal or a recovering Task already holds this owner.
     Attached(u16),
 }
 
@@ -175,13 +229,27 @@ pub async fn ensure_goal_sidecar_owner<R: Runtime>(
     .map(|result| result.port)
 }
 
+fn retained_task_port(
+    manager: &ManagedSidecarManager,
+    session_id: &str,
+    owner: &SidecarOwner,
+) -> Result<u16, String> {
+    let mut manager = manager.lock().map_err(|_| "Session manager unavailable")?;
+    if !manager.session_has_exact_owner(session_id, owner) {
+        return Err("Task no longer owns its Session Sidecar".into());
+    }
+    manager
+        .get_session_port(session_id)
+        .ok_or_else(|| "Task Session Sidecar is no longer ready".into())
+}
+
 /// Execute a Task synchronously through the existing Sidecar transport.
 pub async fn execute_cron_task<R: Runtime>(
     app_handle: &AppHandle<R>,
     manager: &ManagedSidecarManager,
     workspace_path: &str,
     payload: CronExecutePayload,
-    session_lifecycle: Arc<SessionLifecycleGuard>,
+    access: TaskSidecarAccess,
 ) -> Result<CronExecuteResponse, String> {
     let session_id = payload.session_id.clone().ok_or_else(|| {
         format!(
@@ -203,7 +271,14 @@ pub async fn execute_cron_task<R: Runtime>(
         .initialize_session
         .then(|| payload.runtime_config.clone())
         .flatten();
-    let workspace_snapshot = payload.workspace_snapshot.clone();
+    let sidecar_access = match access {
+        TaskSidecarAccess::Reserved(lifecycle) => {
+            BackgroundSidecarAccess::Reserved(lifecycle, payload.workspace_snapshot.clone())
+        }
+        TaskSidecarAccess::Retained => {
+            BackgroundSidecarAccess::Attached(retained_task_port(manager, &session_id, &owner)?)
+        }
+    };
     execute_background_turn(
         app_handle,
         manager,
@@ -217,7 +292,7 @@ pub async fn execute_cron_task<R: Runtime>(
         owner,
         "task_execute",
         timeout,
-        BackgroundSidecarAccess::Reserved(session_lifecycle, workspace_snapshot),
+        sidecar_access,
     )
     .await
 }
@@ -395,57 +470,18 @@ async fn execute_background_turn<R: Runtime, P: serde::Serialize>(
         }
     };
 
-    ulog_info!(
-        "[sidecar] Background turn {} response: status={}, body={}",
-        execution_id,
-        status,
-        body.chars().take(500).collect::<String>()
-    );
-
-    // Parse response
-    let mut result: BackgroundTurnResponse = match serde_json::from_str(&body) {
-        Ok(result) => result,
-        Err(error) => {
-            let message = format!(
-                "[sidecar] Failed to parse response JSON: {} (body: {})",
-                error, body
-            );
-            emit_perf_trace(
-                PerfTrace::new(PerfTraceName::BackgroundJob, trace_operation)
-                    .duration_ms(elapsed_ms(cron_started))
-                    .session_id(Some(&session_id))
-                    .runtime(Some(&execution_runtime))
-                    .status("error")
-                    .detail("executionId", &execution_id)
-                    .detail("statusCode", status.as_u16())
-                    .detail("error", &message),
-            );
-            return Ok(unconfirmed_transport_response(&session_id, message));
-        }
-    };
-    if result.status.is_none() {
-        result.status = Some(status.as_u16());
-    }
-
-    ulog_info!(
-        "[sidecar] Background turn {} parsed response: success={}, error={:?}, ai_requested_exit={:?}",
-        execution_id,
-        result.success,
-        result.error,
-        result.ai_requested_exit
-    );
-    emit_perf_trace(
+    let (result, trace) = parse_background_response(
+        &body,
+        status.as_u16(),
+        &session_id,
         PerfTrace::new(PerfTraceName::BackgroundJob, trace_operation)
             .duration_ms(elapsed_ms(cron_started))
             .session_id(Some(&session_id))
             .runtime(Some(&execution_runtime))
-            .status(if result.success { "ok" } else { "error" })
             .detail("executionId", &execution_id)
-            .detail("statusCode", status.as_u16())
-            .detail("isNewSidecar", sidecar_is_new)
-            .detail("aiRequestedExit", result.ai_requested_exit.unwrap_or(false)),
+            .detail("isNewSidecar", sidecar_is_new),
     );
-
+    emit_perf_trace(trace);
     Ok(result)
 }
 
@@ -456,6 +492,10 @@ mod tests {
     fn task_payload(initialize_session: bool) -> CronExecutePayload {
         CronExecutePayload {
             task_id: "task-1".to_string(),
+            scheduled: true,
+            fixed_session: false,
+            budget: None,
+            progress: None,
             queue_id: "queue-1".to_string(),
             prompt: "run".to_string(),
             managed_kind: None,
@@ -527,11 +567,59 @@ mod tests {
     }
 
     #[test]
+    fn background_response_keeps_private_fields_only_on_valid_receipts() {
+        let parse = |body: &str| {
+            let (response, trace) = parse_background_response(
+                body,
+                200,
+                "session",
+                PerfTrace::new(PerfTraceName::BackgroundJob, "test"),
+            );
+            // emit_perf_trace is the only response log. It prints these fields.
+            assert!(!format!("{trace:?}").contains("PRIVATE"));
+            assert_eq!(trace.size_bytes, Some(body.len() as u64));
+            response
+        };
+        let success = parse(r#"{"success":true,"outputText":"PRIVATE_OUTPUT"}"#);
+        assert_eq!(success.output_text.as_deref(), Some("PRIVATE_OUTPUT"));
+        assert_eq!(success.status, Some(200));
+        let failure = parse(r#"{"success":false,"status":409,"error":"PRIVATE_ERROR"}"#);
+        assert_eq!(failure.error.as_deref(), Some("PRIVATE_ERROR"));
+        assert_eq!(failure.status, Some(409));
+
+        for body in [r#"{"success":"PRIVATE_VALUE"}"#, "PRIVATE_BODY"] {
+            let response = parse(body);
+            assert!(response.termination_unconfirmed);
+            assert!(!response.error.unwrap().contains("PRIVATE"));
+        }
+    }
+
+    #[test]
     fn legacy_background_response_defaults_to_confirmed_termination() {
         let response: BackgroundTurnResponse =
             serde_json::from_str(r#"{"success":false,"error":"failed"}"#).unwrap();
 
         assert!(!response.termination_unconfirmed);
+        assert_eq!(response.turn_dispatched, None);
+        assert!(response.startup_failure.is_none());
+    }
+
+    #[test]
+    fn stopped_task_cannot_reacquire_a_shared_sidecar_on_wake() {
+        let manager = crate::sidecar::manager::create_sidecar_manager();
+        let owner = SidecarOwner::Task("task".into());
+        {
+            let mut state = manager.lock().unwrap();
+            state.insert_test_ready_frontend_sidecar("session", 32001, SidecarOwner::Tab("tab".into()));
+            assert!(state.add_session_owner("session", owner.clone()));
+        }
+        assert_eq!(retained_task_port(&manager, "session", &owner).unwrap(), 32001);
+        let release = manager.lock().unwrap().remove_session_owner("session", &owner);
+        assert_eq!(release.summary(), (true, false));
+        assert!(retained_task_port(&manager, "session", &owner).is_err());
+        let mut state = manager.lock().unwrap();
+        assert_eq!(state.get_session_port("session"), Some(32001));
+        assert!(!state.session_has_exact_owner("session", &owner));
     }
 
     #[test]

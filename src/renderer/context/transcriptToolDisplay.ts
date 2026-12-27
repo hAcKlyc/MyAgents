@@ -72,14 +72,42 @@ function updateTool<T extends SubagentToolCall>(tool: T, eventName: string, payl
     return tool;
 }
 
-export function applyTranscriptToolDisplayEvent(message: Message, eventName: string, data: unknown): Message {
-    if (!TRANSCRIPT_TOOL_DISPLAY_EVENTS.has(eventName) || message.role !== 'assistant' || typeof message.content === 'string') return message;
+function displayTarget(eventName: string, data: unknown) {
+    if (!data || typeof data !== 'object') return;
     const payload = data as TranscriptToolDisplayEvent;
     const start = eventName === 'chat:tool-use-start' || eventName === 'chat:server-tool-use-start';
     const toolPayload = start ? { tool: data as NonNullable<TranscriptToolDisplayEvent['tool']> } : payload;
     const toolId = toolPayload.tool?.id ?? payload.toolId ?? payload.toolUseId;
-    if (!toolId) return message;
+    if (!toolId) return;
     const parentId = payload.parentToolUseId;
+    return { start, toolPayload, toolId, parentId };
+}
+
+/** A transient filter only. The same ID may occur in several paged rows.
+ * Preserve arrival order even when one row contains several tool targets. */
+export function transcriptToolBatchUpdater(events: readonly { eventName: string; data: unknown }[]) {
+    if (events.length === 1) {
+        const { eventName, data } = events[0];
+        return (row: Message) => applyTranscriptToolDisplayEvent(row, eventName, data);
+    }
+    const ids = new Set<string>();
+    for (const { eventName, data } of events) {
+        const target = displayTarget(eventName, data);
+        if (target) ids.add(target.parentId ?? target.toolId);
+    }
+    return (row: Message) => {
+        if (row.role !== 'assistant' || typeof row.content === 'string'
+            || !row.content.some(block => block.tool && ids.has(block.tool.id))) return row;
+        return events.reduce((message, event) =>
+            applyTranscriptToolDisplayEvent(message, event.eventName, event.data), row);
+    };
+}
+
+export function applyTranscriptToolDisplayEvent(message: Message, eventName: string, data: unknown): Message {
+    if (!TRANSCRIPT_TOOL_DISPLAY_EVENTS.has(eventName) || message.role !== 'assistant' || typeof message.content === 'string') return message;
+    const target = displayTarget(eventName, data);
+    if (!target) return message;
+    const { start, toolPayload, toolId, parentId } = target;
     const index = message.content.findIndex(block => block.tool?.id === (parentId ?? toolId));
     const block = message.content[index];
     if (!block?.tool) return message;

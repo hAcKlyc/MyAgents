@@ -43,6 +43,7 @@ interface CustomTitleBarProps {
     onRestartAndUpdate?: () => void;
     /** Number of tabs in App's pending restore offer. */
     restoreCount?: number;
+    restoreBusy?: boolean;
     /** Click the pill body → restore the previous session. */
     onRestoreSession?: () => void;
     /** Click the pill's ✕ → dismiss without restoring. */
@@ -74,6 +75,7 @@ export default function CustomTitleBar({
     onRestartAndUpdate,
     onOpenReleaseNotes,
     restoreCount = 0,
+    restoreBusy = false,
     onRestoreSession,
     onDismissRestore,
 }: CustomTitleBarProps) {
@@ -195,11 +197,15 @@ export default function CustomTitleBar({
                         >
                             <button
                                 onClick={onRestoreSession}
+                                disabled={restoreBusy}
+                                aria-busy={restoreBusy}
                                 className="flex h-full items-center gap-1.5 rounded-l-full pl-3 pr-2 text-xs font-medium text-[var(--ink)] transition-colors hover:bg-[var(--accent-warm-muted)] active:scale-95"
                                 title={t('titlebar.restoreTitle', { count: restoreCount })}
                                 data-no-drag
                             >
-                                <UndoIcon className="h-3.5 w-3.5 text-[var(--accent-warm)]" />
+                                {restoreBusy
+                                    ? <RefreshIcon className="h-3.5 w-3.5 text-[var(--accent-warm)] motion-safe:animate-spin" />
+                                    : <UndoIcon className="h-3.5 w-3.5 text-[var(--accent-warm)]" />}
                                 <span>{t('titlebar.restorePrevious')}</span>
                                 {restoreCount > 1 && (
                                     <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--accent-warm-muted)] px-1 text-xs font-semibold text-[var(--accent-warm)]">
@@ -210,6 +216,7 @@ export default function CustomTitleBar({
                             <span className="h-3.5 w-px bg-[var(--accent-warm-muted)]" />
                             <button
                                 onClick={onDismissRestore}
+                                disabled={restoreBusy}
                                 className="flex h-full items-center rounded-r-full px-2 text-[var(--ink-muted)] transition-colors hover:bg-[var(--accent-warm-muted)] hover:text-[var(--ink)] active:scale-95"
                                 title={t('titlebar.dismiss')}
                                 data-no-drag

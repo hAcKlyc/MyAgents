@@ -415,6 +415,7 @@ describe('SimpleChatInput send paths', () => {
     const importPaths = ref.current?.processDroppedFilePaths;
     if (!importPaths) throw new Error('SimpleChatInput ref was not mounted');
     const importing = importPaths(['/tmp/late.png']);
+    expect(ref.current!.hasPendingImports()).toBe(true);
     expect(workspaceMocks.service.prepareUserImageAttachments).toHaveBeenCalledWith({
       sessionId: 'prepared-session', paths: ['/tmp/late.png'],
     });
@@ -422,10 +423,12 @@ describe('SimpleChatInput send paths', () => {
       if (scope === 'project') ref.current!.clearWorkspaceBoundDraft();
       else ref.current!.clearQueryContext();
     });
+    expect(ref.current!.hasPendingImports()).toBe(false);
     await act(async () => {
       pending.resolve({ attachments: [{ ...image, id: 'late', relativePath: 'prepared-session/late.png' }], errors: [] });
       await importing;
     });
+    expect(ref.current!.hasPendingImports()).toBe(false);
     expect(ref.current!.getImages()).toEqual([]);
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' });
     await waitFor(() => expect(onSend).toHaveBeenCalledWith('keep text', undefined, undefined, undefined, expect.any(Function)));
@@ -644,6 +647,18 @@ describe('SimpleChatInput send paths', () => {
     expect(sendButton).toBeDisabled();
     fireEvent.click(sendButton!);
     expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it('allows stopping prompt compaction', () => {
+    const onStop = vi.fn();
+    renderInput({ runtime: 'antigravity', isLoading: true, onStop, systemStatus: 'compacting:interruptible' });
+    fireEvent.click(screen.getByTitle(i18n.t('chat:input.stop')));
+    expect(onStop).toHaveBeenCalledOnce();
+  });
+
+  it('keeps control-plane compaction locked', () => {
+    renderInput({ isLoading: true, systemStatus: 'compacting' });
+    expect(screen.getByTitle(i18n.t('chat:input.systemBusy'))).toBeDisabled();
   });
 
   it('disables Stop while Session restore owns admission', () => {
@@ -1076,29 +1091,53 @@ describe('SimpleChatInput send paths', () => {
     expect(onSend).toHaveBeenCalledWith('chat hello', undefined, undefined, undefined, expect.any(Function));
   });
 
-  it('shows external runtime MCP servers as a read-only discovered catalog', async () => {
+  it('does not count product browsers as native Claude Code tools before launch', async () => {
+    await i18n.changeLanguage('en-US');
+    renderInput({
+      mode: 'launcher', runtime: 'claude-code', managedBrowserReady: true,
+      mcpServers: [{ id: 'myagents-browser', name: 'Managed Browser' }, { id: 'playwright', name: 'Playwright' }],
+      globalMcpEnabled: ['playwright', 'myagents-browser'], workspaceMcpEnabled: ['playwright'],
+    });
+    const tools = screen.getByTitle('Use tools');
+    expect(tools).not.toHaveTextContent(/\d/);
+    fireEvent.click(tools);
+    expect(await screen.findByText(/Enable official CLI tools/)).toBeVisible();
+    expect(screen.queryByText(/Native CLI MCP|Managed Browser|Playwright/)).toBeNull();
+    expect(screen.queryByRole('switch')).toBeNull();
+  });
+
+  it('keeps Claude Code native MCP names read-only even when they match product IDs', async () => {
     await i18n.changeLanguage('en-US');
     const user = userEvent.setup();
     renderInput({
-      runtime: 'claude-code',
+      mode: 'chat', runtime: 'claude-code',
       runtimeMcpTools: [
-        'mcp__playwright__browser_click',
-        'mcp__playwright__browser_navigate',
+        'mcp__playwright__delayed_echo',
+        'mcp__playwright__second_tool',
+        'mcp__myagents-browser__delayed_echo',
         'mcp__tavily-search__search',
       ],
       mcpServers: [
         { id: 'playwright', name: 'Playwright', description: 'Browser automation' },
+        { id: 'myagents-browser', name: 'Managed Browser' },
+        { id: 'tavily-search', name: 'Product Search' },
       ],
+      globalMcpEnabled: ['playwright', 'myagents-browser', 'tavily-search'],
+      workspaceMcpEnabled: ['myagents-browser'],
+      browserControlsSlot: <button>Take over page</button>,
     });
 
     const toolsButton = screen.getByTitle('Use tools');
     await user.click(toolsButton);
 
-    expect(screen.getByText('Playwright')).toBeInTheDocument();
-    expect(screen.getByText('Browser automation')).toBeInTheDocument();
-    expect(screen.getByText('tavily-search')).toBeInTheDocument();
-    expect(toolsButton).toHaveTextContent('2');
-    expect(screen.queryByText('browser_click')).not.toBeInTheDocument();
+    expect(screen.getByText('Native CLI MCP')).toBeVisible();
+    expect(screen.getByText('playwright')).toBeVisible();
+    expect(screen.getByText('myagents-browser')).toBeVisible();
+    expect(screen.getByText('tavily-search')).toBeVisible();
+    expect(toolsButton).toHaveTextContent('3');
+    expect(screen.getByText(/Switch to a runtime that supports browser selection/)).toBeVisible();
+    expect(screen.queryByRole('switch')).not.toBeInTheDocument();
+    expect(screen.queryByText(/Playwright|Browser automation|Managed Browser|Product Search|delayed_echo|Take over page/)).toBeNull();
   });
 
   it('keeps a native Codex MCP service read-only alongside the skipped MyAgents selection', async () => {
@@ -1237,6 +1276,63 @@ describe('SimpleChatInput send paths', () => {
     expect(screen.getByText('Configured only')).toBeInTheDocument();
     expect(screen.queryByText('39 tools ready')).not.toBeInTheDocument();
     expect(screen.getByText('Unavailable')).toBeInTheDocument();
+  });
+
+  it.each(['launcher', 'chat'] as const)('shows a removable browser conflict and ignores late readiness on %s', async mode => {
+    await i18n.changeLanguage('en-US');
+    const onWorkspaceMcpToggle = vi.fn();
+    renderInput({
+      mode, runtime: 'builtin', onWorkspaceMcpToggle,
+      mcpServers: [
+        { id: 'myagents-browser', name: 'Managed' },
+        { id: 'playwright', name: 'Playwright' },
+        { id: 'playwright-custom', name: 'Custom' },
+      ],
+      globalMcpEnabled: ['playwright', 'playwright-custom'],
+      workspaceMcpEnabled: ['myagents-browser', 'playwright', 'playwright-custom'],
+      mcpEffectiveSnapshot: {
+        sessionId: 'session-a', runtime: 'builtin', runtimeGeneration: 1, configGeneration: 1,
+        configFingerprint: 'old', catalogGeneration: 1, revision: 1, observedAt: 1,
+        dispatch: { state: 'released', releaseReason: 'ready' },
+        servers: [{ id: 'playwright', desired: true, state: 'ready', toolCount: 39, attemptGeneration: 1, updatedAt: 1 }],
+        tools: ['mcp__playwright__browser_click'],
+      },
+    });
+    const tools = screen.getByTitle('Use tools');
+    expect(tools).toHaveTextContent('1');
+    const notice = screen.getByText(/Both browsers/);
+    fireEvent.click(within(notice).getByRole('button'));
+    expect(await screen.findByText('Browser selection conflict')).toBeInTheDocument();
+    expect(screen.queryByText(/Tool connected/)).toBeNull();
+    expect(screen.getByText(/Off globally/)).toBeInTheDocument();
+    expect(onWorkspaceMcpToggle).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('switch', { name: 'Managed', checked: true }));
+    expect(onWorkspaceMcpToggle).toHaveBeenCalledExactlyOnceWith('myagents-browser', false);
+  });
+
+  it('waits for native disconnection before showing the next browser controls or readiness', async () => {
+    await i18n.changeLanguage('en-US');
+    renderInput({
+      runtime: 'builtin', managedBrowserReady: true,
+      browserControlsSlot: <button>Take over page</button>,
+      mcpServers: [{ id: 'myagents-browser', name: 'Managed' }, { id: 'playwright', name: 'Playwright' }],
+      globalMcpEnabled: ['myagents-browser'], workspaceMcpEnabled: ['myagents-browser'],
+      mcpEffectiveSnapshot: {
+        sessionId: 'session-a', runtime: 'builtin', runtimeGeneration: 1, configGeneration: 2,
+        configFingerprint: 'new', catalogGeneration: 2, revision: 2, observedAt: 2,
+        dispatch: { state: 'released', releaseReason: 'ready' },
+        servers: [
+          { id: 'playwright', desired: false, state: 'stopped', errorCode: 'MCP_DISABLE_PENDING', toolCount: 0, attemptGeneration: 1, updatedAt: 2 },
+          { id: 'myagents-browser', desired: true, state: 'ready', toolCount: 39, attemptGeneration: 1, updatedAt: 1 },
+        ],
+        tools: [],
+      },
+    });
+    expect(screen.getByText(/Disconnecting browser/)).toBeInTheDocument();
+    expect(screen.queryByText('Take over page')).toBeNull();
+    fireEvent.click(screen.getByTitle('Use tools'));
+    expect(await screen.findByRole('switch', { name: 'Managed' })).toBeChecked();
+    expect(screen.queryByText(/Tool connected/)).toBeNull();
   });
 
   it('does not expose generic MCP settings for the fixed managed Browser', async () => {
@@ -1609,6 +1705,84 @@ describe('SimpleChatInput send paths', () => {
     }
   });
 
+  it('waits for a native drop before submitting the schedule', async () => {
+    const ref = createRef<SimpleChatInputHandle>();
+    const send = renderInput({
+      ref, workspacePath: '/project', sessionId: 'session', cronModeEnabled: true,
+      runtime: 'builtin', provider: textOnlyImageFallbackProvider, providerAvailable: true, selectedModel: 'mimo-v2.5-pro',
+      cronConfig: { taskKind: 'cron', intervalMinutes: 10, schedule: { kind: 'every', minutes: 10 } },
+    });
+    const image = { id: 'image', name: 'clip.png', mimeType: 'image/png', sizeBytes: 256, relativePath: 'session/image.png' };
+    const pending = deferred<{ attachments: typeof image[]; errors: [] }>();
+    workspaceMocks.service.prepareUserImageAttachments.mockReturnValueOnce(pending.promise);
+    act(() => ref.current!.setValue('inspect the chart'));
+    const importing = ref.current!.processDroppedFilePaths!(['/tmp/clip.png']);
+    const textbox = screen.getByRole('textbox');
+    fireEvent.keyDown(textbox, { key: 'Enter' });
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => {
+      pending.resolve({ attachments: [image], errors: [] });
+      await importing;
+    });
+    fireEvent.keyDown(textbox, { key: 'Enter' });
+    expect(send).toHaveBeenCalledWith('inspect the chart', [expect.objectContaining(image)], undefined, undefined, expect.any(Function));
+  });
+
+  it('reports an unreadable scheduled paste and keeps the text and other image', async () => {
+    renderInput({
+      workspacePath: '/project', sessionId: 'session', cronModeEnabled: true,
+      cronConfig: { taskKind: 'cron', intervalMinutes: 10, schedule: { kind: 'every', minutes: 10 } },
+    });
+    const textbox = screen.getByRole('textbox');
+    fireEvent.change(textbox, { target: { value: 'compare' } });
+    const read = vi.spyOn(FileReader.prototype, 'readAsDataURL').mockImplementationOnce(function (this: FileReader) {
+      this.dispatchEvent(new ProgressEvent('error'));
+    });
+    try {
+      fireEvent.paste(textbox, { clipboardData: {
+        items: ['missing.png', 'ok.png'].map(name => ({ kind: 'file', getAsFile: () => new File(['png'], name, { type: 'image/png' }) })),
+      } });
+      expect(await screen.findByRole('button', { name: 'ok.png' })).toBeVisible();
+      expect(screen.getByText(/定时任务图片/)).toBeVisible();
+      expect(textbox).toHaveValue('compare');
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it('never falls back to the ordinary upload folder for an unprepared scheduled image', async () => {
+    const ref = createRef<SimpleChatInputHandle>();
+    renderInput({
+      ref, workspacePath: '/project', sessionId: 'session', cronModeEnabled: true,
+      cronConfig: { taskKind: 'cron', intervalMinutes: 10, schedule: { kind: 'every', minutes: 10 } },
+    });
+    workspaceMocks.service.prepareUserImageAttachments.mockResolvedValueOnce({
+      attachments: [], errors: [{ path: '/tmp/clip.png', code: 'too_large' }],
+    });
+    await act(async () => { await ref.current!.processDroppedFilePaths!(['/tmp/clip.png']); });
+    expect(workspaceMocks.service.copyPaths).not.toHaveBeenCalled();
+    expect(screen.getByText(/定时任务图片/)).toBeVisible();
+  });
+
+  it('shows the destination for scheduled images and keeps them when the task is rejected', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const send = vi.fn().mockResolvedValue(false);
+    renderInput({
+      workspacePath: '/project', onSend: send, cronModeEnabled: true,
+      runtime: 'builtin', provider: textOnlyImageFallbackProvider, providerAvailable: true, selectedModel: 'mimo-v2.5-pro',
+      cronConfig: { taskKind: 'cron', intervalMinutes: 10, schedule: { kind: 'every', minutes: 10 } },
+    });
+    const textbox = screen.getByRole('textbox');
+    fireEvent.paste(textbox, { clipboardData: {
+      items: [{ kind: 'file', getAsFile: () => new File(['png'], 'clip.png', { type: 'image/png' }) }],
+    } });
+    await screen.findByRole('button', { name: 'clip.png' });
+    expect(screen.getByText(/\/project.*myagents_files\/tasks\//)).toBeVisible();
+    await act(async () => { fireEvent.keyDown(textbox, { key: 'Enter' }); });
+    expect(send).toHaveBeenCalledOnce();
+    expect(screen.getByRole('button', { name: 'clip.png' })).toBeVisible();
+  });
+
   it('keeps the Antigravity image and text draft when the session rejects image input', async () => {
     await i18n.changeLanguage('zh-CN');
     const onSend = renderInput({ runtime: 'antigravity', runtimeSupportsImageInput: false });
@@ -1959,6 +2133,7 @@ describe('SimpleChatInput send paths', () => {
 
   it('preserves text typed while a pasted file import is still pending', async () => {
     const user = userEvent.setup();
+    const ref = createRef<SimpleChatInputHandle>();
     let resolveImport!: (value: { success: boolean; files: string[] }) => void;
     workspaceMocks.service.importBase64Files.mockReturnValueOnce(
       new Promise((resolve) => {
@@ -1966,7 +2141,7 @@ describe('SimpleChatInput send paths', () => {
       }),
     );
 
-    renderInput({ mode: 'launcher', workspacePath: '/workspace' });
+    renderInput({ ref, mode: 'launcher', workspacePath: '/workspace' });
     const textarea = screen.getByPlaceholderText('今天，想干点啥？');
     const file = new File(['hello'], 'pasted.txt', { type: 'text/plain' });
 
@@ -1982,6 +2157,7 @@ describe('SimpleChatInput send paths', () => {
     });
 
     await waitFor(() => expect(workspaceMocks.service.importBase64Files).toHaveBeenCalled());
+    expect(ref.current!.hasPendingImports()).toBe(true);
     await user.type(textarea, 'keep me');
 
     await act(async () => {
@@ -1992,6 +2168,7 @@ describe('SimpleChatInput send paths', () => {
       expect((textarea as HTMLTextAreaElement).value).toContain('keep me');
       expect((textarea as HTMLTextAreaElement).value).toContain('@myagents_files/pasted.txt');
     });
+    expect(ref.current!.hasPendingImports()).toBe(false);
   });
 
   it('copies dropped filesystem paths as workspace file references through the imperative handle', async () => {
@@ -2030,12 +2207,14 @@ describe('SimpleChatInput send paths', () => {
     if (!handle?.processDroppedFilePaths) throw new Error('SimpleChatInput ref was not mounted');
     const copyPromise = handle.processDroppedFilePaths(['/tmp/report.pdf']);
     await waitFor(() => expect(workspaceMocks.service.copyPaths).toHaveBeenCalled());
+    expect(handle.hasPendingImports()).toBe(true);
     await user.type(textarea, 'keep me');
 
     await act(async () => {
       resolveCopy({ success: true, copiedFiles: [{ targetPath: 'myagents_files/report.pdf' }] });
       await copyPromise;
     });
+    expect(handle.hasPendingImports()).toBe(false);
 
     await waitFor(() => {
       expect((textarea as HTMLTextAreaElement).value).toContain('keep me');

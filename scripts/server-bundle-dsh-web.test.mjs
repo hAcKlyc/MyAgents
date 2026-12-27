@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
 
+import { lazyPdfModules } from './lazy-pdf-modules.mjs';
 import { build } from 'esbuild';
 
 const repoRoot = resolve(import.meta.dirname, '..');
@@ -114,15 +115,26 @@ test('the bundled DSH Host Web converter keeps its worker and pure-JS PDF matrix
   const outfile = join(scratch, 'canonical-web-content.mjs');
   const originalWarn = console.warn;
   try {
-    await build({
+    const { metafile } = await build({
       absWorkingDir: repoRoot,
       entryPoints: ['src/server/integrated-runtimes/dsh/canonical-web-content.ts'],
+      plugins: [lazyPdfModules()],
+      metafile: true,
       outfile,
       bundle: true,
       platform: 'node',
       target: 'node22',
       format: 'esm',
     });
+    assert.ok(!Object.keys(metafile.inputs).some(path => path.includes('pdfjs-dist/')));
+    const entry = await readFile(outfile, 'utf8');
+    const version = entry.match(/\.\/pdfjs\/([a-f0-9]{64})\/pdf\.mjs/)?.[1];
+    assert.ok(version);
+    assert.ok(entry.includes('./pdfjs/' + version + '/pdf.worker.mjs'));
+    for (const name of ['pdf.mjs', 'pdf.worker.mjs']) {
+      assert.deepEqual(await readFile(join(scratch, 'pdfjs', version, name)),
+        await readFile(new URL(import.meta.resolve('pdfjs-dist/legacy/build/' + name))));
+    }
     console.warn = () => undefined;
     const module = await import(pathToFileURL(outfile));
     const result = await module.convertDshWebContent({

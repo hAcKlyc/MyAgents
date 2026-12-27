@@ -620,6 +620,15 @@ export function TaskDetailOverlay({
                 </h2>
                 <TaskStatusBadge status={task.status} executionState={task.executionState} />
               </div>
+              {task.automation?.pending ? (
+                <span className="text-xs text-[var(--ink-muted)]">
+                  {t('tasks.pending')} {task.automation.pending.targetAt ? new Date(task.automation.pending.targetAt).toLocaleString() : ''}
+                </span>
+              ) : task.automation?.lastDecision ? (
+                <span className="text-xs text-[var(--ink-muted)]" title={task.automation.progress}>
+                  {t(task.automation.lastDecision === 'rescheduled' ? 'tasks.rescheduled' : task.automation.lastDecision === 'exited' ? 'tasks.exited' : 'tasks.notApplied')}
+                </span>
+              ) : null}
               {!wide && (
                 <button
                   type="button"
@@ -636,7 +645,7 @@ export function TaskDetailOverlay({
                 <ActionBtn
                   variant="primary"
                   icon={<PlayIcon className="h-3.5 w-3.5" />}
-                  label={t("detail.runNow")}
+                  label={t("tasks.enablePlan")}
                   disabled={busy}
                   onClick={dispatchRun}
                 />

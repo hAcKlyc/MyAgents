@@ -7,7 +7,7 @@ import NewChatSplitButton from '@/components/NewChatSplitButton';
 import { runtimeOption } from '@/components/runtimePresentation';
 import { apiGetJson } from '@/api/apiFetch';
 import type { PrimaryRuntimeSelection } from '@/api/primarySessionClient';
-import { resolveAgentWorkspaceMode } from '../../shared/proactiveAgentPolicy';
+import { currentPrimaryId } from '../../shared/proactiveAgentPolicy';
 import { agentRuntimePreferenceForRuntime } from '../../shared/integrated-runtimes/identity';
 import { perfMark } from '@/utils/perfMark';
 import { useChatWorkspaceLayout } from '@/hooks/useChatWorkspaceLayout';
@@ -15,7 +15,7 @@ import { hasLegacySystemCodexMcpSelection, resolveDefaultMcpSelection } from '..
 import { useChatDraftScope } from "@/hooks/useChatDraftScope";
 import type { Message } from "@/types/chat";
 import TaskDiscussionRecovery from "@/components/TaskDiscussionRecovery";
-import { desktopContextOf, restoreDesktopQueryText, type QueryMentionContext } from "../../shared/agentMentions";
+import { activeAgentSnapshots, desktopContextOf, restoreDesktopQueryText, type QueryMentionContext } from "../../shared/agentMentions";
 import { quoteIdentity } from '../../shared/sessionQuotes';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import {
@@ -69,6 +69,7 @@ import {
   getConversationRejectionMessage,
   isConversationRejection,
   projectRewindRecovery,
+  sameRewindDraft,
   type RewindResponse,
   warnRewindFileOutcome as showRewindFileOutcomeWarning,
 } from '@/utils/rewindFileOutcome';
@@ -91,6 +92,7 @@ import { FileActionProvider } from '@/context/FileActionContext';
 import SimpleChatInput, {
   type ImageAttachment,
   type SimpleChatInputHandle,
+  type SimpleChatInputProps,
 } from '@/components/SimpleChatInput';
 import type { SlashCommand as InputSlashCommand } from '@/components/SlashCommandMenu';
 import AgentStatusPanel from '@/components/agent-status/AgentStatusPanel';
@@ -213,11 +215,16 @@ import {
 import { BrowserPanelContext } from '@/context/BrowserPanelContext';
 import { BROWSER_BLANK_URL } from '@/components/browserConstants';
 import { CUSTOM_EVENTS, isPendingSessionId } from '../../shared/constants';
+import { ManagedBrowserControls } from '@/components/ManagedBrowserControls';
 import { isValidProductSessionId } from '../../shared/transcriptFormat';
 import { syncTeamAiPeerProfile } from '@/features/team-ai/client';
 import {
   applyBuiltinBrowserExecutionToolToggle,
+  browserPresetUnavailableReason,
+  hasBrowserSelectionConflict,
+  isReservedBuiltinBrowserMcpId,
   MANAGED_BROWSER_MCP_ID,
+  projectBrowserSelection,
 } from '../../shared/browserTools';
 import {
   IMAGE_UNDERSTANDING_TOOL_ID,
@@ -344,6 +351,20 @@ type ExtensionUpdateResponse = {
 };
 
 type SessionConfigPushKind = 'mcp' | 'agents';
+
+// Send the full selection alongside the executable subset. A global switch
+// cannot resolve a conflict in the Session's saved browser selection.
+function sessionMcpPayload(
+  servers: McpServerDefinition[],
+  selectedIds: string[],
+  globallyEnabled?: string[],
+) {
+  const active = projectBrowserSelection(selectedIds);
+  return {
+    servers: servers.filter(s => active.includes(s.id) && (!globallyEnabled || globallyEnabled.includes(s.id))),
+    selectedIds,
+  };
+}
 
 type SplitPreviewFile = LoadedFilePreview;
 
@@ -666,6 +687,7 @@ interface ChatProps {
   sessionTitle?: string;
   /** Called when user renames the session */
   onRenameSession?: (newTitle: string) => void;
+  checkForkTabCapacity?: () => boolean;
   /** Called when user forks session at a specific assistant message — App creates new tab */
   onForkSession?: (newSessionId: string, agentDir: string, title: string, initialMessage?: string, context?: QueryMentionContext) => Promise<boolean>;
   /** App-owned fresh-session launch for a runtime-backed provider switch. */
@@ -706,6 +728,7 @@ export default function Chat({
   onSidecarConfigAdopted,
   sessionTitle,
   onRenameSession,
+  checkForkTabCapacity,
   onForkSession,
   onLaunchRuntimeBackedProviderSession,
   pendingFilePreview,
@@ -727,6 +750,7 @@ export default function Chat({
     hasMoreBefore,
     olderPageFailed,
     historyTrace,
+    canLoadHistoryPage,
     loadOlderMessages,
     isLoading,
     getQueryElapsedSeconds,
@@ -825,8 +849,7 @@ export default function Chat({
   const currentAgent = currentProject?.agentId
     ? getAgentById(config, currentProject.agentId)
     : undefined;
-  const isPrimarySession = !!sessionId && sessionId === currentAgent?.primarySessionId &&
-    resolveAgentWorkspaceMode({ purpose: currentProject?.purpose, enabled: currentAgent?.enabled }) === 'personal-proactive';
+  const isPrimarySession = !!sessionId && !!currentAgent && sessionId === currentPrimaryId(currentAgent, currentProject?.purpose);
   const projectDefaults = ordinaryProviderDefaults(currentProject);
   const agentRuntime = resolveEffectiveRuntime(
     currentAgent?.runtime, currentAgent?.runtimePreference, currentAgent?.runtimeConfig?.source,
@@ -1411,8 +1434,11 @@ export default function Chat({
   // Stable context value for the Chat-owned browser. Presentation (split vs.
   // fullscreen) is decided here, not by individual link renderers.
   const browserPanelCtx = useMemo(
-    () => ({ openUrl: handleOpenInBrowserPanel }),
-    [handleOpenInBrowserPanel],
+    () => ({
+      openUrl: handleOpenInBrowserPanel,
+      preferSystemBrowser: config.openChatLinksInSystemBrowser === true,
+    }),
+    [handleOpenInBrowserPanel, config.openChatLinksInSystemBrowser],
   );
 
   // Listen for the global LinkContextMenuProvider's "预览（内置浏览器）" intent.
@@ -1663,6 +1689,19 @@ export default function Chat({
   // Ref for SimpleChatInput to call processDroppedFiles
   const chatInputRef = useRef<SimpleChatInputHandle>(null);
   useChatDraftScope(sessionId, discussionId, chatInputRef, isInitialSessionLoading);
+  const {
+    target: questionTarget,
+    capture: captureQuestionDraft,
+    setDraft: setQuestionDraft,
+    handoff: handoffQuestionDraft,
+  } = useAsyncQuestionComposerDraft(sessionId);
+  const composerOccupied = useCallback(() => {
+    const input = chatInputRef.current;
+    const context = input?.getQueryContext();
+    return !!(input?.getCurrentValue() || input?.getImages().length || input?.hasPendingImports() ||
+      context?.sessionQuotes?.length || context?.agentMentions?.length || context?.primaryContext ||
+      context?.requiredSystemSkill || captureQuestionDraft() || goalDraftConfigRef.current);
+  }, [captureQuestionDraft]);
 
   // Ref for DirectoryPanel to trigger refresh
   const directoryPanelRef = useRef<DirectoryPanelHandle>(null);
@@ -2365,6 +2404,10 @@ export default function Chat({
   const currentLaunchMessageRef = useRef(initialMessage);
   const [pendingRecovery, setPendingRecovery] = useState<{ message: InitialMessage; restore: () => void }>();
   if (pendingRecovery && pendingRecovery.message !== initialMessage) setPendingRecovery(undefined);
+  const [queueRecovery, setQueueRecovery] = useState<{ sessionId: string | null; restore: () => void }>();
+  if (queueRecovery && queueRecovery.sessionId !== sessionId) setQueueRecovery(undefined);
+  const recovery = pendingRecovery ?? queueRecovery;
+  useBlockBulkClose(!!queueRecovery);
   useLayoutEffect(() => {
     currentLaunchMessageRef.current = initialMessage;
     if (!initialMessage) {
@@ -2503,15 +2546,10 @@ export default function Chat({
           const allServers = getAllMcpServersFromConfig(snapshot);
           const globalEnabled = Array.isArray(snapshot.mcpEnabledServers) ? snapshot.mcpEnabledServers : [];
           syncMcpServerNames(allServers);
-          const effective = allServers.filter(
-            (s) =>
-              globalEnabled.includes(s.id) &&
-              launcherMcp.includes(s.id),
-          );
           await pushSessionConfig(
             'mcp',
             '/api/mcp/set',
-            { servers: effective, selectedIds: launcherMcp },
+            sessionMcpPayload(allServers, launcherMcp, globalEnabled),
             'explicit',
           );
           if (!ownsLaunch()) return;
@@ -2608,7 +2646,7 @@ export default function Chat({
           // The hook now owns the draft, including a durable task whose
           // scheduler failed to start. Restaging it would clear that identity.
           restoreSchedule = false;
-          const started = await startScheduledTask(launchMessage.text, launchSchedule);
+          const started = await startScheduledTask(launchMessage.text, launchSchedule, launchMessage.images);
           if (!ownsLaunch()) return;
           if (!started) throw new Error('Scheduled start canceled');
         }
@@ -2659,7 +2697,6 @@ export default function Chat({
         const restore = () => {
           if (!ownsLaunch()) return;
           const input = chatInputRef.current;
-          const context = input?.getQueryContext();
           const cron = cronStateRef.current;
           // Restaging would replace the task that now controls this session.
           if (launchSchedule && restoreSchedule && (cron.task?.status === 'running' || cron.isStarting)) {
@@ -2667,9 +2704,7 @@ export default function Chat({
             toastRef.current.warning(tRef.current('shell.toasts.composerLockedByCron'));
             return;
           }
-          if (input?.getCurrentValue() || input?.getImages().length || context?.sessionQuotes?.length ||
-              context?.primaryContext || context?.requiredSystemSkill || goalDraftConfigRef.current ||
-              (restoreSchedule && cron.isEnabled && !cron.task)) {
+          if (composerOccupied() || (restoreSchedule && cron.isEnabled && !cron.task)) {
             if (withdrawSchedule?.()) restoreSchedule = true;
             setPendingRecovery({ message: launchMessage, restore });
             toastRef.current.warning(tRef.current('shell.toasts.launchDraftPending'));
@@ -2737,9 +2772,9 @@ export default function Chat({
   // Cron task management hook
   const {
     state: cronState,
+    draftState: cronDraftState,
     enableCronMode,
     disableCronMode,
-    updateConfig: _updateCronConfig,
     updateRunningConfig,
     setExecutionState: setCronExecutionState,
     startTask: startCronTask,
@@ -2749,6 +2784,8 @@ export default function Chat({
     workspacePath: agentDir,
     sessionId: sessionId ?? '',
     materializeOwner: materializeScheduledOwner,
+    onCancelFailure: taskId => toastRef.current.error(t('input.scheduledCancelFailed', { taskId })),
+    onStartFailure: message => toastRef.current.error(t('task:dispatch.toast.startFailed', { message })),
     onComplete: (task, reason) => {
       console.log('[Chat] Cron task completed:', task.id, reason);
     },
@@ -2794,8 +2831,8 @@ export default function Chat({
   const surfaces = useSessionSurfaces(sessionId, agentStatuses, cronState.task);
   channelSurfaceRef.current = surfaces.channel;
   const startScheduledTask = useCallback(
-    async (prompt: string, config: SessionGoalDraftConfig | NonNullable<CronTaskState['config']>) => {
-      if (config.taskKind === 'cron') return startCronTask(prompt);
+    async (prompt: string, config: SessionGoalDraftConfig | NonNullable<CronTaskState['config']>, images?: ImageAttachment[]) => {
+      if (config.taskKind === 'cron') return startCronTask(prompt, images);
       const goal = await startGoal({ ...config, taskKind: 'goal' }, prompt);
       if (!goal) return false;
       if (config === goalDraftConfigRef.current) setGoalDraftConfig(null);
@@ -2967,8 +3004,19 @@ export default function Chat({
   const hasMcpDefaultAgent = currentAgent !== undefined;
   const agentMcpDefaults = currentAgent?.mcpEnabledServers;
   const projectMcpDefaults = currentProject?.mcpEnabledServers;
-  const [workspaceMcpSelection, setWorkspaceMcpEnabled] = useState<string[]>(
-    resolveDefaultMcpSelection(currentAgent, currentProject),
+  const awaitingLaunchSnapshot = hadInitialMessage.current && !sessionMeta;
+  // Resolve the Session before the first config push. Waiting for the later
+  // snapshot effect could briefly start an unrelated Agent default browser.
+  const sessionMcpSnapshot = useMemo(() => {
+    if (!sessionMeta) return undefined;
+    if (hasLegacySystemCodexMcpSelection({
+      ...sessionMeta,
+      runtimeSource: sessionMeta.runtimeSource ?? sessionMeta.providerExecutionIdentity?.runtimeSource,
+    })) return [];
+    return sessionMeta.mcpEnabledServers ?? (sessionMeta.configSnapshotAt ? [] : undefined);
+  }, [sessionMeta]);
+  const [workspaceMcpSelection, setWorkspaceMcpEnabled] = useState<string[]>(() =>
+    sessionMcpSnapshot ?? initialMessage?.mcpEnabledServers ?? resolveDefaultMcpSelection(currentAgent, currentProject),
   );
   const antigravityMcpSnapshot = currentRuntime === 'antigravity' ? sessionMeta?.mcpEnabledServers : undefined;
   const workspaceMcpEnabled = antigravityMcpSnapshot ?? workspaceMcpSelection;
@@ -3087,14 +3135,17 @@ export default function Chat({
         if (isSessionLoading) return;
 
         if (launcherOwnsInitialMcpRef.current) return;
+        if (waitingForExistingSessionMeta && !hadInitialMessage.current && systemInitInfo?.pendingProductSessionId !== sessionId
+          && workspaceMcpEnabled.some(isReservedBuiltinBrowserMcpId)) return;
+        // Metadata may arrive in the same render that finishes restoration.
+        // Wait for local selection sync instead of projecting stale defaults.
+        if (sessionMcpSnapshot && hasBrowserSelectionConflict(sessionMcpSnapshot)
+          && !hasBrowserSelectionConflict(workspaceMcpEnabled)) return;
 
         // CRITICAL: Always sync effective MCP servers to backend on initial load
         // This ensures the Agent SDK has correct MCP config (including empty = no MCP)
         // Without this, backend currentMcpServers stays null and falls back to file config
-        const workspaceEnabled = workspaceMcpEnabled;
-        const effectiveServers = servers.filter(
-          (s) => enabledIds.includes(s.id) && workspaceEnabled.includes(s.id),
-        );
+        const payload = sessionMcpPayload(servers, workspaceMcpEnabled, enabledIds);
 
         // Always call /api/mcp/set, even with empty array
         // Empty array means "user explicitly disabled all MCP"
@@ -3102,13 +3153,13 @@ export default function Chat({
         await pushSessionConfig(
           'mcp',
           '/api/mcp/set',
-          { servers: effectiveServers, selectedIds: workspaceEnabled },
+          payload,
           'background',
         );
         if (isDebugMode()) {
           console.log(
             '[Chat] Initial MCP sync:',
-            effectiveServers.map((s) => s.id).join(', ') || 'none',
+            payload.servers.map((s) => s.id).join(', ') || 'none',
           );
         }
       } catch (err) {
@@ -3133,6 +3184,10 @@ export default function Chat({
     isConnected, // re-push MCP when the sidecar becomes reachable (re)connect — see guard above
     isSessionLoading,
     workspaceMcpEnabled,
+    sessionMcpSnapshot,
+    waitingForExistingSessionMeta,
+    systemInitInfo?.pendingProductSessionId,
+    sessionId,
     config?.mcpEnabledServers,
     config?.mcpServerEnv,
     config?.mcpServerArgs,
@@ -3257,12 +3312,12 @@ export default function Chat({
 
   // Future defaults follow their Agent owner until the Session freezes them.
   useEffect(() => {
-    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined) return;
+    if (sessionSnapshotOwnsConfig || antigravityMcpSnapshot !== undefined || awaitingLaunchSnapshot) return;
     setWorkspaceMcpEnabled(resolveDefaultMcpSelection(
       hasMcpDefaultAgent ? { mcpEnabledServers: agentMcpDefaults } : undefined,
       { mcpEnabledServers: projectMcpDefaults },
     ));
-  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot]);
+  }, [agentMcpDefaults, projectMcpDefaults, hasMcpDefaultAgent, sessionSnapshotOwnsConfig, antigravityMcpSnapshot, awaitingLaunchSnapshot]);
 
   useEffect(() => {
     if (sessionMeta?.configSnapshotAt) return;
@@ -3389,6 +3444,7 @@ export default function Chat({
       reasoningEffortSource?: ReasoningEffortSource | null;
       codexServiceTier?: string;
       mcpEnabledServers?: string[];
+      mcpServerToggle?: { serverId: string; enabled: boolean };
       enabledPluginIds?: string[];
       enabledOfficialToolIds?: OfficialToolId[];
     }) => {
@@ -3453,6 +3509,7 @@ export default function Chat({
           permissionMode: patch.permissionMode,
           reasoningEffort: patch.reasoningEffort,
           mcpEnabledServers: patch.mcpEnabledServers,
+          mcpServerToggle: patch.mcpServerToggle,
           enabledPluginIds: patch.enabledPluginIds,
           enabledOfficialToolIds: patch.enabledOfficialToolIds,
         },
@@ -3479,7 +3536,7 @@ export default function Chat({
           const response = await pushSessionConfig(
             'mcp',
             '/api/mcp/set',
-            { servers, selectedIds: patch.mcpEnabledServers },
+            sessionMcpPayload(servers, patch.mcpEnabledServers ?? []),
             'explicit',
           );
           if (response) handleExtensionUpdateResponse(response);
@@ -3576,14 +3633,9 @@ export default function Chat({
   const handleWorkspaceMcpToggle = useCallback(
     async (serverId: string, enabled: boolean) => {
       if (guardCronConfigMutation()) return;
-      if (
-        serverId === MANAGED_BROWSER_MCP_ID &&
-        enabled &&
-        !managedBrowserReady
-      ) {
-        toastRef.current.warning(
-          tSettings('toolbox.browserResource.installFirst'),
-        );
+      const reason = browserPresetUnavailableReason(serverId, globalMcpEnabled, managedBrowserReady);
+      if (enabled && reason) {
+        toastRef.current.warning(tSettings(`toolbox.browserSelection.${reason}`));
         return;
       }
       const newEnabled = applyBuiltinBrowserExecutionToolToggle(
@@ -3602,6 +3654,7 @@ export default function Chat({
       // here ran AFTER persist and left the helper's plumbing as dead code.
       const persisted = await persistTabConfigChange({
         mcpEnabledServers: newEnabled,
+        mcpServerToggle: { serverId, enabled },
       });
       if (!persisted) {
         setWorkspaceMcpEnabled(workspaceMcpEnabled);
@@ -3609,6 +3662,7 @@ export default function Chat({
     },
     [
       workspaceMcpEnabled,
+      globalMcpEnabled,
       persistTabConfigChange,
       guardCronConfigMutation,
       managedBrowserReady,
@@ -3834,13 +3888,7 @@ export default function Chat({
               providerVerifyStatus,
             })
       : (sessionMeta.providerId ?? currentAgent?.providerId);
-    const legacyCodexMcp = hasLegacySystemCodexMcpSelection({
-      ...sessionMeta,
-      runtimeSource: sessionMeta.runtimeSource ?? sessionMeta.providerExecutionIdentity?.runtimeSource,
-    });
-    const mcp = legacyCodexMcp ? [] : snapshotOwnsConfig
-      ? sessionMeta.mcpEnabledServers
-      : (sessionMeta.mcpEnabledServers ?? resolveDefaultMcpSelection(currentAgent, currentProject));
+    const mcp = sessionMcpSnapshot ?? resolveDefaultMcpSelection(currentAgent, currentProject);
     const plugins = snapshotOwnsConfig
       ? (sessionMeta.enabledPluginIds ?? [])
       : (sessionMeta.enabledPluginIds ??
@@ -3909,11 +3957,11 @@ export default function Chat({
     ) {
       setSelectedProviderId(undefined);
     }
-    setWorkspaceMcpEnabled(mcp ?? []);
+    setWorkspaceMcpEnabled(mcp);
     setWorkspaceEnabledPlugins(plugins);
     setWorkspaceOfficialToolEnabled(normalizeOfficialToolIds(officialTools));
     // eslint-disable-next-line react-hooks/exhaustive-deps -- currentAgent derived from config, listening to its identity would re-fire on unrelated agent changes
-  }, [sessionMeta, configPending, selectedProviderId, providers]);
+  }, [sessionMeta, sessionMcpSnapshot, configPending, selectedProviderId, providers]);
 
   // 若 selectedModel 不在当前 provider 的 models 中（如模型已被删除），回退到 primaryModel 并更新项目
   useEffect(() => {
@@ -4213,7 +4261,12 @@ export default function Chat({
             setWorkspaceMcpEnabled(hasLegacySystemCodexMcpSelection(ownedCliConfig)
               ? [] : ownedCliConfig.mcpEnabledServers ?? []);
           } else if (Array.isArray(config.mcpServerIds)) {
-            setWorkspaceMcpEnabled(config.mcpServerIds);
+            // The live list omits unavailable and conflicting browser presets.
+            // Keep these choices editable without replacing other live MCPs.
+            const savedBrowsers = latestOwnedSnapshot?.mcpEnabledServers?.filter(isReservedBuiltinBrowserMcpId);
+            setWorkspaceMcpEnabled(savedBrowsers?.length
+              ? [...config.mcpServerIds.filter(id => !isReservedBuiltinBrowserMcpId(id)), ...savedBrowsers]
+              : config.mcpServerIds);
           }
           if (Array.isArray(config.enabledOfficialToolIds)) {
             setWorkspaceOfficialToolEnabled(
@@ -4337,7 +4390,7 @@ export default function Chat({
   useHistoryNavigation({
     sessionId, active: isActive, loading: isSessionLoading,
     controller: chatScrollController, messages: chatScrollModel.data,
-    setReader: page => {readIntent.current++; setReading(page);}, loadOlderMessages,
+    setReader: page => {readIntent.current++; setReading(page);}, canLoadHistoryPage, loadOlderMessages,
     onFailure: () => toastRef.current.warning(t('app:historyOverlay.notLocated')),
   });
   function turnHistoryPage(cursor:'before'|'after') {
@@ -4514,6 +4567,14 @@ export default function Chat({
                 }),
           });
           if (!persisted) return;
+          track('model_switch', {
+            source: 'desktop',
+            tab_id: tabId,
+            session_id: sessionIdRef.current,
+            runtime: currentRuntime,
+            runtime_source: runtimeSourceForRuntimeType(currentRuntime, currentRuntimeSource) ?? null,
+            model: targetModel,
+          });
           setSelectedModel(targetModel);
           if (nextIntent?.kind === 'runtime-backed-provider') {
             setRuntimeModel(nextIntent.model);
@@ -4884,35 +4945,24 @@ export default function Chat({
     [guardCronConfigMutation, isExternalRuntime, persistTabConfigChange],
   );
 
-  const {
-    target: questionTarget,
-    capture: captureQuestionDraft,
-    setDraft: setQuestionDraft,
-    handoff: handoffQuestionDraft,
-  } = useAsyncQuestionComposerDraft(sessionId);
-
   // PERFORMANCE: text is now passed from SimpleChatInput (which manages its own state)
   // This avoids re-rendering Chat on every keystroke.
   // Returns false to signal SimpleChatInput NOT to clear the input (e.g., on rejection).
   const handleSendMessage = useCallback(
     async (
       text: string,
-      images?: ImageAttachment[],
-      _permissionMode?: PermissionMode,
-      context?: QueryMentionContext,
-      onSubmitted?: () => void,
-      explicitReply?: AsyncQuestionReply,
-      retryFailedMessageId?: string,
+      { images, context, reply, draftTitle, schedule, onSubmitted, retryFailedMessageId }: {
+        images?: ImageAttachment[];
+        context?: QueryMentionContext;
+        reply?: AsyncQuestionReply;
+        draftTitle?: string;
+        schedule?: SessionGoalDraftConfig | CronTaskState['config'];
+        onSubmitted?: () => void;
+        retryFailedMessageId?: string;
+      } = {},
     ): Promise<boolean | void> => {
       readIntent.current++;
       setReading(undefined);
-      const draft = captureQuestionDraft(explicitReply, retryFailedMessageId);
-      const reply = explicitReply ?? draft?.reply;
-      const cron = cronStateRef.current;
-      // A failed row owns its original input. Resending it must never
-      // consume the Goal or schedule staged in a different draft.
-      const schedule = reply || retryFailedMessageId ? null
-        : goalDraftConfigRef.current ?? (cron.isEnabled && !cron.task ? cron.config : null);
       if (schedule?.taskKind === 'cron' && context?.sessionQuotes?.length) {
         toastRef.current.warning(t('launcher:toasts.quoteWithSchedule'));
         return false;
@@ -4994,6 +5044,7 @@ export default function Chat({
           if (schedule.taskKind === 'cron' && schedule.executionTarget === 'new_task') {
             // ── New standalone task: create independently, show card in chat ──
             try {
+              const ownerSessionId = sessionIdRef.current;
               const sessionId = `cron-standalone-${crypto.randomUUID()}`;
               const cronExecution = projectTaskExecutionOverrides({
                 providers,
@@ -5010,6 +5061,13 @@ export default function Chat({
                 workspacePath: agentDir,
                 sessionId,
                 prompt: text,
+                images,
+                readDraft: () => {
+                  const state = cronDraftState(schedule);
+                  if (state !== 'active') return state;
+                  return chatInputRef.current && sessionIdRef.current === ownerSessionId ? 'active' : 'detached';
+                },
+                onCancelFailure: taskId => toastRef.current.error(t('input.scheduledCancelFailed', { taskId })),
                 intervalMinutes: schedule.intervalMinutes,
                 endConditions: schedule.endConditions,
                 runMode: 'new_session',
@@ -5024,12 +5082,13 @@ export default function Chat({
                 delivery: schedule.delivery,
               });
               setCronCardTask(created.task);
-              disableCronMode();
+              if (cronStateRef.current.config === schedule) disableCronMode();
               setIsLoading(false);
               if (created.error) toastRef.current?.error(created.error);
               else toastRef.current?.success(t('shell.toasts.cronTaskCreated'));
             } catch (err) {
               setIsLoading(false);
+              if (err instanceof DOMException && err.name === 'AbortError') return false;
               toastRef.current?.error(
                 t('shell.toasts.createFailedWithError', {
                   error: err instanceof Error ? err.message : String(err),
@@ -5039,7 +5098,7 @@ export default function Chat({
             }
             return;
           }
-          if (!await startScheduledTask(text, schedule)) return false;
+          if (!await startScheduledTask(text, schedule, images)) return false;
           if (schedule.taskKind === 'cron') return;
         }
 
@@ -5047,7 +5106,7 @@ export default function Chat({
         // real admission receipt for action results and startup recovery.
         // Use effective model/permission (runtime-aware) — not the builtin values
         const admitted = await sendMessage(
-          draft?.title ? `${draft.title}\n\n${text}` : text,
+          draftTitle ? `${draftTitle}\n\n${text}` : text,
           images,
           effectivePermissionMode,
           effectiveModel,
@@ -5062,7 +5121,7 @@ export default function Chat({
           context?.primaryContext,
           retryFailedMessageId,
           undefined,
-          () => handoffQuestionDraft(draft, onSubmitted),
+          onSubmitted,
           context?.sessionQuotes,
         );
         if (!admitted && !isAiBusy) setIsLoading(false);
@@ -5089,10 +5148,9 @@ export default function Chat({
       sendBlocked,
       isLoading,
       queuedMessages.length,
+      cronDraftState,
       startScheduledTask,
       sendMessage,
-      captureQuestionDraft,
-      handoffQuestionDraft,
       effectivePermissionMode,
       effectiveModel,
       reasoningEffort,
@@ -5108,6 +5166,20 @@ export default function Chat({
       showSnapshotProviderIncompleteToast,
       t,
     ],
+  );
+
+  // Only an explicit composer submission owns its staged task and question.
+  const handleComposerSend = useCallback<SimpleChatInputProps['onSend']>(
+    (text, images, _permissionMode, context, onSubmitted) => {
+      const draft = captureQuestionDraft();
+      const cron = cronStateRef.current;
+      return handleSendMessage(text, {
+        images, context, reply: draft?.reply, draftTitle: draft?.title,
+        schedule: draft ? null : goalDraftConfigRef.current ?? (cron.isEnabled && !cron.task ? cron.config : null),
+        onSubmitted: () => handoffQuestionDraft(draft, onSubmitted),
+      });
+    },
+    [captureQuestionDraft, handoffQuestionDraft, handleSendMessage],
   );
 
   useEffect(() => {
@@ -5159,7 +5231,7 @@ export default function Chat({
     answered: acceptedAsyncQuestionReplies(historyMessages),
     queued: queuedMessages.flatMap(message => message.asyncQuestionReply ? [message.asyncQuestionReply] : []),
     disabled: sendBlocked || !isConnected || sessionState === 'stopping',
-    onReply: async (reply, text) => (await handleSendMessageRef.current(text, undefined, undefined, undefined, undefined, reply)) === true,
+    onReply: async (reply, text) => (await handleSendMessageRef.current(text, { reply })) === true,
     onCompose: (reply, title) => {
       setQuestionDraft({ sessionId, reply, title });
       inputRef.current?.focus();
@@ -5175,62 +5247,55 @@ export default function Chat({
     void handleSendMessageRef.current('/init');
   }, []);
 
-  // Cancel a queued message and restore its text (and images if any) to the input box
+  // One deferred restore per composer. Keep subsequent messages in the
+  // authoritative queue until the previous cancellation has been dealt with.
+  const cancellingQueued = useRef(false);
   const handleCancelQueued = useCallback(
     async (queueId: string) => {
-      // Snapshot the queued message info before it's removed (for image restore)
-      const queuedMsg = queuedMessages.find((q) => q.queueId === queueId);
-      const cancelledSessionId = sessionId;
-      const sourceContents = queuedMsg?.asyncQuestionReply
+      if (cancellingQueued.current || recovery) {
+        toastRef.current.warning(t('shell.toasts.finishQueueRecovery'));
+        return;
+      }
+      const queued = queuedMessages.find(q => q.queueId === queueId);
+      if (!queued) return;
+      const sourceContents = queued.asyncQuestionReply
         ? messagesRef.current.filter(message => message.role === 'assistant').map(message => message.content)
         : [];
-      const cancelledText = await cancelQueuedMessage(queueId);
-      if (cancelledText !== null && (cancelledText || queuedMsg?.images?.length || queuedMsg?.sessionQuotes?.length) && sessionIdRef.current === cancelledSessionId) {
-        const restored = queuedMsg?.asyncQuestionReply
-          ? restoreAsyncQuestionAnswerDraft(
-              queuedMsg.asyncQuestionReply,
-              cancelledText,
-              sourceContents,
-            )
+      cancellingQueued.current = true;
+      try {
+        const text = await cancelQueuedMessage(queueId);
+        if (sessionIdRef.current !== sessionId || text === null ||
+            (!text && !queued.images?.length && !queued.sessionQuotes?.length)) return;
+        const answer = queued.asyncQuestionReply
+          ? restoreAsyncQuestionAnswerDraft(queued.asyncQuestionReply, text, sourceContents)
           : null;
-        setQuestionDraft(
-          restored
-            ? {
-                sessionId: cancelledSessionId,
-                reply: restored.reply,
-                title: restored.title,
-              }
-            : null,
-        );
-        chatInputRef.current?.setValue(restored?.text ?? cancelledText, { sessionQuotes:queuedMsg?.sessionQuotes, agentMentions: queuedMsg?.agentMentions, primaryContext: queuedMsg?.primaryContext });
-        // Restore images if the queued message had them
-        // Note: We only have preview data URLs (not File blobs) to avoid memory leaks,
-        // so we reconstruct ImageAttachment with a minimal placeholder File.
-        if (queuedMsg?.images && queuedMsg.images.length > 0) {
-          const restoredImages: ImageAttachment[] = queuedMsg.images.map(
-            (img) => ({
-              id: img.id,
-              file: new File([], img.name, {
-                type: img.mimeType || 'application/octet-stream',
-              }), // Placeholder — original blob is gone
-              preview: img.preview,
-              source: img.source,
-              name: img.name,
-              mimeType: img.mimeType,
-              sizeBytes: img.sizeBytes,
-              relativePath: img.relativePath,
-            }),
-          );
-          chatInputRef.current?.setImages(restoredImages);
-        }
+        const restore = () => {
+          if (sessionIdRef.current !== sessionId) return;
+          const cron = cronStateRef.current;
+          if (!chatInputRef.current || composerOccupied() || (cron.isEnabled && !cron.task)) {
+            setQueueRecovery({ sessionId, restore });
+            toastRef.current.warning(t('shell.toasts.queueDraftPending'));
+            return;
+          }
+          setQuestionDraft(answer ? { sessionId, reply: answer.reply, title: answer.title } : null);
+          chatInputRef.current?.setValue(answer?.text ?? text, {
+            sessionQuotes: queued.sessionQuotes,
+            agentMentions: queued.agentMentions,
+            primaryContext: queued.primaryContext,
+          });
+          chatInputRef.current?.setImages((queued.images ?? []).map(img => ({
+            ...img,
+            // Retain the preview or attachment reference without keeping the original File.
+            file: new File([], img.name, { type: img.mimeType || 'application/octet-stream' }),
+          })));
+          setQueueRecovery(undefined);
+        };
+        restore();
+      } finally {
+        cancellingQueued.current = false;
       }
     },
-    [
-      cancelQueuedMessage,
-      queuedMessages,
-      setQuestionDraft,
-      sessionId,
-    ],
+    [cancelQueuedMessage, queuedMessages, setQuestionDraft, sessionId, composerOccupied, recovery, t],
   );
 
   // Force-execute a queued message (interrupt current AI response)
@@ -5424,6 +5489,7 @@ export default function Chat({
           targetIntegratedRuntime,
         });
         const { createSession } = await import('@/api/sessionClient');
+        if (checkForkTabCapacity && !checkForkTabCapacity()) return;
         const session = await createSession(agentDir, birth.runtime, {
           ...birth.opts,
           origin: DESKTOP_SESSION_FORK_ORIGIN,
@@ -5500,6 +5566,7 @@ export default function Chat({
   }, [
     pendingProviderSwitch,
     agentDir,
+    checkForkTabCapacity,
     onForkSession,
     onLaunchRuntimeBackedProviderSession,
     providerUiProviders,
@@ -5761,7 +5828,7 @@ export default function Chat({
         currentValue,
         stoppedCronRecovery.prompt,
       );
-      chatInputRef.current?.setValue(nextValue);
+      chatInputRef.current?.setValue(nextValue, chatInputRef.current.getQueryContext());
       chatInputRef.current?.focus();
     }
     setStoppedCronRecovery(null);
@@ -5803,7 +5870,7 @@ export default function Chat({
       const prefix = currentValue ? '\n' : '';
       const quote = `${prefix}${formatQuote(selectedText)}\n${t('shell.selection.quotePrompt')}`;
       const appended = currentValue + quote;
-      chatInputRef.current?.setValue(appended);
+      chatInputRef.current?.setValue(appended, chatInputRef.current.getQueryContext());
       // Move cursor to end + scroll textarea to bottom so user sees the appended quote
       setTimeout(() => {
         const textarea = inputRef.current;
@@ -6044,29 +6111,56 @@ export default function Chat({
 
     // 快照：保存当前 messages 以便后端失败时回滚
     const snapshot = messagesRef.current.slice();
-    const composerSnapshot = {
+    const readDraft = () => ({
       value: chatInputRef.current?.getCurrentValue() ?? '',
       context: chatInputRef.current?.getQueryContext(),
       images: chatInputRef.current?.getImages() ?? [],
+    });
+    const composerSnapshot = readDraft();
+    const questionSnapshot = captureQuestionDraft();
+    const context = restoreQueryContext(snapshot.find(m => m.id === messageId)?.desktopQuery);
+    const temporary = {
+      value: content,
+      context: {
+        ...context,
+        sessionQuotes: context?.sessionQuotes?.length ? context.sessionQuotes : undefined,
+        agentMentions: activeAgentSnapshots(content, context?.agentMentions ?? []),
+      },
+      images: restoreMessageImages(attachments),
+    };
+    const restoreComposer = () => {
+      if (currentRuntime === 'builtin' || captureQuestionDraft() !== questionSnapshot ||
+          chatInputRef.current?.hasPendingImports()) return;
+      const current = readDraft();
+      // A fast rejection may arrive before React has committed the temporary value.
+      if (!sameRewindDraft(temporary, current) && !sameRewindDraft(composerSnapshot, current)) return;
+      chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
+      chatInputRef.current?.setImages(composerSnapshot.images);
     };
     const rewindSessionId = sessionIdRef.current;
     const isCodexRewind = currentRuntime === 'codex';
     const hasRecoverableNativeRewind =
       isCodexRewind || currentRuntime === 'dsh';
 
-    // 1. 乐观更新 UI（瞬时反馈）
+    // Builtin must validate the native prefix before dropping the visible tail.
+    // Leave the reader's scroll position and composer intact on rejection.
     // Pause auto-scroll to prevent animated scrolling during rewind's DOM changes.
     // Without this, the smooth scroll animation fights with the browser's natural
     // scroll clamping (messages removed → scrollHeight shrinks → scrollTop adjusts).
     pauseAutoScroll();
     setRewindTarget(null);
-    setMessages((prev) => {
-      const idx = prev.findIndex((m) => m.id === messageId);
-      return idx >= 0 ? prev.slice(0, idx) : prev;
-    });
-    const restoredQuery = snapshot.find(m => m.id === messageId)?.desktopQuery;
-    chatInputRef.current?.setValue(content, restoreQueryContext(restoredQuery));
-    chatInputRef.current?.setImages(restoreMessageImages(attachments));
+    const applyRewind = () => {
+      setMessages((prev) => {
+        const idx = prev.findIndex((m) => m.id === messageId);
+        return idx >= 0 ? prev.slice(0, idx) : prev;
+      });
+      if (chatInputRef.current?.hasPendingImports()) return;
+      if (currentRuntime === 'builtin' &&
+          (!sameRewindDraft(composerSnapshot, readDraft()) || captureQuestionDraft() !== questionSnapshot)) return;
+      chatInputRef.current?.setValue(temporary.value, temporary.context);
+      chatInputRef.current?.setImages(temporary.images);
+    };
+    if (currentRuntime !== 'builtin') applyRewind();
 
     // 2. 后端回溯（rewindPromise 会阻塞 enqueueUserMessage 防止竞态）
     //    成功：丢弃快照；失败：从快照回滚 UI
@@ -6087,10 +6181,12 @@ export default function Chat({
           result: r?.errorCode ?? (r?.success === false ? 'failed' : 'success'),
         });
         if (r && !r.success) {
-          // 后端明确返回失败 → 回滚 UI
-          setMessages(snapshot);
-          chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
-          chatInputRef.current?.setImages(composerSnapshot.images);
+          if (currentRuntime !== 'builtin') setMessages(snapshot);
+          restoreComposer();
+          if (r.errorCode === 'rewind_unavailable') {
+            toastRef.current.error(t('shell.toasts.conversationError.rewind_unavailable'));
+            return;
+          }
           const error = r.errorCode
             ? t(`shell.toasts.conversationError.${r.errorCode}`)
             : r.error || t('shell.toasts.unknownError');
@@ -6098,6 +6194,7 @@ export default function Chat({
             t('shell.toasts.rewindFailedWithError', { error }),
           );
         } else {
+          if (currentRuntime === 'builtin') applyRewind();
           if (agentError === NATIVE_RESUME_BOUNDARY_MESSAGE) setAgentError(null);
           if (isCodexRewind || r?.rewindScope === 'conversation-only') {
             if (r?.errorCode === 'restore_failed') {
@@ -6148,13 +6245,10 @@ export default function Chat({
         if (sessionIdRef.current !== rewindSessionId) return;
         const transportOutcome = rejected ? 'rejected' : classifyRewindTransportOutcome(reconciliation);
         const recovery = projectRewindRecovery(transportOutcome);
-        if (recovery.restoreMessageSnapshot) {
+        if (currentRuntime !== 'builtin' && recovery.restoreMessageSnapshot) {
           setMessages(snapshot);
         }
-        if (recovery.restoreComposerSnapshot) {
-          chatInputRef.current?.setValue(composerSnapshot.value, composerSnapshot.context);
-          chatInputRef.current?.setImages(composerSnapshot.images);
-        }
+        if (recovery.restoreComposerSnapshot) restoreComposer();
         if (transportOutcome === 'committed') {
           toastRef.current.warning(t('shell.toasts.codexRewindReconciled'));
         } else if (errorCode) {
@@ -6179,6 +6273,7 @@ export default function Chat({
     agentError,
     setAgentError,
     rewindTarget,
+    captureQuestionDraft,
     sendBlocked,
     apiPost,
     setMessages,
@@ -6207,6 +6302,10 @@ export default function Chat({
         warnRewindFileOutcome(result);
         queued = result.retryQueued === true;
         if (!result.success) {
+          if (result.errorCode === 'rewind_unavailable') {
+            toastRef.current.error(t('shell.toasts.conversationError.rewind_unavailable'));
+            return;
+          }
           if (result.conversationCommitted) await retryCurrentSessionRestore(userMsg.id);
           toastRef.current.error(t('shell.toasts.retryFailedWithError', { error: result.error || t('shell.toasts.unknownError') }));
         } else {
@@ -6250,7 +6349,12 @@ export default function Chat({
     const text = restoreDesktopQueryText(typeof userMsg.content === 'string' ? userMsg.content : undefined, userMsg.desktopQuery);
     // This action resends the failed row, not the current composer draft.
     // Equal text typed later is still a different draft and must be preserved.
-    await handleSendMessageRef.current(text, restoreMessageImages(userMsg.attachments), undefined, restoreQueryContext(userMsg.desktopQuery), undefined, userMsg.asyncQuestionReply, userMsg.id);
+    await handleSendMessageRef.current(text, {
+      images: restoreMessageImages(userMsg.attachments),
+      context: restoreQueryContext(userMsg.desktopQuery),
+      reply: userMsg.asyncQuestionReply,
+      retryFailedMessageId: userMsg.id,
+    });
   }, []);
   const retryFailedInput = useCallback((message: Message) => {
     if (message.deliveryUnconfirmed) setUnconfirmedRetry(message);
@@ -6325,6 +6429,10 @@ export default function Chat({
 
   const handleForkConfirm = useCallback(() => {
     if (!forkTarget || forkPending || sendBlocked || conversationOperationPendingRef.current) return;
+    if (checkForkTabCapacity && !checkForkTabCapacity()) {
+      setForkTarget(null);
+      return;
+    }
     conversationOperationPendingRef.current = true;
     const messageId = forkTarget;
     const sourceId = sessionIdRef.current;
@@ -6379,7 +6487,7 @@ export default function Chat({
         conversationOperationPendingRef.current = false;
         setForkPending(false);
       });
-  }, [forkTarget, forkPending, sendBlocked, apiPost, apiGet, onForkSession, t, currentRuntime, currentRuntimeSource, tabId]);
+  }, [forkTarget, forkPending, sendBlocked, apiPost, apiGet, checkForkTabCapacity, onForkSession, t, currentRuntime, currentRuntimeSource, tabId]);
 
   const handleSelectSession = useCallback(
     (
@@ -6464,25 +6572,38 @@ export default function Chat({
   );
 
   const handleNewSession = useCallback(
-    (selection?: PrimaryRuntimeSelection, handoff = false) => resetSession({
-      open: onNewSession,
-      prepare: async sourceSessionId => {
-        const target = await onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection);
-        if (!handoff || isPendingSessionId(sourceSessionId) || !isValidProductSessionId(sourceSessionId)) return target;
-        return {
-          ...target,
-          initialMessage: {
-            targetSessionId: target.newSessionId,
-            text: t('shell.header.handoffPrompt', { sessionId: sourceSessionId }),
-          },
-        };
-      },
-    }).then(opened => {
-      // A new conversation has no row matching the previous launch request.
-      if (opened) dismissStartupOverlay();
-      return opened;
-    }),
-    [currentProject, dismissStartupOverlay, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
+    (selection?: PrimaryRuntimeSelection, handoff = false) => {
+      const fromRuntime = currentRuntime;
+      const toRuntime = selection?.runtime ?? currentRuntime;
+      const shouldTrackHandoff = Boolean(selection) || handoff;
+      return resetSession({
+        open: onNewSession,
+        prepare: async sourceSessionId => {
+          const target = await onPrepareNewSession(sourceSessionId, currentProject, isPrimarySession, selection);
+          if (!handoff || isPendingSessionId(sourceSessionId) || !isValidProductSessionId(sourceSessionId)) return target;
+          return {
+            ...target,
+            initialMessage: {
+              targetSessionId: target.newSessionId,
+              text: t('shell.header.handoffPrompt', { sessionId: sourceSessionId }),
+            },
+          };
+        },
+      }).then(opened => {
+        if (shouldTrackHandoff) {
+          track('runtime_context_handoff', {
+            from_runtime: fromRuntime,
+            to_runtime: toRuntime,
+            mode: handoff ? 'continue_context' : 'new_session',
+            ok: Boolean(opened),
+          });
+        }
+        // A new conversation has no row matching the previous launch request.
+        if (opened) dismissStartupOverlay();
+        return opened;
+      });
+    },
+    [currentProject, currentRuntime, dismissStartupOverlay, isPrimarySession, onNewSession, onPrepareNewSession, resetSession, t],
   );
 
   const stagedSchedule = cronState.isEnabled && !cronState.task && cronState.config?.taskKind === 'cron';
@@ -6831,10 +6952,10 @@ export default function Chat({
                 onDiagnose={handleDiagnoseRuntimeDiagnostics}
               />
 
-              {pendingRecovery && (
+              {recovery && (
                 <div role="status" className="flex items-center justify-between gap-2 px-3 py-2 text-sm text-[var(--ink)]">
-                  <span>{t('shell.toasts.launchDraftPending')}</span>
-                  <button type="button" className="shrink-0 underline" onClick={pendingRecovery.restore}>
+                  <span>{t(pendingRecovery ? 'shell.toasts.launchDraftPending' : 'shell.toasts.queueDraftPending')}</span>
+                  <button type="button" className="shrink-0 underline" onClick={recovery.restore}>
                     {t('discussionRecovery.restore')}
                   </button>
                 </div>
@@ -7073,10 +7194,12 @@ export default function Chat({
                 )}
 
             {/* Text selection floating menu for quoting AI text */}
-            <SelectionCommentMenu
-              onQuote={handleQuoteSelection}
-              onElaborate={handleElaborateSelection}
-            />
+            {isActive && (
+              <SelectionCommentMenu
+                onQuote={handleQuoteSelection}
+                onElaborate={handleElaborateSelection}
+              />
+            )}
 
             {/* Floating input with integrated cron task components.
               PRD 0.2.17 — AgentStatusPanel (Todo + SubAgent 聚合) 现在作为 slot
@@ -7096,7 +7219,7 @@ export default function Chat({
                   )}
             <SimpleChatInput
               ref={chatInputRef}
-              onSend={handleSendMessage}
+              onSend={handleComposerSend}
               onStop={handleStop}
               active={isActive}
               sendBlocked={sendBlocked}
@@ -7160,6 +7283,15 @@ export default function Chat({
               inputRef={inputRef}
               workspaceMcpEnabled={workspaceMcpEnabled}
               globalMcpEnabled={globalMcpEnabled}
+              managedBrowserReady={managedBrowserReady}
+              browserControlsSlot={sessionId && isActive && isConnected && workspaceMcpEnabled.includes(MANAGED_BROWSER_MCP_ID) && (
+                <ManagedBrowserControls
+                  key={sessionId}
+                  sessionId={sessionId}
+                  conflict={hasBrowserSelectionConflict(workspaceMcpEnabled)}
+                  unavailable={currentRuntime === 'claude-code' || !managedBrowserReady || !globalMcpEnabled.includes(MANAGED_BROWSER_MCP_ID)}
+                />
+              )}
               mcpServers={mcpServers}
               runtimeMcpTools={runtimeMcpTools}
               mcpEffectiveSnapshot={mcpEffectiveSnapshot}
@@ -7271,6 +7403,7 @@ export default function Chat({
               />
               <DirectoryPanel
                 ref={directoryPanelRef}
+                presentationActive={isActive && windowPresentation.surfaceAvailable}
                 agentDir={agentDir}
                 workerWorkspace={currentProject && currentAgent && currentProject.purpose !== 'team-ai'
                   ? { agentId: currentAgent.id, projectId: currentProject.id, workers: currentAgent.workerAgents }

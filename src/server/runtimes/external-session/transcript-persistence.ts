@@ -1,3 +1,4 @@
+import { storedBrowserRoot } from '../../browser-host/execution';
 import type { MessageUsage, RuntimeTurnAnchor, SessionMessage } from '../../types/session';
 import {
   appendSessionMessages,
@@ -55,14 +56,6 @@ export function getExternalSessionMessagesSnapshot(): SessionMessage[] {
 
 export function getExternalTranscriptSessionId(): string {
   return transcriptSessionId;
-}
-
-export function forEachExternalSessionMessage(
-  callback: (message: SessionMessage) => void,
-): void {
-  for (const message of getExternalSessionMessagesSnapshot()) {
-    callback(message);
-  }
 }
 
 export function setExternalSessionMessages(
@@ -340,6 +333,7 @@ export async function retryUnadmittedDshTranscript(
   content?: string;
   desktopQuery?: SessionMessage['desktopQuery'];
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   attachments?: SessionMessage['attachments'];
 }> {
   const messages = getExternalSessionMessagesSnapshot();
@@ -384,6 +378,7 @@ export async function retryUnadmittedDshTranscript(
   return {
     success: true, content, desktopQuery: target.desktopQuery, attachments,
     retryHistoryScope: target.metadata?.historyScope,
+    retryBrowserRoot: storedBrowserRoot(target, messages.slice(0, targetIndex)),
   };
 }
 

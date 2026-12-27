@@ -9,6 +9,7 @@ use super::{
 use crate::task::notification::{ConversationRef, NotificationDelivery, NotificationTarget, RecentPrivate};
 
 pub(crate) fn may_target_primary(agent: &super::types::AgentConfigRust, delivery: &NotificationDelivery) -> bool {
+    if agent.team_primary { return false; }
     let matches_address = |address: &ConversationRef| {
         super::primary_session::has_binding(agent, &address.channel_id, &address.session_key)
     };
@@ -160,7 +161,8 @@ pub(crate) fn describe_task_policy(task: &crate::task::Task) -> serde_json::Valu
     if crate::task::is_managed_task(task) || task.dispatch_origin == crate::task::TaskDispatchOrigin::AttachedSession {
         return description;
     }
-    let available = super::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path).is_some();
+    let available = super::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path)
+        .is_some_and(|(_, agent)| task.notification.as_ref().is_none_or(|p| p.primary_session != Some(true) || p.matches_primary(&agent)));
     let enabled = task.notification.as_ref().and_then(|n| n.primary_session) == Some(true);
     if available || enabled {
         description["primarySession"] = serde_json::json!(match (available, enabled) {

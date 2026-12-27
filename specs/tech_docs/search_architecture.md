@@ -96,7 +96,7 @@ Rust `SearchEngine` 基于 Tantivy 与 jieba 分词管理三类派生索引：
 
 - `content` 仅索引可见正文：Rust 剥离产品系统提醒头部并保留用户字面输入，跳过纯隐藏提醒、工具块、思考块及 `silentHeartbeat` 确认。V2 按固定格式读取连续有效操作，按 Session 与消息 ID 增量更新并校验代次与末批边界；重启补扫覆盖离线变更（详见 [Session Transcript V2](./session_transcript_v2.md)）。
 - `session_id` 为 `STRING | STORED | FAST`。第 6 版增加 `turn_key` 和 `position` 快速字段，用产品轮次键和记录顺序关联消息。旧记录只在可验证的用户发言边界内合并。升级仅重建 Session 派生索引。标题从当前元数据独立匹配，正文文档上的历史标题不作证据。
-- 用户 Session Tag 不写入 Tantivy schema，也不参与分词或高亮。每次查询与翻页在 blocking worker 上实时读取 `sessions.json`，按工作区、收藏、Tag 与可见性构建合格会话集合，聚合时以会话 ID 查表，翻页前重新核验；metadata 读取/解析失败显式报错，不伪装为零结果。
+- 用户 Session Tag 不写入 Tantivy schema，也不参与分词或高亮。每次查询与翻页在 blocking worker 上实时读取 [SQLite 会话元数据](session_architecture.md#session-index)，按工作区、收藏、Tag 与可见性构建合格会话集合，聚合时以会话 ID 查表，翻页前重新核验；metadata 读取/解析失败显式报错，不伪装为零结果。
 
 ### CLI 历史检索
 
@@ -125,7 +125,7 @@ Session、File 与 Record 各自维护版本号，通过索引目录下的 `.sch
 `SearchEngine::start_background_indexing` 启动已有的 `search-session-watcher` 常驻线程。该线程按以下顺序处理 Session 索引，文件 IO 和 Tantivy 提交都在主线程之外执行。
 
 1. 先订阅数据目录、`sessions/` 和 `sessions-v2/`，保留同一接收端直至进入日常监听。
-2. `SessionIndex::reconcile(None)` 读取一次 `sessions.json`，按可见性、格式、标题等元数据与文件内容逐会话核对已提交的索引。失去来源或可见性的文档在该批次删除。
+2. `SessionIndex::reconcile(None)` 读取一次 [SQLite 会话元数据](session_architecture.md#session-index)，按可见性、格式、标题等元数据与文件内容逐会话核对已提交的索引。失去来源或可见性的文档在该批次删除。
 3. 初扫结束后再做一次全量内容校验，覆盖初扫期间已写入、仍处于 OS 通知或去抖窗口的变化。完成前查询返回 `[search-indexing]`。元数据解析失败会阻止就绪，恢复后重新对账。
 4. 开放查询并继续消费排队和后续事件。对账期间再次写入的变化仍由同一监听器处理。重复通知只复核当前来源，已生效的变更无需再提交。
 
@@ -135,7 +135,7 @@ Session、File 与 Record 各自维护版本号，通过索引目录下的 `.sch
 
 ### 读写并发、锁文件与损坏自愈
 
-`SessionIndex` 以 `Arc<SessionIndex>` 持有（非 `Arc<Mutex<...>>`）：常规读写共享内部 `RwLock` 读锁，写入由 `StdMutex<IndexWriter>` 串行，确保后台更新不阻塞前台查询。仅当确认 Tantivy 派生文件损坏（如缺失 segment）时才获取写锁、二次确认故障，清空 `search_index/sessions` 并从权威 `sessions.json` + JSONL 重建并重试。`.tantivy-writer.lock` 文件存在不代表锁被占用（Tantivy 依赖 OS 文件锁），writer 创建失败时禁止擅自删除锁文件。
+`SessionIndex` 以 `Arc<SessionIndex>` 持有（非 `Arc<Mutex<...>>`）：常规读写共享内部 `RwLock` 读锁，写入由 `StdMutex<IndexWriter>` 串行，确保后台更新不阻塞前台查询。仅当确认 Tantivy 派生文件损坏（如缺失 segment）时才获取写锁、二次确认故障，清空 `search_index/sessions` 并从权威 [SQLite 会话元数据](session_architecture.md#session-index) + JSONL 重建并重试。`.tantivy-writer.lock` 文件存在不代表锁被占用（Tantivy 依赖 OS 文件锁），writer 创建失败时禁止擅自删除锁文件。
 
 ### 会话查询与分页生命周期
 
@@ -158,11 +158,12 @@ Tauri 启动获取全局 `RecordStore` 后，`SearchEngine` 先订阅其进程�
 
 ## 文件系统监听（`watcher.rs`）
 
-Node `SessionStore` 负责写权威文件，Rust `watcher.rs` 以 `notify-debouncer-full`（5 秒滑动去抖）维护派生搜索索引：
+Node `SessionStore` 与 Rust 共享元数据提交序号，Rust `watcher.rs` 以 `notify-debouncer-full`（5 秒滑动去抖）维护派生搜索索引：
 
-- 非递归监听 `sessions_dir`、`sessions_v2_dir` 与 `data_dir`；
-- 按路径结构分类（`.../sessions/<id>.jsonl`、`.../sessions-v2/<id>.jsonl`、`.../sessions.json`），避免 macOS APFS firmlink 路径导致绝对路径等值判断失效；
-- 每批按会话去重，以已提交的摘要作为元数据基线。改名、删除与替换按磁盘最终状态对账，事件顺序不决定结果。
+- 非递归监听 `sessions_dir`、`sessions_v2_dir` 与 `sessions.sqlite/`；
+- 按路径结构分类（`.../sessions/<id>.jsonl`、`.../sessions-v2/<id>.jsonl`、`.../sessions.sqlite/index.db`、`.../sessions.sqlite/index.db-wal`），避免 macOS APFS firmlink 路径导致绝对路径等值判断失效；
+- 侧栏和搜索共用事件筛选。忽略库与 WAL 的访问事件，包括 Linux 上读取后产生的写句柄关闭事件。正文只过滤打开、读取和只读关闭。保留实际修改、创建、移除和重扫通知。
+- 每批合并正文涉及的会话 ID 和上次成功版本后变更的行。有删除时取 ID 差集。基线失效或版本回退时全量重建观察基线。等待超时每 5 秒核对提交序号。改名、删除与替换按磁盘最终状态对账，事件顺序不决定结果。
 - OS 要求重扫或事件报错时核对全部文件。订阅失败或断开时由同一线程重新注册，成功后补扫中断窗口。
 
 **与侧栏导航 watcher 的边界**：`src-tauri/src/session_metadata.rs` 另持有 300 ms 去抖的应用级 watcher，负责向 `GlobalSidebar` 广播 `session:metadata-changed { agentDirs }`。两者仅共用权威输入文件、不合并生命周期：搜索索引允许较长去抖且依赖 Tantivy 初始化，而导航刷新需低延迟且在搜索索引损坏时仍须正常工作。

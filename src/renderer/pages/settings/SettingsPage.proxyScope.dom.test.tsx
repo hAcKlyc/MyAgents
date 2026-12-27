@@ -193,6 +193,27 @@ describe('proxy scope remains user configuration', () => {
     expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
   });
 
+  it('keeps protocol order and updates only the selected protocol after Escape', async () => {
+    settingsMocks.config.proxySettings!.protocol = 'https';
+    render(<ToastProvider><Settings mode="settings" initialSection="proxy" isActive /></ToastProvider>);
+    const trigger = screen.getByRole('button', { name: 'HTTPS' });
+    fireEvent.click(trigger);
+    const options = screen.getAllByRole('button', { name: /^(HTTP|HTTPS|SOCKS5)$/ })
+      .filter(button => button !== trigger);
+    expect(options.map(button => button.textContent)).toEqual(['HTTP', 'HTTPS', 'SOCKS5']);
+    expect(options[1].querySelector('[data-selected-indicator]')).not.toBeNull();
+
+    fireEvent.keyDown(trigger, { key: 'Escape' });
+    expect(trigger).toHaveFocus();
+    expect(screen.queryByRole('button', { name: 'SOCKS5' })).toBeNull();
+    expect(settingsMocks.patchProxySettings).not.toHaveBeenCalled();
+
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button', { name: 'SOCKS5' }));
+    await waitFor(() => expect(settingsMocks.patchProxySettings).toHaveBeenCalledWith({ protocol: 'socks5' }));
+    expect(trigger).toHaveFocus();
+  });
+
   it('uses the configured catalog for the dialog and saves a custom selection without dropping unseen IDs', async () => {
     settingsMocks.invoke.mockImplementation(() => new Promise(() => {}));
     settingsMocks.config.proxySettings!.scope = { mode: 'custom', generalRequests: false,

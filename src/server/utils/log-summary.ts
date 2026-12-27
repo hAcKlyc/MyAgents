@@ -34,6 +34,11 @@ export function formatTextPreviewForLog(
   return `text=${JSON.stringify(preview)} chars=${countCodePoints(value)}`;
 }
 
+/** Task and Goal results belong to their execution receipts, not diagnostic previews. */
+export function formatAssistantOutputForLog(value: string, taskOrGoal: boolean): string {
+  return taskOrGoal ? `chars=${countCodePoints(value)}` : formatTextPreviewForLog(value);
+}
+
 /**
  * Describe a sensitive value without retaining any reversible content.
  * The short SHA-256 fingerprint is diagnostic identity only: it lets logs say

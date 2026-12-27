@@ -1,3 +1,4 @@
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ let store: typeof import('../SessionStore');
 let id: string;
 beforeEach(async () => {
   state.home = await mkdtemp(join(tmpdir(), 'myagents-transcript-stability-'));
+  createTestIndex(state.home);
   vi.resetModules();
   store = await import('../SessionStore');
   id = (await store.createSession('/synthetic-stability')).id;
@@ -24,11 +26,11 @@ afterEach(async () => {
 
 it('adopts the real history after lock contention beyond the former two-second cutoff', async () => {
   await store.releaseSessionTranscriptForBinding(id);
-  const { withFileLock } = await import('../utils/file-lock');
+  const { withTranscriptLock } = await import('./lock');
   let release!: () => void;
   let held = false;
   const gate = new Promise<void>(resolve => { release = resolve; });
-  const holder = withFileLock({ lockPath: join(state.home, '.myagents/session-locks', `${id}.jsonl.lock`) }, async () => { held = true; await gate; });
+  const holder = withTranscriptLock(join(state.home, '.myagents/session-locks'), id, async () => { held = true; await gate; });
   await vi.waitFor(() => expect(held).toBe(true));
   const binding = store.activateSessionTranscript(id);
   try {

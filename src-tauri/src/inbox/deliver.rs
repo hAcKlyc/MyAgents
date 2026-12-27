@@ -10,7 +10,7 @@
 //      - 无 resume_workspace_path → 返回 SessionNotFound
 //   3. HTTP POST `/api/inbox/drain` (via local_http) body 携带 message
 //   4. HTTP 2xx + drain accepted → Delivered
-//   5. 显式 accepted=false → Rejected；无法确认 ACK → Unconfirmed(External CLI)
+//   5. 显式 accepted=false → Rejected；无法确认 ACK 的外部调用、交接和任务回报 → Unconfirmed
 //
 // fire-and-forget 设计:失败由 caller AI 自决重试,不做 at-least-once 重试,
 // 不在 sidecar 上保留队列(早期版本里 SessionSidecar.pending_inbox_messages
@@ -204,9 +204,12 @@ fn ambiguous_delivery_outcome(message: &PendingInboxMessage, reason: String) -> 
 }
 
 fn ambiguous_handoff_outcome(message: &PendingInboxMessage, reason: String, network_handoff: bool) -> DeliverOutcome {
-    let channel_handoff = message.session_event.as_ref().is_some_and(|event|
-        event["type"] == "send.request" && event["channelHandoff"].is_object());
-    if network_handoff || channel_handoff || message.source_kind == InboxSourceKind::ExternalCli {
+    // A Task result may already have reached the target before its HTTP reply was lost.
+    let handoff = message.session_event.as_ref().is_some_and(|event| {
+        event["type"] == "task.result"
+            || (event["type"] == "send.request" && event["channelHandoff"].is_object())
+    });
+    if network_handoff || handoff || message.source_kind == InboxSourceKind::ExternalCli {
         DeliverOutcome::Unconfirmed { reason }
     } else {
         DeliverOutcome::DeliveryFailed { reason }
@@ -573,7 +576,6 @@ pub async fn deliver_with_resume(
         message,
         resume_workspace_path,
         SessionBirthPolicy::AllowBirth,
-        |_| true,
     )
     .await
 }
@@ -593,10 +595,6 @@ pub async fn deliver_existing_session_with_resume(
         message,
         resume_workspace_path,
         SessionBirthPolicy::ExistingOnly,
-        |session_id| {
-            crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(session_id)
-                .is_some()
-        },
     )
     .await
 }
@@ -609,25 +607,29 @@ enum SessionBirthPolicy {
 
 fn session_target_is_eligible(
     policy: SessionBirthPolicy,
-    metadata_exists: impl FnOnce() -> bool,
-) -> bool {
-    policy == SessionBirthPolicy::AllowBirth || metadata_exists()
+    metadata_exists: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
+    Ok(policy == SessionBirthPolicy::AllowBirth || metadata_exists()?)
 }
 
-async fn deliver_with_resume_policy<F>(
+async fn deliver_with_resume_policy(
     app_handle: &AppHandle,
     manager: &ManagedSidecarManager,
     message: PendingInboxMessage,
     resume_workspace_path: Option<std::path::PathBuf>,
     birth_policy: SessionBirthPolicy,
-    session_metadata_exists: F,
-) -> DeliverOutcome
-where
-    F: FnOnce(&str) -> bool,
-{
-    match prepare_delivery(app_handle,manager,message,resume_workspace_path,birth_policy,session_metadata_exists).await {
-        Ok(prepared)=>prepared.admit(app_handle,None,||Ok(())).await,
-        Err(outcome)=>outcome,
+) -> DeliverOutcome {
+    match prepare_delivery(
+        app_handle,
+        manager,
+        message,
+        resume_workspace_path,
+        birth_policy,
+    )
+    .await
+    {
+        Ok(prepared) => prepared.admit(app_handle, None, || Ok(())).await,
+        Err(outcome) => outcome,
     }
 }
 
@@ -668,10 +670,16 @@ impl PreparedDelivery {
         }
         // Re-read durable identity after a network wait; an owner token keeps
         // a process alive but cannot authorize recreating a deleted Session.
-        if self.birth_policy==SessionBirthPolicy::ExistingOnly
-            &&crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(&to_sid).is_none()
-            && !self.manager.lock().is_ok_and(|state| state.session_has_owners_other_than(&to_sid, self.owner.as_ref())) {
-            return DeliverOutcome::SessionNotFound;
+        if self.birth_policy == SessionBirthPolicy::ExistingOnly
+            && !self.manager.lock().is_ok_and(|state| {
+                state.session_has_owners_other_than(&to_sid, self.owner.as_ref())
+            })
+        {
+            match crate::session_index::exists(&to_sid) {
+                Ok(true) => {}
+                Ok(false) => return DeliverOutcome::SessionNotFound,
+                Err(reason) => return DeliverOutcome::DeliveryFailed { reason },
+            }
         }
         if let Err(reason)=guard(){return DeliverOutcome::Rejected {reason};}
         self.message.network_return=reference;
@@ -686,17 +694,37 @@ impl PreparedDelivery {
         }).await.unwrap_or(DeliverOutcome::Unconfirmed {reason:"ADMISSION_UNCONFIRMED".into()})
     }
 }
-pub(crate) async fn prepare_existing_delivery(app:&AppHandle,manager:&ManagedSidecarManager,message:PendingInboxMessage,
-    path:std::path::PathBuf)->Result<PreparedDelivery,DeliverOutcome> {
-    prepare_delivery(app,manager,message,Some(path),SessionBirthPolicy::ExistingOnly,|session|
-        crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(session).is_some()).await
+pub(crate) async fn prepare_existing_delivery(
+    app: &AppHandle,
+    manager: &ManagedSidecarManager,
+    message: PendingInboxMessage,
+    path: std::path::PathBuf,
+) -> Result<PreparedDelivery, DeliverOutcome> {
+    prepare_delivery(
+        app,
+        manager,
+        message,
+        Some(path),
+        SessionBirthPolicy::ExistingOnly,
+    )
+    .await
 }
-async fn prepare_delivery<F:FnOnce(&str)->bool>(app:&AppHandle,manager:&ManagedSidecarManager,message:PendingInboxMessage,
-    path:Option<std::path::PathBuf>,birth_policy:SessionBirthPolicy,metadata_exists:F)->Result<PreparedDelivery,DeliverOutcome> {
-    let to_sid=message.to_session_id.clone();
-    let lifecycle=std::sync::Arc::new(crate::sidecar::acquire_session_lifecycle(&[&to_sid]).await);
-    if !session_target_is_eligible(birth_policy,||manager.lock().is_ok_and(|state|state.session_has_owners(&to_sid))||metadata_exists(&to_sid)) {
-        return Err(DeliverOutcome::SessionNotFound);
+async fn prepare_delivery(
+    app: &AppHandle,
+    manager: &ManagedSidecarManager,
+    message: PendingInboxMessage,
+    path: Option<std::path::PathBuf>,
+    birth_policy: SessionBirthPolicy,
+) -> Result<PreparedDelivery, DeliverOutcome> {
+    let to_sid = message.to_session_id.clone();
+    let lifecycle =
+        std::sync::Arc::new(crate::sidecar::acquire_session_lifecycle(&[&to_sid]).await);
+    match session_target_is_eligible(birth_policy, || {
+        crate::sidecar::session_lifecycle::session_exists_for_continuation(manager, &to_sid)
+    }) {
+        Ok(true) => {}
+        Ok(false) => return Err(DeliverOutcome::SessionNotFound),
+        Err(reason) => return Err(DeliverOutcome::DeliveryFailed { reason }),
     }
     let owner=SidecarOwner::Agent(format!("inbox-deliver-{}",uuid::Uuid::new_v4()));
     // Install the RAII owner before an await that can be cancelled.
@@ -994,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn only_external_cli_delivery_ambiguity_uses_unconfirmed_outcome() {
+    fn plain_request_ambiguity_distinguishes_external_cli_from_internal_senders() {
         let external =
             PendingInboxMessage::new_external_request("target".to_string(), "work".to_string());
         assert!(matches!(
@@ -1027,10 +1055,20 @@ mod tests {
 
     #[tokio::test]
     async fn channel_handoff_lost_or_malformed_ack_remains_unknown() {
+        assert_ambiguous_event(serde_json::json!({"type":"send.request","channelHandoff":{"context":"context"}})).await;
+    }
+
+    #[tokio::test]
+    async fn task_result_lost_or_malformed_ack_remains_unknown() {
+        assert_ambiguous_event(serde_json::json!({"type":"task.result","deliveryId":"d","attemptId":"a"})).await;
+    }
+
+    async fn assert_ambiguous_event(event: serde_json::Value) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for response in [None, Some(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbad".as_slice())] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
+            let kind = event["type"].as_str().unwrap().to_owned();
             let server = tauri::async_runtime::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -1045,11 +1083,12 @@ mod tests {
                         if bytes.len() >= header_end + 4 + length { break; }
                     }
                 }
-                assert!(String::from_utf8_lossy(&bytes).contains("channelHandoff"));
+                assert!(String::from_utf8_lossy(&bytes).contains(&kind));
                 if let Some(response) = response { stream.write_all(response).await.unwrap(); }
             });
             let mut message = PendingInboxMessage::new_request("source".into(), "Source".into(), "target".into(), "payload".into(), false);
-            message.session_event = Some(serde_json::json!({"type":"send.request","channelHandoff":{"context":"context"}}));
+            message.kind = crate::inbox::InboxMessageKind::Event;
+            message.session_event = Some(event.clone());
             let outcome = http_post_drain(port, &message, false).await;
             assert!(matches!(outcome, DeliverOutcome::Unconfirmed { .. }));
             assert!(should_start_headless_completion(&outcome));
@@ -1070,23 +1109,24 @@ mod tests {
 
     #[test]
     fn existing_only_delivery_never_turns_a_missing_session_into_birth_authority() {
-        assert!(!session_target_is_eligible(
-            SessionBirthPolicy::ExistingOnly,
-            || false
-        ));
-        assert!(session_target_is_eligible(
-            SessionBirthPolicy::ExistingOnly,
-            || true
-        ));
-
+        assert!(
+            !session_target_is_eligible(SessionBirthPolicy::ExistingOnly, || Ok(false)).unwrap()
+        );
+        assert!(session_target_is_eligible(SessionBirthPolicy::ExistingOnly, || Ok(true)).unwrap());
+        assert!(
+            session_target_is_eligible(SessionBirthPolicy::ExistingOnly, || Err(
+                "unavailable".into()
+            ))
+            .is_err()
+        );
         let birth_probe_called = std::cell::Cell::new(false);
-        assert!(session_target_is_eligible(
-            SessionBirthPolicy::AllowBirth,
-            || {
+        assert!(
+            session_target_is_eligible(SessionBirthPolicy::AllowBirth, || {
                 birth_probe_called.set(true);
-                false
-            }
-        ));
+                Ok(false)
+            })
+            .unwrap()
+        );
         assert!(!birth_probe_called.get());
     }
 

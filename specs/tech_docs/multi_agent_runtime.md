@@ -4,6 +4,8 @@
 
 ## 1. 总体边界
 
+浏览器 MCP 的[接入与资源边界](./managed_browser.md)按产品 Session 生效。当前 Runtime 负责选择与原生工具观察，不能把 Worker 端口当作 MCP 入口。原生工具返回与轮次结算分别为未决操作提供收件和终态证据。工具关闭或浏览器故障不构成重放用户输入的理由。
+
 ```text
 routes
   -> session-engine/selector.ts
@@ -88,7 +90,9 @@ Product Session 身份、恢复、配置快照及 Fork / Rewind / Retry 通用�
 
 托管 Codex（Managed Codex，界面名 `MyAgents (Codex)`）的 Agent 偏好为 `{ family: 'managed-provider', id: 'managed-codex' }`，兼容字段为 `runtime: 'codex'` 与 `runtimeConfig.source: 'managed-provider'`；模型、权限与推理强度保存在 `runtimeConfig`。切换运行环境保留普通 Provider 偏好，SDK 与 DSH 的模型列表仅展示各自支持的普通 Provider。CLI 中 `--providerId codex-sub` 继续作为托管来源别名，`--runtime codex` 选择系统 CLI。
 
-启动期 v2 配置迁移在配置锁内按有效旧身份转换 Agent，保留只读历史渠道设置并清理全局 `codex-sub` 默认值，随后在 Project 锁内清除唯一归属托管 Agent 的旧 `codex-sub` 模型组合；两步均成功后写入版本标记，重试从已转换状态继续。TS 与 Rust 在迁移前共用相同的旧身份识别规则。
+启动期 v2 配置迁移在配置锁内按有效旧身份转换 Agent，保留只读历史渠道设置并清理全局 `codex-sub` 默认值，随后在 Project 锁内清除唯一归属托管 Agent 的旧 `codex-sub` 模型组合；两步均成功后才能完成后续迁移，重试从已转换状态继续。TS 与 Rust 在迁移前共用相同的旧身份识别规则。
+
+启动期 v3 迁移在旧版托管 Codex 转换与 Project 清理完成后执行。持有配置锁重读旧 `defaultIntegratedRuntime`，将其写入未指定运行环境的 Agent（包括归档、未关联记录），不按当前供应商改写基础偏好。已有偏好、历史运行身份、渠道覆盖和会话绑定均保留。补齐 Agent、删除旧字段、初始化开发者选项 `newAgentIntegratedRuntime` 为 Claude Agent SDK 和写入版本号在同一次原子替换中完成。旧字段只在迁移前用于兼容读取。
 
 全局模型目录使用 Rust 当前探测的系统 CLI 路径与匹配 PATH，缓存随启动目标版本失效；已有会话继续读取自身运行时目录。拥有配置快照的桌面 / Task / IM Session 持久化完整执行身份与配置，Agent Channel 的模型、Provider、权限与 MCP 同样服从该 Session；默认重载不改写旧会话，显式切模经 `SessionEngine` 在空闲或下一轮生效。埋点与执行身份校验必须携带完整 `source`，避免混淆托管与系统用量。
 
@@ -106,7 +110,7 @@ Launcher 先通过 `cmd_detect_runtimes` 探测安装路径，打开运行环境
 
 打包时的 DSH 来源按 [构建资源准备](build_resource_preparation.md#integrated-dsh-构建来源) 确定：正式包以 Release 锁为准，显式本地 Dev 构建由已验证 handoff 派生一次性 effective lock；两种来源在打包前统一冻结 TypeScript 与 Rust 运行身份。
 
-`src/shared/integrated-runtimes/resolver.ts` 结合发行策略、Agent `runtimePreference`、Provider 约束与就绪状态解析 `EffectiveRuntimeBinding`。正式发行版始终开放 Runtime 选择：普通 API Provider 上，Agent 明确选择优先，未指定时使用白名单内的 `config.defaultIntegratedRuntime` 或构建默认（仅影响新 Session，不自动写回 Agent）。Rust 按 `Project.agentId` 解析新 Session 身份时必须保留显式 `builtin` 结果，`None` 仅表示无法确定 Agent 身份，不可误用为 SDK 标记。已有 Session 优先读取冻结的 `runtimeBinding`，未知组合仅允许读取历史，不得静默回退到 SDK。
+`src/shared/integrated-runtimes/resolver.ts` 结合发行策略、Agent `runtimePreference`、Provider 约束与就绪状态解析 `EffectiveRuntimeBinding`。正式发行版始终开放工作区 Runtime 选择。新建工作区时，桌面和 CLI 将 `newAgentIntegratedRuntime`（缺省 Claude Agent SDK）写为 Agent 的 `runtimePreference` 和兼容字段 `runtime`，显式创建参数优先。开发者模式只控制入口可见性。新会话、任务和渠道不读取这个创建选项。Rust 按 `Project.agentId` 解析新 Session 身份时必须保留显式 `builtin` 结果，`None` 仅表示无法确定 Agent 身份，不可误用为 SDK 标记。已有 Session 优先读取冻结的 `runtimeBinding`，未知组合仅允许读取历史，不得静默回退到 SDK。
 
 `SessionEngine` selector 将 DSH 交给 `integrated` adapter（内部复用 `external-session` 基础设施）。调用方识别 SDK 专属路径时必须判断 `engine.kind === 'builtin'`，不可将所有非 `external` 引擎都当成 SDK。
 
@@ -353,6 +357,8 @@ Context 指示器展示最近一次主模型 API 调用的输入侧占用，而�
 外部 adapter 仅在 `UnifiedEvent` 显式携带 `contextOccupiedTokens` 时才广播上下文用量，缺失时宁可不展示，不拿累计值猜测。轮次结束时的快照同步写入 Session 元数据供重开恢复，并校验来源与当前 Runtime 一致。
 
 原生压缩（compact）按能力开放：`builtin` 走 SDK 命令，托管 Codex 走 `SessionEngine` 原生 compact 操作并隔离控制轮事件，DSH 走 `session/compact`，不支持的 Runtime 隐藏入口。Antigravity 的手输 `/compact` 经普通 ACP `session/prompt` 交给 CLI 解析，遵循[原生命令输入规则](system_reminder_protocol.md#捕获时机与原生命令)，不声明独立压缩 API 能力。
+
+Antigravity 单独执行 `/compact` 时，适配器在 ACP 写入后报告压缩中。用户仍可停止，后续输入等待轮次边界，鉴权失败时不发送普通对话续跑指令。agy 1.6.1 完成压缩时可只返回用量与 `end_turn`。适配器按原生会话和发送前的步骤序号，只读核对本轮新增的 `USER_INPUT` 与已完成的 `CHECKPOINT`，允许恢复时夹入 `SYSTEM_MESSAGE`。检查点可确认时显示压缩成功，记录缺失或归属不明时提示无法确认。取消或失败沿用原轮次终态。带后续指令的 `/compact <message>` 仍按对话轮次处理。
 
 ## 10. 安全与日志边界
 

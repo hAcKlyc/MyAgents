@@ -1,6 +1,8 @@
 import { MAX_WORKER_AGENTS, normalizeWorkerAgent, type WorkerAgentDraft } from '../../../shared/workerAgents';
+import { initialAgentRuntime } from '../../../shared/integrated-runtimes/distribution-policy';
 import { getDefaultRuntimePermissionMode, resolveEffectiveRuntime, runtimeSourceForRuntimeType } from '../../../shared/types/runtime';
 import { resolveAgentConfigMutation, type AgentConfigMutation, type ReasoningEffortSource } from '../../../shared/agentConfigMutation';
+import { applyBuiltinBrowserExecutionToolToggle, hasBrowserSelectionConflict, introducesBrowserSelectionConflict, projectBrowserSelection } from '../../../shared/browserTools';
 // Agent config service — CRUD helpers, migration from ImBotConfigs
 import type { AppConfig, McpServerDefinition, Project, WorkspaceTemplateAgentDefaults } from '../types';
 import { applyProviderEnablementAndOrder, applyProviderModelOverrides, CODEX_SUBSCRIPTION_PROVIDER_ID, getEffectiveModelAliases, isProjectArchived, isProjectVisibleToUser } from '../types';
@@ -16,6 +18,7 @@ import {
   managedCodexAgentModel,
   managedCodexAgentPermission,
 } from '../../../shared/providerExecution';
+import type { NotificationConfig } from '../../../shared/types/task';
 import { type RuntimeConfig, type RuntimeType } from '../../../shared/types/runtime';
 import {
   atomicModifyConfig,
@@ -27,8 +30,9 @@ import {
   loadProjects,
   patchProjectInIntent,
   type ProjectAgentReconciliation,
+  type ProjectPatch,
   reconcileProjectAgentMode,
-  saveProjects,
+  openProjectsForUpdate,
 } from './projectService';
 import { withAgentConfigIntentLock, withProjectsLock } from './configStore';
 import { getAllMcpServersFromConfig } from './mcpService';
@@ -41,7 +45,7 @@ import {
   type ResolvedAgentWorkspaceProjection,
 } from '../../../shared/agentWorkspaceIdentity';
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
-import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode, teamMemorySettings } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
 import { recordCommittedAgentImDefaults } from '../agentImSyncChanges';
 import { reasoningEffortForProviderModel } from '../../../shared/reasoningEffort';
@@ -108,7 +112,19 @@ export function getProjectAgent(
 
 export function supportsPrimarySession(config: AppConfig, project: Project | undefined | null): boolean {
   const agent = project?.agentId ? getAgentById(config, project.agentId) : undefined;
-  return !!project && !project.archivedAt && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent?.enabled }) === 'personal-proactive';
+  return !!agent && !!project && !project.archivedAt && resolveAgentWorkspaceMode({ purpose: project.purpose, enabled: agent.enabled }) !== 'standard';
+}
+
+/** Resolve the switch both for display and at form confirmation. A staged
+ * schedule may be sent after the workspace has changed roles. */
+export function primaryNotificationChecked(
+  config: AppConfig, project: Project | undefined | null, value?: NotificationConfig, defaultOnPersonal = true,
+): boolean {
+  if (!project || !supportsPrimarySession(config, project)) return false;
+  const recipient = project.purpose === 'team-ai' ? project.agentId : undefined;
+  return value?.primarySession === undefined
+    ? defaultOnPersonal && !recipient
+    : value.primarySession && value.primaryTeamAgentId === recipient;
 }
 
 async function resolvePersistedAgentWorkspace(
@@ -176,6 +192,8 @@ export function migrateImBotConfigsToAgents(config: AppConfig, projects: Project
       buildAgent: (_source, requestedId): AgentConfig => ({
         id: requestedId || crypto.randomUUID(),
         name: primary.name || project.displayName || project.name,
+        // Legacy standalone bots only supported the SDK.
+        ...initialAgentRuntime(),
         enabled: groupBots.some(bot => bot.enabled),
         providerId: primary.providerId,
         model: primary.model,
@@ -297,6 +315,7 @@ export function ensureAllProjectsHaveAgent(
   const result = reconcileAgentWorkspaceIdentities(projects, config.agents ?? [], {
     buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
       agentId: requestedAgentId,
+      newAgentIntegratedRuntime: config.newAgentIntegratedRuntime,
       defaultPermissionMode,
     }),
   });
@@ -333,77 +352,44 @@ export async function reconcilePersistedAgentWorkspaceIdentitiesLocked(
   options: PersistedAgentWorkspaceIdentityOptions = {},
 ): Promise<PersistedAgentWorkspaceIdentityResult> {
   return withProjectsLock(async () => {
-    const projects = await loadProjects();
-    const initialConfig = await loadAppConfig();
-    const projectResolution = reconcileAgentWorkspaceIdentities(projects, initialConfig.agents ?? [], {
-      buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
-        agentId: requestedAgentId,
-        defaultPermissionMode: initialConfig.defaultPermissionMode,
-        agentDefaults: options.agentDefaultsByProjectId?.get(project.id),
-      }),
-    });
-    if (projectResolution.relinkedProjectIds.length > 0) {
-      try {
-        await saveProjects(projectResolution.projects, { notification: 'deferred' });
-      } catch (error) {
-        if (projectResolution.createdAgentIds.length > 0) throw error;
-        console.warn(
-          '[agentConfigService] Project identity repair deferred; using resolved in-memory links:',
-          error,
-        );
-        const created = new Set<string>();
-        return {
-          config: initialConfig,
-          projects: projectResolution.projects,
-          changed: false,
-          repairDeferred: true,
-          createdAgents: projectResolution.agents.filter(agent => created.has(agent.id)),
-          agentProjections: projectResolution.agentProjections,
-          diagnostics: projectResolution.diagnostics,
-        };
-      }
-    }
-
-    if (projectResolution.createdAgentIds.length === 0) {
-      if (projectResolution.relinkedProjectIds.length > 0) {
-        notifyConfigChanged('reconcilePersistedAgentWorkspaceIdentities');
-      }
-      return {
-        config: initialConfig,
-        projects: projectResolution.projects,
-        changed: projectResolution.relinkedProjectIds.length > 0,
-        repairDeferred: false,
-        createdAgents: [],
-        agentProjections: projectResolution.agentProjections,
-        diagnostics: projectResolution.diagnostics,
-      };
-    }
-
-    let resolution: ReturnType<typeof reconcileAgentWorkspaceIdentities<Project, AgentConfig>> | undefined;
-    const config = await atomicModifyConfig(current => {
-      resolution = reconcileAgentWorkspaceIdentities(projectResolution.projects, current.agents ?? [], {
+    const { projects, saveProjects } = await openProjectsForUpdate();
+    // Lock order: agent intent → projects → config. Use the same authoritative
+    // config for legacy path matching and Agent creation, even for link-only repairs.
+    let result!: PersistedAgentWorkspaceIdentityResult;
+    await atomicModifyConfig(async current => {
+      const resolution = reconcileAgentWorkspaceIdentities(projects, current.agents ?? [], {
         buildAgent: (project, requestedAgentId) => buildAgentForProject(project, {
           agentId: requestedAgentId,
+          newAgentIntegratedRuntime: current.newAgentIntegratedRuntime,
           defaultPermissionMode: current.defaultPermissionMode,
           agentDefaults: options.agentDefaultsByProjectId?.get(project.id),
         }),
       });
-      return resolution.createdAgentIds.length > 0 ? { ...current, agents: resolution.agents } : current;
+      const created = new Set(resolution.createdAgentIds);
+      let repairDeferred = false;
+      if (resolution.relinkedProjectIds.length > 0) {
+        try {
+          // Persist Project.agentId first so a failed Agent write can retry the same id.
+          await saveProjects(resolution.projects, { notification: 'deferred' });
+        } catch (error) {
+          if (created.size > 0) throw error;
+          console.warn('[agentConfigService] Project identity repair deferred; using resolved in-memory links:', error);
+          repairDeferred = true;
+        }
+      }
+      result = {
+        config: created.size > 0 ? { ...current, agents: resolution.agents } : current,
+        projects: resolution.projects,
+        changed: resolution.changed && !repairDeferred,
+        repairDeferred,
+        createdAgents: resolution.agents.filter(agent => created.has(agent.id)),
+        agentProjections: resolution.agentProjections,
+        diagnostics: resolution.diagnostics,
+      };
+      return result.config;
     }, { notification: 'deferred' });
-
-    if (!resolution) throw new Error('Agent identity reconciliation did not produce a result.');
-    const changed = projectResolution.relinkedProjectIds.length > 0 || resolution.createdAgentIds.length > 0;
-    if (changed) notifyConfigChanged('reconcilePersistedAgentWorkspaceIdentities');
-    const created = new Set(resolution.createdAgentIds);
-    return {
-      config,
-      projects: resolution.projects,
-      changed,
-      repairDeferred: false,
-      createdAgents: resolution.agents.filter(agent => created.has(agent.id)),
-      agentProjections: resolution.agentProjections,
-      diagnostics: resolution.diagnostics,
-    };
+    if (result.changed) notifyConfigChanged('reconcilePersistedAgentWorkspaceIdentities');
+    return result;
   });
 }
 
@@ -412,7 +398,9 @@ export async function reconcilePersistedAgentWorkspaceIdentities(
 ): Promise<PersistedAgentWorkspaceIdentityResult> {
   const result = await withAgentConfigIntentLock(() => reconcilePersistedAgentWorkspaceIdentitiesLocked(options));
   for (const agent of result.createdAgents) {
-    if (agent.enabled) await reconcileProjectAgentMode(agent.id);
+    if (agent.enabled || result.projects.some(p => p.agentId === agent.id && p.purpose === 'team-ai')) {
+      await reconcileProjectAgentMode(agent.id);
+    }
   }
   return result;
 }
@@ -495,11 +483,11 @@ export function resolveAgentMcpSelectionForConfig(
     nextConfig = { ...nextConfig, mcpEnabledServers: Array.from(globalEnabled) };
   }
 
-  const allServers = getAllMcpServersFromConfig(nextConfig);
-  const enabledDefs = allServers.filter(server => globalEnabled.has(server.id) && requested.has(server.id));
   return {
     config: nextConfig,
-    mcpServersJson: enabledDefs.length > 0 ? JSON.stringify(enabledDefs) : undefined,
+    mcpServersJson: resolveAgentRuntimeMcpServersJson(
+      getAllMcpServersFromConfig(nextConfig), [...globalEnabled], requestedIds,
+    ) ?? undefined,
   };
 }
 
@@ -509,7 +497,7 @@ export function resolveAgentRuntimeMcpServersJson(
   agentEnabledServerIds: readonly string[] | undefined,
 ): string | null {
   const globalEnabled = new Set(globalEnabledServerIds);
-  const agentEnabled = new Set(agentEnabledServerIds ?? []);
+  const agentEnabled = new Set(projectBrowserSelection(agentEnabledServerIds ?? []));
   const enabledMcpDefs = allServers.filter(
     server => globalEnabled.has(server.id) && agentEnabled.has(server.id),
   );
@@ -586,11 +574,18 @@ async function matchesReasoningEffortSource(agent: AgentConfig, config: AppConfi
   return !!selection && selection.provider.id === source.providerId && selection.model === source.model;
 }
 
+interface AgentPatchOptions {
+  memoryAutoUpdateReconcileFailure?: 'defer' | 'throw';
+  matchesTarget?: (config: AppConfig, projects: Project[]) => boolean;
+}
+
 async function persistAgentConfigPatch(
   agentId: string,
   patch: AgentConfigMutation,
   notification: ConfigChangeNotification = 'immediate',
   modeIntent: 'edit' | 'restore' = 'edit',
+  mcpServerToggle?: ProjectPatch['mcpServerToggle'],
+  matchesTarget?: AgentPatchOptions['matchesTarget'],
 ): Promise<AgentConfigDiskPatchResult> {
   if (patch.enabled === true) {
     const currentConfig = await loadAppConfig();
@@ -651,10 +646,21 @@ async function persistAgentConfigPatch(
     let agents = [...(nextConfig.agents || [])];
     const idx = agents.findIndex(a => a.id === agentId);
     if (idx < 0) return nextConfig;
+    if (matchesTarget && !matchesTarget(config, await loadProjects())) return config;
     const source = patch.reasoningEffortSource;
     const changesProductModel = 'model' in patch || 'providerId' in patch;
     if (source && !await matchesReasoningEffortSource(agents[idx], config, source)) return config;
+    if (mcpServerToggle && (!patch.mcpEnabledServers || hasBrowserSelectionConflict(agents[idx].mcpEnabledServers ?? []))) {
+      const { serverId, enabled } = mcpServerToggle;
+      patch = {
+        ...patch,
+        mcpEnabledServers: applyBuiltinBrowserExecutionToolToggle(agents[idx].mcpEnabledServers ?? [], serverId, enabled, true),
+      };
+    }
     if ('mcpEnabledServers' in patch) {
+      if (introducesBrowserSelectionConflict(agents[idx].mcpEnabledServers, patch.mcpEnabledServers ?? [])) {
+        throw new Error('Select either playwright or myagents-browser for this Agent.');
+      }
       const mcpResolution = resolveAgentMcpSelectionForConfig(
         nextConfig,
         agents[idx],
@@ -755,13 +761,13 @@ async function projectLiveAgentConfigPatch(
 
 interface AgentProjectIntentTarget {
   agentId: string;
-  mirror?: { projectId: string; projectPatch: Partial<Omit<Project, 'id'>> };
+  mirror?: { projectId: string; projectPatch: ProjectPatch };
 }
 
 async function persistAgentProjectIntent(
   agentPatch: AgentConfigMutation,
   resolveTarget: () => Promise<AgentProjectIntentTarget | undefined>,
-  options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' },
+  options: AgentPatchOptions,
   notificationSource: 'patchAgentConfig' | 'patchAgentProjectConfig',
 ): Promise<AgentConfig | undefined> {
   let result: AgentConfigDiskPatchResult | undefined;
@@ -772,10 +778,14 @@ async function persistAgentProjectIntent(
       const target = await resolveTarget();
       if (!target) return;
       const { agentId, mirror } = target;
+      const { mcpServerToggle, ...projectPatch } = mirror?.projectPatch ?? {};
       result = await persistAgentConfigPatch(
         agentId,
         agentPatch,
         mirror ? 'deferred' : 'immediate',
+        'edit',
+        mcpServerToggle,
+        options.matchesTarget,
       );
       const { previous, updated, defaultIntegratedRuntime } = result;
       if (!updated) return;
@@ -784,7 +794,7 @@ async function persistAgentProjectIntent(
         return;
       }
       try {
-        const change = await patchProjectInIntent(mirror.projectId, { ...mirror.projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
+        const change = await patchProjectInIntent(mirror.projectId, { ...projectPatch, ...projectMirrorPatchFromAgentPatch(result.effectivePatch) }, { notification: 'deferred' });
         if (!change.project) throw new Error(`Project '${mirror.projectId}' not found`);
         projectCommitted = true;
         reconcileMode = change.reconcileMode;
@@ -849,7 +859,7 @@ async function persistAgentProjectIntent(
 export async function patchAgentConfig(
   agentId: string,
   patch: AgentConfigMutation,
-  options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
+  options: AgentPatchOptions = {},
 ): Promise<AgentConfig | undefined> {
   if (!touchesProjectMirroredAgentField(patch)) {
     return persistAgentProjectIntent(patch, async () => ({ agentId }), options, 'patchAgentConfig');
@@ -947,7 +957,7 @@ export async function patchAgentProjectConfig(
   agentId: string,
   agentPatch: AgentConfigMutation,
   projectId: string,
-  projectPatch: Partial<Omit<Project, 'id'>>,
+  projectPatch: ProjectPatch,
   options: { memoryAutoUpdateReconcileFailure?: 'defer' | 'throw' } = {},
 ): Promise<AgentConfig | undefined> {
   return persistAgentProjectIntent(
@@ -1231,21 +1241,30 @@ async function syncAgentRuntime(
   }
 }
 
-export async function configureMemoryAutoUpdateTaskForAgent(
-  agent: AgentConfig,
-  workspacePath: string,
-): Promise<void> {
+type MemoryWorkspace = ResolvedAgentWorkspaceProjection<Project, AgentConfig>;
+
+/** Startup also covers teams created before memory settings were persisted. */
+function memoryForWorkspace({ agent, project }: MemoryWorkspace) {
+  const mode = resolveAgentWorkspaceMode({ purpose: project?.purpose, enabled: agent.enabled });
+  const active = mode !== 'standard' && !isProjectArchived(project);
+  const { memoryAutoUpdate, memoryEvolution } = mode === 'team-ai' ? teamMemorySettings(agent) : agent;
+  return {
+    memoryAutoUpdate: memoryAutoUpdate && { ...memoryAutoUpdate, enabled: active && memoryAutoUpdate.enabled },
+    evolutionEnabled: active && memoryEvolution?.enabled === true,
+  };
+}
+
+export async function configureMemoryAutoUpdateTaskForAgent(workspace: MemoryWorkspace): Promise<void> {
   const { isTauriEnvironment } = await import('@/utils/browserMock');
   if (!isTauriEnvironment()) return;
 
+  const { agent, workspacePath } = workspace;
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke('cmd_configure_memory_auto_update_task', {
     request: {
       agentId: agent.id,
       workspacePath,
-      memoryAutoUpdate: agent.memoryAutoUpdate
-        ? { ...agent.memoryAutoUpdate, enabled: agent.enabled && agent.memoryAutoUpdate.enabled }
-        : undefined,
+      memoryAutoUpdate: memoryForWorkspace(workspace).memoryAutoUpdate,
       heartbeat: agent.heartbeat,
     },
   });
@@ -1271,28 +1290,25 @@ export function projectMemoryEvolutionTaskRuntimeForAgent(
   };
 }
 
-export async function configureMemoryEvolutionTasksForAgent(
-  agent: AgentConfig,
-  workspaceId: string,
-  workspacePath: string,
-  enabled: boolean,
-): Promise<void> {
+export async function configureMemoryEvolutionTasksForAgent(workspace: MemoryWorkspace): Promise<void> {
   const { isTauriEnvironment } = await import('@/utils/browserMock');
-  if (!isTauriEnvironment()) return;
+  const { agent, project, workspacePath } = workspace;
+  if (!isTauriEnvironment() || !project) return;
 
   const { invoke } = await import('@tauri-apps/api/core');
   const runtimeProjection = projectMemoryEvolutionTaskRuntimeForAgent(agent);
+  const { memoryAutoUpdate, evolutionEnabled } = memoryForWorkspace(workspace);
   await invoke('cmd_configure_memory_evolution_tasks', {
     request: {
       agentId: agent.id,
-      workspaceId,
+      workspaceId: project.id,
       workspacePath,
       runtime: runtimeProjection.runtime,
       runtimeConfig: runtimeProjection.runtimeConfig,
       mcpEnabledServers: agent.mcpEnabledServers,
-      memoryAutoUpdate: agent.memoryAutoUpdate,
+      memoryAutoUpdate,
       heartbeat: agent.heartbeat,
-      enabled: agent.enabled && enabled,
+      enabled: evolutionEnabled,
     },
   });
 }

@@ -1,7 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+vi.mock('../utils/admin-config', async original => ({
+  ...await original<typeof import('../utils/admin-config')>(),
+  loadCurrentConfig: () => ({ mcpEnabledServers: ['playwright', 'myagents-browser'] }),
+}));
 const browser = vi.hoisted(() => ({ acquire: vi.fn() }));
 vi.mock('../browser-host/capability-client', () => ({
   acquireBrowserCapability: browser.acquire,
+  retireBrowserRuntime: vi.fn(),
   adoptBrowserProductSession: vi.fn(async () => {}),
 }));
 import {
@@ -218,6 +223,43 @@ describe('effective MCP observer owns every asynchronous completion', () => {
     // setMcpServers on this unchanged healthy replacement during the next sync.
     expect(await ensureSdkMcpInSync()).toBe(true);
     expect(replacement.setMcpServers).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a retiring browser visible and never injects its replacement on a background-owned Query', async () => {
+    const target = query(async () => ready);
+    await install(target, 'first');
+    recordQueryBackgroundTask(target as never, 'background-task', { description: 'working' });
+    replaceQueryBackgroundActivity(target as never, [{ task_id: 'background-task', task_type: 'local_agent', description: 'working' }]);
+    setCurrentMcpServers([{ id: 'myagents-browser', name: 'Browser', isBuiltin: true, type: 'stdio', command: '__browser_host__' }]);
+    expect(await ensureSdkMcpInSync()).toBe(false);
+    expect(target.setMcpServers).toHaveBeenCalledTimes(1);
+    expect(target.close).not.toHaveBeenCalled();
+    expect(browser.acquire).not.toHaveBeenCalled();
+    expect(getBuiltinMcpEffectiveSnapshot()?.servers[0]).toMatchObject({
+      id: 'playwright', desired: false, errorCode: 'MCP_DISABLE_PENDING',
+    });
+  });
+
+  it('reconnects one failed managed browser on the same Query without replacing unrelated servers', async () => {
+    setCurrentMcpServers([{ id: 'myagents-browser', name: 'Browser', isBuiltin: true, type: 'stdio', command: '__browser_host__' }]);
+    browser.acquire.mockResolvedValue({ url: 'http://127.0.0.1:9000/mcp/playwright', token: 'a'.repeat(32), hostGeneration: 1 });
+    let connected = false;
+    const target = {
+      ...query(async () => [{ name: 'myagents-browser', status: connected ? 'connected' : 'failed',
+        tools: connected ? [{ name: 'browser_navigate' }] : [] }]),
+      reconnectMcpServer: vi.fn(async () => { connected = true; }),
+    };
+    await install(target, 'same-endpoint');
+    expect(target.reconnectMcpServer).toHaveBeenCalledWith('myagents-browser');
+    expect(target.setMcpServers).toHaveBeenCalledTimes(1);
+    expect(getBuiltinMcpEffectiveSnapshot()?.servers[0]).toMatchObject({ state: 'ready', toolCount: 1 });
+  });
+
+  it('does not advertise a connected browser without a reported catalog as ready', async () => {
+    setCurrentMcpServers([{ id: 'myagents-browser', name: 'Browser', isBuiltin: true, type: 'stdio', command: '__browser_host__' }]);
+    browser.acquire.mockResolvedValue({ url: 'http://127.0.0.1:9000/mcp/playwright', token: 'a'.repeat(32), hostGeneration: 1 });
+    await install(query(async () => [{ name: 'myagents-browser', status: 'connected' }]), 'no-catalog');
+    expect(getBuiltinMcpEffectiveSnapshot()?.servers[0]).toMatchObject({ state: 'unreported', toolCount: 0 });
   });
 
   it('does not apply a retiring observer’s late Browser Host capability to its replacement', async () => {

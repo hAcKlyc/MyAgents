@@ -2,6 +2,13 @@ import type { SessionMetadata } from '../types/session';
 import { getDefaultRuntimePermissionMode, type RuntimeType } from '../../shared/types/runtime';
 import { isConcreteProviderRoute } from '../../shared/providerRoute';
 import { hasLegacySystemCodexMcpSelection } from '../../shared/mcpSelection';
+import { introducesBrowserSelectionConflict } from '../../shared/browserTools';
+
+export class SessionMcpSelectionError extends Error {
+  constructor(message: string, readonly status: 400 | 409) {
+    super(message);
+  }
+}
 
 type SessionSnapshotPatchKey =
   | 'model'
@@ -88,6 +95,19 @@ export function buildSessionSnapshotPatchUpdates(args: {
   baseSnapshot?: Partial<SessionMetadata>;
   nowIso: string;
 }): SnapshotUpdate {
+  const selected = args.payload.mcpEnabledServers;
+  if (selected != null) {
+    if (!Array.isArray(selected) || !selected.every(id => typeof id === 'string')) {
+      throw new SessionMcpSelectionError('mcpEnabledServers must be an array of server IDs or null.', 400);
+    }
+    // An unlocked Session inherits its baseline only until the first patch.
+    // Compare with that same owner on each CAS attempt, even for explicit [].
+    const previous = args.existing.mcpEnabledServers
+      ?? (args.existing.configSnapshotAt ? undefined : args.baseSnapshot?.mcpEnabledServers);
+    if (introducesBrowserSelectionConflict(previous, selected)) {
+      throw new SessionMcpSelectionError('Select either playwright or myagents-browser for this Session.', 409);
+    }
+  }
   const explicit: SnapshotUpdate = {};
   let wroteSnapshotField = false;
 

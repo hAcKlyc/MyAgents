@@ -124,4 +124,51 @@ describe('UsageStatsPanel range refresh', () => {
         expect(screen.getByText('model-60d')).toBeInTheDocument();
         expect(screen.queryByText('obsolete-model-7d')).not.toBeInTheDocument();
     });
+
+    it('keeps every day available for hover when the date axis is thinned out', async () => {
+        const stats = statsFor('model', 500);
+        stats.daily = Array.from({ length: 30 }, (_, i) => ({
+            date: `2026-07-${String(i + 1).padStart(2, '0')}`,
+            inputTokens: i * 10,
+            outputTokens: 3,
+            turnCount: 2,
+            humanQueryCount: 1,
+        }));
+        mocks.getGlobalStats.mockResolvedValue(stats);
+        render(<UsageStatsPanel />);
+
+        const day = await screen.findByRole('listitem', { name: '2026-07-02' });
+        expect(screen.getAllByRole('listitem')).toHaveLength(30);
+        expect(screen.queryByText('07-02')).not.toBeInTheDocument();
+        fireEvent.mouseMove(day);
+        const tooltip = screen.getByRole('tooltip');
+        expect(tooltip).toHaveTextContent('2026-07-02');
+        expect(tooltip).toHaveTextContent('输入: 10');
+        expect(tooltip).toHaveTextContent('输出: 3');
+        expect(tooltip).toHaveTextContent('执行: 2 轮');
+        expect(tooltip).toHaveTextContent('真人输入: 1 次');
+        fireEvent.mouseLeave(day);
+        expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    });
+
+    it('keeps the selected vendor subtotal scoped to the table', async () => {
+        const stats = statsFor('model-a', 500);
+        stats.byModel.other = { ...stats.byModel['model-a'], model: 'model-b', providerId: 'unknown', inputTokens: 200 };
+        stats.summary.totalInputTokens += 200;
+        stats.summary.totalOutputTokens += 100;
+        mocks.getGlobalStats.mockResolvedValue(stats);
+        render(<UsageStatsPanel />);
+
+        fireEvent.click(await screen.findByRole('button', { name: 'Vendor A' }));
+        expect(screen.getByText('总消耗: 600 tokens')).toBeInTheDocument();
+        expect(screen.queryByText('model-b')).not.toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: '其他' }));
+        expect(screen.getByText('总消耗: 300 tokens')).toBeInTheDocument();
+        expect(screen.queryByText('model-a')).not.toBeInTheDocument();
+        expect(screen.getByText('900')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: '全部' }));
+        expect(screen.getByText('model-a')).toBeInTheDocument();
+        expect(screen.getByText('model-b')).toBeInTheDocument();
+        expect(mocks.getGlobalStats).toHaveBeenCalledTimes(1);
+    });
 });

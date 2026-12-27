@@ -1,6 +1,15 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { isTauriEnvironment } from '@/utils/browserMock';
+
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('@/utils/browserMock', () => ({ isTauriEnvironment: vi.fn() }));
+vi.mock('@/i18n', () => ({ i18n: { t: (key: string, data: { path?: string; fileName?: string }) =>
+    [key, data.path ?? data.fileName].join(' ') } }));
 
 import {
+    downloadMarkdown,
+    downloadBlob,
     localDateStr,
     sanitizeFileName,
     exportHeader,
@@ -36,7 +45,7 @@ describe('sanitizeFileName', () => {
     });
 
     it('strips ASCII control characters', () => {
-        expect(sanitizeFileName('a\x00b\x1fc')).toBe('abc');
+        expect(sanitizeFileName('a\x00b\x1fc\x7f')).toBe('abc');
         expect(sanitizeFileName('\x01\x02\x03')).toBe('untitled');
     });
 
@@ -75,5 +84,26 @@ describe('buildReplyMarkdown', () => {
     it('wraps reply with header and trims body', () => {
         const md = buildReplyMarkdown('  hello  ', FIXED);
         expect(md).toBe([exportHeader('2026-03-07'), '', 'hello', ''].join('\n'));
+    });
+});
+
+describe('desktop export', () => {
+    it('uses the actual returned path and sends the original bytes with a safe Unicode header', async () => {
+        vi.mocked(isTauriEnvironment).mockReturnValue(true);
+        const path = '/Downloads/2026-03-07_回复 (1).md';
+        vi.mocked(invoke).mockResolvedValueOnce(path);
+        const name = '2026-03-07_回复.md';
+        const text = '1. 样本 🦄';
+        expect(await downloadMarkdown(name, text)).toBe('app:export.downloadedPath ' + path);
+        expect(invoke).toHaveBeenCalledWith('cmd_save_chat_export', new TextEncoder().encode(text).buffer,
+            { headers: { 'x-export-name': encodeURIComponent(name) } });
+        expect(sanitizeFileName('a🦄', 2)).toBe('a');
+    });
+
+    it('propagates a failed desktop write instead of reporting success or dispatching another download', async () => {
+        vi.mocked(isTauriEnvironment).mockReturnValue(true);
+        vi.mocked(invoke).mockRejectedValueOnce(new Error('disk full'));
+        await expect(downloadBlob('2026-03-07-table.xlsx', new Blob([new Uint8Array([255, 0])])))
+            .rejects.toThrow('disk full');
     });
 });

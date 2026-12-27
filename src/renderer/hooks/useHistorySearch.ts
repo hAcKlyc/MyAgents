@@ -4,6 +4,7 @@ import {
     closeSessionSearch, searchSessionPage, searchSessions,
     type HistoryFilters, type SessionSearchHit, type SessionSearchResult,
 } from '@/api/searchClient';
+import { track } from '@/analytics';
 import { normalizeWorkspacePathIdentity } from '../../shared/workspacePath';
 import type { SessionMetadata } from '@/api/sessionClient';
 
@@ -80,16 +81,22 @@ export function useHistorySearch({ query, tag, workspaces, enabled, composing, f
             setState(previous => ({ ...previous, status: 'searching', hasMore: false,
                 loadingMore: false, pageError: null }));
             try {
+                const parsedFilters = filterKey ? JSON.parse(filterKey) as HistoryFilters : undefined;
                 const result = await searchSessions({
                     consumerId, generation: active.generation, query: query.trim(), tag,
                     workspaces: JSON.parse(workspaceKey) as string[],
-                    ...(filterKey ? { filters: JSON.parse(filterKey) as HistoryFilters } : {}),
+                    ...(parsedFilters ? { filters: parsedFilters } : {}),
                 });
                 if (disposed || active.closed || current.current !== active) {
                     close(active);
                     return;
                 }
                 active.result = result;
+                track('history_search_action', {
+                    action: 'search_execute',
+                    has_results: result.totalCount > 0,
+                    scope: parsedFilters?.projectId ? 'current_workspace' : 'all_workspaces',
+                });
                 setState({ status: 'ready', hits: result.hits, total: result.totalCount,
                     hasMore: result.nextCursor !== null, loadingMore: false, pageError: null,
                     partial: result.partial, queryId: result.queryId });

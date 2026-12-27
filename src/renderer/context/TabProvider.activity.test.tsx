@@ -159,6 +159,8 @@ function Probe({ onSubmitted, migrationTarget = 'session-migrated-b' }: { onSubm
     historyMessages,
     streamingMessage,
     systemInitInfo,
+    systemStatus,
+    systemNotice,
     sessionMeta,
     sessionRuntimeSessionId,
     mcpEffectiveSnapshot,
@@ -191,6 +193,8 @@ function Probe({ onSubmitted, migrationTarget = 'session-migrated-b' }: { onSubm
         })}
       </output>
       <output data-testid="connected">{String(isConnected)}</output>
+      <output data-testid="system-status">{systemStatus}</output>
+      <output data-testid="notice-level">{systemNotice?.level}</output>
       <output data-testid="init-tools">{JSON.stringify(systemInitInfo?.tools ?? [])}</output>
       <output data-testid="session-meta">{JSON.stringify(sessionMeta ? {
         id: sessionMeta.id,
@@ -316,6 +320,21 @@ describe('Tab-owned query clock integration', () => {
     expect(JSON.stringify(vi.mocked(track).mock.calls)).not.toContain('private error');
   });
 
+  it('does not report confirmed idle while a Tab stream is disconnected', async () => {
+    const report = vi.fn();
+    sseHarness.state.eventHandler = null;
+    render(<TabProvider onGeneratingChange={report} tabId="activity" agentDir="/tmp/workspace" sessionId="pending-activity" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    expect(report.mock.calls[0]).toEqual([undefined, false]);
+    emit('chat:status', { sessionState: 'running' });
+    expect(report).toHaveBeenLastCalledWith(true, false);
+    act(() => sseHarness.state.statusHandler?.('failed'));
+    expect(report).toHaveBeenLastCalledWith(undefined, false);
+    act(() => sseHarness.state.statusHandler?.('connected'));
+    emit('chat:init', { sessionId: 'pending-activity', sessionState: 'idle' });
+    expect(report).toHaveBeenLastCalledWith(false, false);
+  });
+
   it('records permission decisions only after backend acceptance', async () => {
     let tab: ReturnType<typeof useTabState>;
     function PermissionProbe() {
@@ -324,7 +343,8 @@ describe('Tab-owned query clock integration', () => {
       return null;
     }
     sseHarness.state.eventHandler = null;
-    render(<TabProvider tabId="permission-analytics" agentDir="/tmp/workspace" sessionId="pending-permission-analytics" claimSessionOpeningTransition={allowSessionOpening}><PermissionProbe /></TabProvider>);
+    const reportActivity = vi.fn();
+    render(<TabProvider onGeneratingChange={reportActivity} tabId="permission-analytics" agentDir="/tmp/workspace" sessionId="pending-permission-analytics" claimSessionOpeningTransition={allowSessionOpening}><PermissionProbe /></TabProvider>);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
     emit('permission:request', { sessionId: 'pending-permission-analytics', requestId: 'p1', toolName: 'read', input: '{}' });
     vi.mocked(track).mockClear();
@@ -334,12 +354,14 @@ describe('Tab-owned query clock integration', () => {
     });
     expect(track).not.toHaveBeenCalledWith('permission_grant', expect.anything());
     expect(tab!.pendingPermission?.requestId).toBe('p1');
+    expect(reportActivity).toHaveBeenLastCalledWith(expect.any(Boolean), true);
     tauriHarness.proxyFetch.mockResolvedValueOnce(new Response(JSON.stringify({ success: true })));
     await act(async () => { await tab.respondPermission('allow_once'); });
     expect(track).toHaveBeenCalledWith('permission_grant', expect.objectContaining({
       session_id: 'pending-permission-analytics', tab_id: 'permission-analytics', tool: 'read', type: 'allow_once',
     }));
     expect(tab!.pendingPermission).toBeNull();
+    expect(reportActivity).toHaveBeenLastCalledWith(expect.any(Boolean), false);
   });
 
   it('shows a native resume refusal while keeping the recoverable error visible', async () => {
@@ -612,6 +634,34 @@ describe('TabProvider session activity ownership', () => {
     expect(JSON.parse(screen.getByTestId('history-contracts').textContent!)).toEqual([desktopQuery]);
   });
 
+  it('drains pending text while hidden and resumes from the complete current stream without pacing it again', async () => {
+    const tab = (isActive: boolean, surfaceAvailable = true) =>
+      <TabProvider tabId="hidden" agentDir="/tmp/workspace" sessionId="pending-hidden" isActive={isActive}
+        surfaceAvailable={surfaceAvailable} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>;
+    const view = render(tab(true));
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:status', { sessionState: 'running' });
+    emit('chat:message-chunk', 'start');
+    view.rerender(tab(false));
+    const hidden = screen.getByTestId('streaming-content').textContent;
+    const frames = vi.spyOn(window, 'requestAnimationFrame');
+    try {
+      for (let i = 0; i < 40; i++) emit('chat:message-chunk', 'a'.repeat(100));
+      expect(frames).not.toHaveBeenCalled();
+    } finally {
+      frames.mockRestore();
+    }
+    view.rerender(tab(true, false));
+    emit('chat:message-chunk', 'end');
+    expect(screen.getByTestId('streaming-content').textContent).toBe(hidden);
+    view.rerender(tab(true));
+    const text = 'start' + 'a'.repeat(4000) + 'end';
+    expect(screen.getByTestId('streaming-content').textContent).toContain(text);
+    view.rerender(tab(false));
+    emit('chat:message-complete', {});
+    expect(screen.getByTestId('history-content').textContent).toContain(text);
+  });
+
   it('settles a quiet heartbeat without badging an inactive tab', async () => {
     const onUnreadChange = vi.fn();
     render(<TabProvider tabId="heartbeat" agentDir="/tmp/workspace" sessionId="pending-heartbeat" isActive={false} onUnreadChange={onUnreadChange} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
@@ -641,6 +691,44 @@ describe('TabProvider session activity ownership', () => {
     expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
   });
 
+  it('settles only the cancelled desktop send when Stop wins before V2 transcript admission', async () => {
+    const sessionId = 'pending-optimistic-stop';
+    tauriHarness.proxyFetch.mockImplementation(async () => new Response(JSON.stringify({ success: true, queued: true })));
+    render(<TabProvider tabId="stop" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2, sessionState: 'idle' });
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(tauriHarness.proxyFetch).toHaveBeenCalled());
+    const send = tauriHarness.proxyFetch.mock.calls.find(([url]) => url.endsWith('/chat/send'));
+    const { clientRequestId } = JSON.parse(String(send?.[1]?.body));
+    const message = { id: 'server-user', role: 'user', content: 'hello', metadata: { source: 'desktop', clientRequestId }, timestamp: new Date(0).toISOString() };
+    emit('chat:message-replay', { sessionId, replayKind: 'live-user-echo', message });
+    emit('chat:status', { sessionState: 'idle' });
+    emit('chat:message-stopped', {});
+    emit('chat:messages-retracted', { messageIds: [message.id] });
+    emit('queue:cancelled', { queueId: 'stale', sessionId, clientRequestId: 'older-send' });
+    expect(readActivity().isLoading).toBe(true);
+    emit('queue:cancelled', { queueId: 'direct', sessionId, clientRequestId });
+    expect(readActivity()).toMatchObject({ sessionState: 'idle', isLoading: false, historyCount: 0 });
+  });
+
+  it('recovers an acknowledged V2 direct send if its cancellation was lost on disconnect', async () => {
+    const sessionId = 'pending-missed-stop-receipt';
+    tauriHarness.proxyFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
+      url.endsWith('/api/session-state') ? { sessionId, sessionState: 'idle', isBusy: false }
+        : url.endsWith('/chat/stop') ? { success: true, alreadyStopped: true } : { success: true, queued: true },
+    )));
+    render(<TabProvider tabId="lost" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2, sessionState: 'idle' });
+    fireEvent.click(screen.getByRole('button', { name: 'send message' }));
+    await waitFor(() => expect(readActivity().isLoading).toBe(true));
+    emit('chat:status', { sessionState: 'idle' });
+    fireEvent.click(screen.getByRole('button', { name: 'stop response' }));
+    await waitFor(() => expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle', historyCount: 1 }));
+    expect(screen.getByTestId('history-content').textContent).toContain('hello');
+  });
+
   it('uses stop recovery activity even when the terminal SSE arrives later', async () => {
     const sessionId = 'pending-stop-recovery-activity';
     tauriHarness.proxyFetch.mockImplementation(async (url: string) => new Response(JSON.stringify(
@@ -656,6 +744,29 @@ describe('TabProvider session activity ownership', () => {
     emit('chat:message-stopped', {});
     expect(readActivity()).toMatchObject({ isLoading: false, sessionState: 'idle' });
   });
+
+  it.each([['success', 'success'], ['unconfirmed', 'warning']] as const)(
+    'surfaces a silent compact result (%s) without adding a message or agent error', async (compactResult, level) => {
+      render(<TabProvider tabId="compact" agentDir="/tmp/workspace" sessionId="pending-compact" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
+      await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+      emit('chat:status', { sessionState: 'running' });
+      emit('chat:system-status', { status: 'compacting:interruptible' });
+      expect(screen.getByTestId('system-status')).toHaveTextContent('compacting:interruptible');
+      emit('chat:system-status', { status: null, compactResult });
+      emit('chat:message-complete', {});
+      emit('chat:status', { sessionState: 'idle' });
+      expect(readActivity()).toMatchObject({ isLoading: false, historyCount: 0 });
+      expect(screen.getByTestId('system-status')).toBeEmptyDOMElement();
+      expect(screen.getByTestId('notice-level')).toHaveTextContent(level);
+      expect(screen.getByTestId('agent-error')).toBeEmptyDOMElement();
+      emit('chat:status', { sessionState: 'running' });
+      emit('chat:system-status', { status: 'compacting:interruptible' });
+      emit('chat:message-stopped', {});
+      emit('chat:status', { sessionState: 'idle' });
+      expect(screen.getByTestId('system-status')).toBeEmptyDOMElement();
+      expect(screen.getByTestId('notice-level')).toBeEmptyDOMElement();
+    },
+  );
 
   it('follows external runtime idle then running transitions before a queued user appears', async () => {
     const sessionId = 'pending-external-queued-activity';
@@ -1177,6 +1288,22 @@ describe('TabProvider session activity ownership', () => {
     expect(tab.historyMessages[3].attachments).toBeUndefined();
   });
 
+  it.each([1, 63, 64, 65])('drains a hidden V2 tool tail of %i events on reveal without a frame', async count => {
+    const sessionId = 'pending-hidden-tools';
+    const tab = (active: boolean) => <TabProvider tabId="hidden-tools" agentDir="/tmp/workspace" sessionId={sessionId}
+      isActive={active} claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>;
+    const view = render(tab(false));
+    await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
+    emit('chat:init', { sessionId, transcriptFormat: 2 });
+    const operation = (value: unknown) => emit('chat:transcript-operation', { sessionId, generation: 'g', instanceId: 'i', operation: value });
+    operation({ kind: 'message-create', message: { id: 'a', role: 'assistant', content: [],
+      timestamp: new Date(0).toISOString(), turnId: 'turn', transcriptState: 'streaming' } });
+    operation({ kind: 'block-upsert', messageId: 'a', block: { id: 'b', type: 'tool_use', tool: { id: 'tool', name: 'Read' } } });
+    for (let i = 0; i < count; i++) emit('chat:tool-result-delta', { toolUseId: 'tool', delta: 'x' });
+    view.rerender(tab(true));
+    expect(JSON.parse(screen.getByTestId('streaming-content').textContent!)).toMatchObject([{ tool: { result: 'x'.repeat(count) } }]);
+  });
+
   it('keeps V2 interleaved segments and late original-tool results without duplicate legacy chunks', async () => {
     render(<TabProvider tabId="v2-stream" agentDir="/tmp/workspace" sessionId="pending-v2-stream" claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>);
     await waitFor(() => expect(sseHarness.state.eventHandler).not.toBeNull());
@@ -1306,18 +1433,21 @@ describe('TabProvider session activity ownership', () => {
     });
     render(<TabProvider tabId="disconnect" agentDir="/tmp/workspace" sessionId={sessionId} claimSessionOpeningTransition={allowSessionOpening}><PagingProbe /></TabProvider>);
     await waitFor(() => expect(tab.hasMoreBefore).toBe(true));
+    expect(tab.canLoadHistoryPage()).toBe(true);
     await act(() => tab.loadOlderMessages({ action: 'prefetch' }));
     const call = tauriHarness.proxyFetch.mock.calls.find(([url]) => String(url).includes('&before='));
     const signal = call?.[1]?.signal;
     expect(signal?.aborted).toBe(false);
     if (path === 'explicit disconnect') {
       act(() => sseHarness.state.statusHandler?.('disconnected'));
+      expect(tab.canLoadHistoryPage()).toBe(false);
       await act(() => tab.loadOlderMessages());
       expect(pageRequests).toBe(1);
     } else {
       sseHarness.state.generation++;
     }
     act(() => sseHarness.state.statusHandler?.('connected'));
+    expect(tab.canLoadHistoryPage()).toBe(true);
     expect(signal?.aborted).toBe(true);
     await act(() => tab.loadOlderMessages());
     expect(pageRequests).toBe(2);
@@ -2222,6 +2352,7 @@ describe('TabProvider session activity ownership', () => {
   });
 
   it.each([
+    { observed: 'idle', busy: false, newer: 'title', newerBusy: false },
     { observed: 'running', busy: true, newer: 'idle', newerBusy: false },
     { observed: 'idle', busy: false, newer: 'running', newerBusy: true },
   ])('ignores delayed stop recovery $observed after newer $newer SSE', async ({ observed, busy, newer, newerBusy }) => {
@@ -2234,9 +2365,10 @@ describe('TabProvider session activity ownership', () => {
     emit('chat:status', { sessionState: 'running' });
     fireEvent.click(screen.getByRole('button', { name: 'stop response' }));
     await waitFor(() => expect(tauriHarness.proxyFetch.mock.calls.some(([url]) => url.endsWith('/api/session-state'))).toBe(true));
-    emit('chat:status', { sessionState: newer });
+    if (newer === 'title') emit('chat:session-title-changed', { sessionId: 'pending-stop-late', title: 'Updated', titleSource: 'auto' });
+    else emit('chat:status', { sessionState: newer });
     await act(async () => finish(new Response(JSON.stringify({ sessionId: 'pending-stop-late', sessionState: observed, isBusy: busy, completionTerminal: busy ? null : { status: 'stopped' } }), { status: 200 })));
-    expect(readActivity()).toMatchObject({ sessionState: newer, isLoading: newerBusy });
+    expect(readActivity()).toMatchObject({ sessionState: newer === 'title' ? 'idle' : newer, isLoading: newerBusy });
   });
 
   it('does not guess a new identity when the lifecycle command is rejected', async () => {
@@ -2843,10 +2975,15 @@ describe('TabProvider session activity ownership', () => {
     expect(targetReads).toBe(1);
   });
 
-  it('replaces the SSE subscription for an ordinary real-session switch', async () => {
+  it.each([false, true])('switches history and SSE once per session (late first history: %s)', async late => {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const reads: string[] = [];
     tauriHarness.proxyFetch.mockImplementation(async (url: string, init?: RequestInit) => {
       const match = url.match(/\/sessions\/(session-switch-[ab])\?/);
       if (match && !init?.method) {
+        reads.push(match[1]);
+        if (late && match[1] === 'session-switch-a') await pending;
         return new Response(JSON.stringify({
           success: true,
           session: {
@@ -2856,7 +2993,7 @@ describe('TabProvider session activity ownership', () => {
             createdAt: '2026-07-15T00:00:00.000Z',
             lastActiveAt: '2026-07-15T00:00:00.000Z',
             runtime: 'builtin',
-            messages: [],
+            messages: [{ id: 'm', role: 'user', content: match[1], timestamp: '2026-07-15T00:00:00.000Z' }],
             snapshotRevision: 0,
             liveSessionState: 'idle',
             liveStreamingMessage: null,
@@ -2867,36 +3004,28 @@ describe('TabProvider session activity ownership', () => {
       throw new Error(`Unexpected proxyFetch call: ${init?.method ?? 'GET'} ${url}`);
     });
 
-    const view = render(
-      <TabProvider
-        tabId="tab-switch"
-        agentDir="/tmp/workspace"
-        sessionId="session-switch-a"
-        claimSessionOpeningTransition={allowSessionOpening}
-      >
-        <Probe />
-      </TabProvider>,
+    const tab = (sessionId: string | null) => (
+      <TabProvider tabId="tab-switch" agentDir="/tmp/workspace" sessionId={sessionId}
+        claimSessionOpeningTransition={allowSessionOpening}><Probe /></TabProvider>
     );
-
-    await waitFor(() => expect(readActivity().sessionId).toBe('session-switch-a'));
+    const view = render(tab(null));
+    expect(reads).toEqual([]);
+    view.rerender(tab('session-switch-a'));
+    await waitFor(() => expect(reads).toEqual(['session-switch-a']));
     await waitFor(() => expect(sseHarness.state.connected).toBe(true));
+    if (!late) await waitFor(() => expect(screen.getByTestId('history-content')).toHaveTextContent('session-switch-a'));
     sseHarness.connection.disconnect.mockClear();
     sseHarness.connection.connect.mockClear();
 
-    view.rerender(
-      <TabProvider
-        tabId="tab-switch"
-        agentDir="/tmp/workspace"
-        sessionId="session-switch-b"
-        claimSessionOpeningTransition={allowSessionOpening}
-      >
-        <Probe />
-      </TabProvider>,
-    );
-
+    view.rerender(tab('session-switch-b'));
     await waitFor(() => expect(sseHarness.connection.disconnect).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(sseHarness.connection.connect).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(readActivity().sessionId).toBe('session-switch-b'));
+    await waitFor(() => expect(screen.getByTestId('history-content')).toHaveTextContent('session-switch-b'));
+    await act(async () => release());
+    expect(screen.getByTestId('history-content')).toHaveTextContent('session-switch-b');
+    expect(screen.getByTestId('history-content')).not.toHaveTextContent('session-switch-a');
+    expect(reads).toEqual(['session-switch-a', 'session-switch-b']);
   });
 
   it.each(['session-retained', 'pending-retained'])(
@@ -3051,7 +3180,9 @@ describe('TabProvider session activity ownership', () => {
     expect(tauriHarness.proxyFetch).toHaveBeenCalledTimes(1);
   });
 
-  it('replays a buffered live echo after the initial REST snapshot becomes visible', async () => {
+  it('keeps user JSON literal in the initial REST snapshot and buffered live echo while decoding assistant blocks', async () => {
+    const blocks = [{ type: 'text', text: '**live**' }];
+    const content = JSON.stringify(blocks);
     let resolveSnapshot!: (response: Response) => void;
     const snapshot = new Promise<Response>((resolve) => {
       resolveSnapshot = resolve;
@@ -3079,7 +3210,7 @@ describe('TabProvider session activity ownership', () => {
       message: {
         id: 'live-echo',
         role: 'user',
-        content: JSON.stringify([{ type: 'text', text: '**live**' }]),
+        content,
         timestamp: '2026-07-15T00:00:01.000Z',
       },
     }, {
@@ -3099,7 +3230,10 @@ describe('TabProvider session activity ownership', () => {
           createdAt: '2026-07-15T00:00:00.000Z',
           lastActiveAt: '2026-07-15T00:00:01.000Z',
           runtime: 'builtin',
-          messages: [],
+          messages: [
+            { id: 'original', role: 'user', content, timestamp: '2026-07-15T00:00:00.000Z' },
+            { id: 'answer', role: 'assistant', content, timestamp: '2026-07-15T00:00:00.500Z' },
+          ],
           snapshotRevision: 0,
           liveSessionState: 'idle',
           liveStreamingMessage: null,
@@ -3109,10 +3243,8 @@ describe('TabProvider session activity ownership', () => {
       await snapshot;
     });
 
-    await waitFor(() => expect(readActivity().historyCount).toBe(1));
-    expect(screen.getByTestId('history-content')).toHaveTextContent(
-      JSON.stringify([[{ type: 'text', text: '**live**' }]]),
-    );
+    await waitFor(() => expect(readActivity().historyCount).toBe(3));
+    expect(JSON.parse(screen.getByTestId('history-content').textContent!)).toEqual([content, blocks, content]);
     expect(screen.getByTestId('session-loading')).toHaveTextContent('false');
   });
 

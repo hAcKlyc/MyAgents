@@ -123,6 +123,19 @@ describe('production Theme contrast', () => {
     }
   });
 
+  it('lifts the active Tab above the title bar with readable text in every theme and scheme', () => {
+    for (const definition of themeRegistry.getAcceptedDefinitions()) {
+      for (const scheme of ['light', 'dark'] as const) {
+        const tokens = tokensFor(definition.stylesheetText, definition.id, scheme);
+        const surface = resolvedColorToken(tokens, '--paper-elevated');
+        const bar = resolvedColorToken(tokens, '--global-sidebar-bg');
+        const label = `${definition.id}.${scheme} active tab`;
+        expect(luminance(surface), label).toBeGreaterThan(luminance(bar));
+        expect(contrast(resolvedColorToken(tokens, '--ink'), surface), label).toBeGreaterThanOrEqual(4.5);
+      }
+    }
+  });
+
   it('keeps every optional light Theme toggle thumb on the light control surface', () => {
     const lightSurfaceFloor = luminance('#f0f0f0');
 

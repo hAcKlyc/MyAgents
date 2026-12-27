@@ -179,6 +179,10 @@ impl NetworkRegistry {
         self.official().auth_boundary(app);
     }
     pub(crate) fn power_boundary(&self, app: &tauri::AppHandle, suspended: bool) {
+        crate::system_power::observe(suspended);
+        self.set_network_suspended(app, suspended);
+    }
+    fn set_network_suspended(&self, app: &tauri::AppHandle, suspended: bool) {
         for c in self.all() {
             c.power_boundary(app, suspended);
         }
@@ -826,7 +830,7 @@ pub(crate) fn start(
         let _monitor = match monitor {
             Ok(m) => m,
             Err(_) => {
-                owner.power_boundary(&app, true);
+                owner.set_network_suspended(&app, true);
                 return;
             }
         };
@@ -837,13 +841,22 @@ pub(crate) fn start(
                 m
             }
             Err(_) => {
-                owner.power_boundary(&app, true);
+                owner.set_network_suspended(&app, true);
                 return;
             }
         };
         #[cfg(target_os = "linux")]
         loop {
-            tokio::select! {_=owner.shutdown.notified()=>break,signal=super::power::next(&mut monitor)=>{match signal{Ok(s)=>owner.power_boundary(&app,s),Err(_)=>{owner.power_boundary(&app,true);break;}}}}
+            tokio::select! {
+                _ = owner.shutdown.notified() => break,
+                signal = super::power::next(&mut monitor) => match signal {
+                    Ok(suspended) => owner.power_boundary(&app, suspended),
+                    Err(_) => {
+                        owner.set_network_suspended(&app, true);
+                        break;
+                    }
+                }
+            }
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         owner.shutdown.notified().await;

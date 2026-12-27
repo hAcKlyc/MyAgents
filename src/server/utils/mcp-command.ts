@@ -1,7 +1,10 @@
 import { accessSync, constants, existsSync, statSync } from 'fs';
 import { dirname, resolve } from 'path';
 
-import { pinPresetMcpPackageVersions } from '../../shared/mcpPackages';
+import { createRequire } from 'node:module';
+import { STANDARD_PLAYWRIGHT_MCP_ID } from '../../shared/browserTools';
+import { validatePlaywrightOptions } from '../../shared/playwrightOptions';
+import { PLAYWRIGHT_MCP_PACKAGE_SPEC, PLAYWRIGHT_MCP_PACKAGE_VERSION, pinPresetMcpPackageVersions } from '../../shared/mcpPackages';
 import type { McpServerDefinition } from '../../shared/config-types';
 import { buildMcpSubprocessEnv } from '../session-core/mcp-env-policy';
 import { buildSessionExecutablePath } from './session-executable-path';
@@ -12,11 +15,29 @@ import {
   getSystemNpxPaths,
 } from './runtime';
 
+// The package exports package.json, not its CLI subpath. Resolve relative to
+// the sidecar module (also in a packaged build), never the user workspace.
+function bundledPlaywrightInvocation(args: string[]): { command: string; args: string[] } {
+  const [spec, ...customArgs] = pinPresetMcpPackageVersions(args);
+  if (spec !== PLAYWRIGHT_MCP_PACKAGE_SPEC) throw new Error('Invalid Playwright preset package');
+  const invalid = validatePlaywrightOptions(customArgs);
+  if (invalid) throw new Error(invalid);
+  const local = createRequire(import.meta.url);
+  const manifest = local.resolve('@playwright/mcp/package.json');
+  const cli = resolve(dirname(manifest), 'cli.js');
+  const nodeDir = getBundledNodeDir();
+  const command = nodeDir ? resolve(nodeDir, process.platform === 'win32' ? 'node.exe' : 'node') : process.execPath;
+  if (local(manifest).version !== PLAYWRIGHT_MCP_PACKAGE_VERSION || !existsSync(cli) || !existsSync(command)) {
+    throw new Error('The bundled Playwright MCP runtime is missing or incompatible');
+  }
+  return { command, args: [cli, ...customArgs] };
+}
+
 /** One stdio launch policy for config probes, warmup and runtime projection.
  * Only MCP children receive this PATH; the AI's shell environment is separate.
  */
 export function buildMcpStdioLaunchConfig(
-  server: Pick<McpServerDefinition, 'command' | 'args' | 'env'> & { isBuiltin?: boolean },
+  server: Pick<McpServerDefinition, 'command' | 'args' | 'env'> & { id?: string; isBuiltin?: boolean },
   options: {
     parentEnv?: NodeJS.ProcessEnv;
     executionEnv?: Record<string, string>;
@@ -35,7 +56,9 @@ export function buildMcpStdioLaunchConfig(
   let command = server.command;
   let args = Array.isArray(server.args) ? [...server.args] : [];
   if (command === 'npx') {
-    const invocation = resolveNpxMcpInvocation(args, { pinPresetPackages: server.isBuiltin === true });
+    const invocation = server.isBuiltin && server.id === STANDARD_PLAYWRIGHT_MCP_ID
+      ? bundledPlaywrightInvocation(args)
+      : resolveNpxMcpInvocation(args, { pinPresetPackages: server.isBuiltin === true });
     command = invocation.command;
     args = invocation.args;
     // npx's shebang and npm's descendants resolve node from PATH. Moving the

@@ -74,6 +74,13 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
     return jsonResponse({ accepted: false, reason: 'target session mismatch' }, 409);
   }
 
+  if (!networkReturn && body.historyScope) {
+    const { canDeliverObservation } = await import('../session-history-visibility');
+    if (!await canDeliverObservation(body.targetSessionId, body.watcherSessionId, body.historyScope)
+        || body.targetSessionId !== engine.getRuntimeIdentity().sessionId) {
+      return jsonResponse({ accepted: false, reason: 'Session unavailable' }, 403);
+    }
+  }
   const targetSessionState = projectSessionActivity(engine.getLiveSessionState());
   if (targetSessionState === 'idle') {
     const terminal = engine.getSessionCompletionTerminal();
@@ -99,7 +106,8 @@ async function handleSessionWatchRegister(request: Request): Promise<Response> {
     watcherSessionId: body.watcherSessionId,
     watcherResumeWorkspacePath: body.watcherResumeWorkspacePath,
     targetSessionId: body.targetSessionId,
-    targetLabel: deriveSessionLabel(getSessionMetadata(body.targetSessionId) ?? null),
+    targetLabel: body.historyScope && body.historyScope !== 'personal'
+      ? 'Session' : deriveSessionLabel(getSessionMetadata(body.targetSessionId) ?? null),
     targetStateAtRegistration: targetSessionState,
     registeredAt: new Date().toISOString(),
     turnId,
@@ -181,8 +189,14 @@ async function handleSessionDetails(sessionId: string, url: URL): Promise<Respon
       ? shrinkSessionMessageForClient(overlay.liveStreamingMessage)
       : null;
 
+    // A V2 page already contains its projected rows. Keep the full turn
+    // index for unbounded readers and never mutate the store's snapshot.
+    const metadata: SessionMetadata = { ...session };
+    if (session.transcriptFormat === 2 && request.limit > 0 && 'transcriptTurns' in metadata) {
+      delete metadata.transcriptTurns;
+    }
     const sessionWithPreview = {
-      ...toClientSessionMetadata(session as SessionMetadata),
+      ...toClientSessionMetadata(metadata),
       liveStreamingMessage,
       snapshotRevision: overlay.snapshotRevision ?? 0,
       liveSessionState: overlay.liveSessionState,
@@ -212,6 +226,7 @@ export async function handleSessionReadRoute(
     return jsonResponse({
       sessionId: engine.getRuntimeIdentity().sessionId,
       sessionState: liveState.sessionState,
+      activity: projectSessionActivity(liveState),
       isBusy: liveState.isBusy,
       completionTerminal: engine.getSessionCompletionTerminal(),
     });

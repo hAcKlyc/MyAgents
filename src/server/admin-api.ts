@@ -53,7 +53,7 @@ import {
   isDshProviderEligible,
   providerRequiresClaudeSdk,
 } from '../shared/integrated-runtimes/provider-constraints';
-import { AGENT_RUNTIME_DISTRIBUTION_POLICY, integratedRuntimeType, isRuntimeSelectorAvailable, isRuntimeAllowedByDistribution, resolveDefaultIntegratedRuntime } from '../shared/integrated-runtimes/distribution-policy';
+import { AGENT_RUNTIME_DISTRIBUTION_POLICY, initialAgentRuntime, integratedRuntimeType, isRuntimeSelectorAvailable, isRuntimeAllowedByDistribution, resolveDefaultIntegratedRuntime } from '../shared/integrated-runtimes/distribution-policy';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import {
   IMAGE_UNDERSTANDING_TOOL_ID,
@@ -72,6 +72,7 @@ import {
   getAllMcpServers,
   getEnabledMcpServerIds,
   getEffectiveMcpServers,
+  getWorkspaceMcpSelection,
   findProjectAgentByWorkspacePath,
   loadProjects,
   atomicModifyProjects,
@@ -99,6 +100,7 @@ import {
   ADMIN_LOOPBACK_TIMEOUT_MS,
   managementApi,
 } from './utils/management-api-client';
+import { prepareTaskPlan, taskKey, taskPlanSummary } from './task-plan';
 import { getSessionEngine, inspectRuntime } from './session-engine';
 import { bindLegacyWorkspaceSessions, getAllSessionMetadata, isHistoryVisibleSession } from './SessionStore';
 import { sessionBelongsToWorkspace } from './utils/session-workspace-directories';
@@ -111,10 +113,17 @@ import {
   WorkspaceAgentRegistrationError,
   type PersistedAgentWorkspaceProjection,
 } from './utils/agent-workspace-identity';
-import { buildProactiveAgentTogglePatch } from '../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, heartbeatOnTeamEntry, teamMemorySettings } from '../shared/proactiveAgentPolicy';
+import { DEFAULT_HEARTBEAT_CONFIG } from '../shared/types/im';
 import {
+  applyBuiltinBrowserExecutionToolToggle,
+  hasBrowserSelectionConflict,
+  introducesBrowserSelectionConflict,
+  isBrowserResourceReady,
   isReservedBuiltinBrowserMcpId,
   MANAGED_BROWSER_MCP_ID,
+  projectBrowserSelection,
+  type BrowserResourceStatus,
 } from '../shared/browserTools';
 
 import { SKILL_INSTALL_TIMEOUT_MS } from '../shared/skillDownloadPolicy';
@@ -135,8 +144,6 @@ import { join } from 'path';
 import { broadcastAppConfigChanged } from './utils/app-config-events';
 import {
   getCronTaskContext,
-  markCronTaskExitRequested,
-  CRON_TASK_EXIT_TEXT,
 } from './tools/cron-tools';
 import { getImCronContext, getSessionCronContext } from './tools/im-cron-tool';
 import { getImMediaContext } from './tools/im-media-tool';
@@ -222,6 +229,16 @@ async function sidecarSelf(
   }
 }
 
+/** Use the same receipt for unknown and out-of-scope tasks, including host rechecks. */
+export function taskScopeDenied(): AdminResponse {
+  return {
+    success: false,
+    code: 'TASK_SCOPE_DENIED',
+    error: 'This conversation is not authorized for the requested Task operation.',
+    recoveryHint: { message: 'Use the original authorized conversation or open Task Center in the MyAgents desktop app.' },
+  };
+}
+
 /**
  * Build an AdminResponse error from a Management API failure, preserving any
  * `recoveryHint` the helper attached (currently: unreachable-backend cases).
@@ -244,6 +261,7 @@ function mgmtError(
       }
     } catch { /* Plain text errors stay unchanged. */ }
   }
+  if (resp.code === 'TASK_SCOPE_DENIED') return taskScopeDenied();
   const response: AdminResponse = {
     success: false,
     error: String(resp.error ?? fallbackMsg),
@@ -255,6 +273,8 @@ function mgmtError(
   const hint = resp.recoveryHint;
   if (hint && typeof hint === 'object' && !Array.isArray(hint)) {
     response.recoveryHint = hint as RecoveryHint;
+  } else if (response.code === 'update_rejected_running') {
+    response.recoveryHint = { message: 'Open Task Center in the MyAgents desktop app to edit an enabled Task. Wait for any active execution or verification to finish.' };
   }
   return response;
 }
@@ -273,6 +293,7 @@ function wrapMgmtResponse(mgmt: Record<string, unknown>): AdminResponse {
 // ---------------------------------------------------------------------------
 
 interface AdminResponse<T = unknown> {
+  truncated?: boolean;
   success: boolean;
   data?: T;
   error?: string;
@@ -373,11 +394,8 @@ export async function handleMcpShow(payload: {
   const workspacePath = getCurrentWorkspacePath();
   let projectEnabled: boolean | null = null;
   if (workspacePath) {
-    const projects = loadProjects();
-    const project = projects.find((p) =>
-      workspacePathsEqual(p.path, workspacePath),
-    );
-    projectEnabled = new Set(project?.mcpEnabledServers ?? []).has(id);
+    const selection = getWorkspaceMcpSelection(workspacePath, config) ?? [];
+    projectEnabled = projectBrowserSelection(selection).includes(id);
   }
 
   // Redact env values — mirrors what `model list` does for provider api keys.
@@ -547,6 +565,20 @@ export async function handleMcpEnable(payload: {
   const allServers = getAllMcpServers();
   if (!allServers.find((s) => s.id === id)) {
     return { success: false, error: `MCP server '${id}' not found` };
+  }
+
+  if (scope === 'project' && isReservedBuiltinBrowserMcpId(id) && !getEnabledMcpServerIds().includes(id)) {
+    return { success: false, error: `Enable ${id} globally in Skills & Tools before selecting it for this workspace.` };
+  }
+  if (id === MANAGED_BROWSER_MCP_ID) {
+    const result = await managementApi('/api/browser/resource/status', 'GET', undefined, { timeoutMs: 3000 });
+    const status = result.status as BrowserResourceStatus | undefined;
+    if (!result.ok || !status?.requiredRevision || !isBrowserResourceReady(status)) {
+      return {
+        success: false,
+        error: 'Managed browser resources are not ready. Open Skills & Tools > Tools to install or check the browser, then enable it again.',
+      };
+    }
   }
 
   if (scope === 'global' || scope === 'both') {
@@ -745,48 +777,21 @@ export async function handleMcpTest(payload: {
     };
   }
 
-  // Application Browser Host: __browser_host__ is a product-owned projection
-  // sentinel, never an executable. A generic stdio handshake would therefore
-  // produce the misleading `spawn __browser_host__ ENOENT`. Acquiring the
-  // current Session's capability is the non-disruptive readiness check: opening
-  // a second MCP connection here would retire the live Session connection.
-  if (
-    server.id === MANAGED_BROWSER_MCP_ID &&
-    server.command === '__browser_host__'
-  ) {
-    try {
-      const { acquireBrowserCapability } = await import(
-        './browser-host/capability-client'
-      );
-      const capability = await acquireBrowserCapability();
-      return {
-        success: true,
-        data: {
-          id,
-          type: 'application-host',
-          state: 'ready',
-          sessionScoped: true,
-          hostGeneration: capability.hostGeneration,
-        },
-        hint: 'MyAgents Browser Host is ready for the current Product Session. __browser_host__ is an internal projection marker, not a PATH executable.',
-      };
-    } catch (error) {
-      return {
-        success: false,
-        error: `MyAgents Browser Host is unavailable for the current Product Session: ${error instanceof Error ? error.message : String(error)}`,
-        data: {
-          id,
-          type: 'application-host',
-          state: 'unavailable',
-          sessionScoped: true,
-        },
-        recoveryHint: {
-          recoveryCommand: 'myagents mcp test myagents-browser',
-          message:
-            'Run this check from an active MyAgents Agent Session after the application Browser Host is ready.',
-        },
-      };
-    }
+  if (isReservedBuiltinBrowserMcpId(server.id)) {
+    const { inspectBrowser } = await import('./browser-host/diagnostic');
+    const result = await inspectBrowser(server);
+    const configurationOnly = result.code === 'BROWSER_CONFIGURATION_ONLY';
+    return {
+      success: result.success,
+      data: {
+        id, type: server.id === MANAGED_BROWSER_MCP_ID ? 'application-host' : 'stdio',
+        state: configurationOnly ? 'configuration_only' : result.success ? 'verified' : 'unavailable',
+      },
+      ...(result.success ? {
+        hint: configurationOnly ? 'Only configuration was checked. No external or persistent browser was opened.'
+          : 'An isolated browser opened, read and closed a local test page.',
+      } : { error: result.code }),
+    };
   }
 
   // Built-in MCP: delegate to registry.
@@ -1276,16 +1281,18 @@ export async function handleModelVerify(payload: {
   const verifyModel =
     payload.model ?? userPrimary ?? String(provider.primaryModel ?? '');
 
-  const persistVerified = async (): Promise<AdminResponse> => {
-    await atomicModifyConfig((c) =>
-      withAvailableProvidersProjection({
+  const persistVerified = async (stillSignedIn?: () => boolean): Promise<AdminResponse> => {
+    await atomicModifyConfig((c) => {
+      // A shared Claude logout can finish while the CLI verification is in flight.
+      if (stillSignedIn && !stillSignedIn()) throw new Error('Claude Code is no longer signed in.');
+      return withAvailableProvidersProjection({
         ...c,
         providerVerifyStatus: {
           ...(c.providerVerifyStatus ?? {}),
           [id]: { status: 'valid', verifiedAt: new Date().toISOString() },
         },
-      }),
-    );
+      });
+    });
     await notifyModelConfigChanged('verify', id);
     return {
       success: true,
@@ -1300,9 +1307,9 @@ export async function handleModelVerify(payload: {
       | undefined;
     if (provider.type === 'subscription') {
       if (subscriptionAuth?.kind === 'sdk-native') {
-        const { verifySubscription } = await import('./provider-verify');
+        const { checkAnthropicSubscription, verifySubscription } = await import('./provider-verify');
         const result = await verifySubscription(verifyModel || undefined);
-        if (result.success) return await persistVerified();
+        if (result.success) return await persistVerified(() => checkAnthropicSubscription().available);
         return {
           success: false,
           error: result.error ?? 'Subscription verification failed',
@@ -1639,7 +1646,8 @@ function listAvailableWorkspaceTemplatesWithPaths(): WorkspaceTemplateSummary[] 
     const canonRoot = realpathSync(templatesRoot);
     const raw = JSON.parse(readFileSync(templatesFile, 'utf8')) as unknown;
     const entries: WorkspaceTemplate[] = Array.isArray(raw) ? raw : [];
-    const seen = new Set(templates.map((t) => t.id));
+    // Built-in and imported templates have separate identities, as in the launcher.
+    const seen = new Set<string>();
     for (const entry of entries) {
       if (!entry || typeof entry !== 'object') continue;
       const id = typeof entry.id === 'string' ? entry.id.trim() : '';
@@ -1688,6 +1696,7 @@ export async function handleAgentCreate(payload: {
   workspacePath?: string;
   name?: string;
   template?: string;
+  templateSource?: 'builtin' | 'user';
   runtime?: string;
   providerId?: string;
   model?: string;
@@ -1725,10 +1734,22 @@ export async function handleAgentCreate(payload: {
 
   // Validate template lookup before touching disk.
   let matchedTemplate: WorkspaceTemplateSummary | undefined;
+  const source = payload.templateSource;
+  if (source !== undefined && (!templateId || (source !== 'builtin' && source !== 'user'))) {
+    return { success: false, code: 'ARGUMENT_INVALID', error: 'Use --templateSource builtin or user with --template <id>.' };
+  }
   if (templateId) {
-    matchedTemplate = listAvailableWorkspaceTemplatesWithPaths().find(
-      (candidate) => candidate.id === templateId,
+    const matches = listAvailableWorkspaceTemplatesWithPaths().filter(
+      (candidate) => candidate.id === templateId && (!source || candidate.source === source),
     );
+    if (matches.length > 1) {
+      return {
+        success: false,
+        code: 'TEMPLATE_AMBIGUOUS',
+        error: `Both a built-in and a user template have ID '${templateId}'. Specify --templateSource builtin or --templateSource user.`,
+      };
+    }
+    matchedTemplate = matches[0];
     if (!matchedTemplate) {
       return {
         success: false,
@@ -1763,6 +1784,7 @@ export async function handleAgentCreate(payload: {
     const currentConfig = loadConfig();
     const dryDraft: AgentConfigSlim = {
       id: 'draft-agent',
+      ...initialAgentRuntime(currentConfig.newAgentIntegratedRuntime),
       name: name || 'Workspace',
       enabled: false,
       permissionMode: (currentConfig.defaultPermissionMode as PermissionMode | undefined) ?? 'auto',
@@ -1833,6 +1855,23 @@ export async function handleAgentCreate(payload: {
           }
         : {}),
     });
+
+    if (result.created && result.purpose === 'team-ai') {
+      const reconciled = await managementApi(
+        '/api/agent/reload-config',
+        'POST',
+        { agentId: result.agentId, patch: { reconcilePrimaryMode: true } },
+        { timeoutMs: AGENT_LIFECYCLE_LOOPBACK_TIMEOUT_MS },
+      ).catch((error: unknown) => ({ ok: false, error: String(error) }));
+      if (reconciled.ok !== true) {
+        return {
+          success: false,
+          code: 'TEAM_AI_SETUP_DEFERRED',
+          error: `Team AI '${result.agentId}' was created. Open Team AI to review pending setup. ${reconciled.error ?? ''}`.trim(),
+          data: result,
+        };
+      }
+    }
 
     // Attach effectiveDefaults summary so callers immediately observe birth defaults.
     const showResp = await handleAgentShow({ agentId: result.agentId });
@@ -1932,6 +1971,7 @@ export async function handleAgentList(
           agentId: agent.id,
           name: agent.name,
           projectId: project?.id ?? null,
+          ...(project?.purpose === 'team-ai' ? { purpose: project.purpose } : {}),
           workspacePath,
           enabled: agent.enabled === true,
           archived: project ? isProjectArchived(project) : false,
@@ -3225,7 +3265,7 @@ const CONFIG_SETTABLE_KEYS = [
   'appearanceMode', 'uiLanguage', 'defaultPermissionMode',
   'chatSendShortcut', 'chatQueueResponseMode', 'minimizeToTray',
   'osNotifications', 'notificationSound', 'notificationBadge',
-  'showDevTools', 'showChatHistoryEntry', 'experimentalSplitView',
+  'showDevTools', 'showChatHistoryEntry', 'openChatLinksInSystemBrowser', 'experimentalSplitView',
 ] as const;
 type ConfigSettableKey = typeof CONFIG_SETTABLE_KEYS[number];
 const CONFIG_SETTABLE_VALUES: Partial<Record<ConfigSettableKey, readonly unknown[]>> = {
@@ -3392,15 +3432,19 @@ export async function handleStatus(): Promise<AdminResponse> {
   const snapshot = replay.mcpEffectiveSnapshot;
   const current = snapshot && snapshot.sessionId === replay.sessionId && !snapshot.observationStale ? snapshot : null;
   const workspacePath = engine.getCurrentSessionContext().workspacePath;
-  const project = workspacePath ? loadProjects().find(p => workspacePathsEqual(p.path, workspacePath)) : undefined;
-  const selected = project ? [...(project.mcpEnabledServers ?? [])] : null;
+  const selected = workspacePath ? getWorkspaceMcpSelection(workspacePath, config) ?? null : null;
+  const browserConflict = selected && hasBrowserSelectionConflict(selected);
 
   return {
     success: true,
     data: {
       mcpServers: { total: allServers.length, enabled: enabledIds.length },
-      workspaceMcp: { selection: selected, enabled: selected?.filter(id => enabledIds.includes(id)) ?? null },
-      activeMcpInSession: current ? current.servers.filter(server => server.state === 'ready').length : null,
+      workspaceMcp: {
+        selection: selected,
+        enabled: selected ? projectBrowserSelection(selected).filter(id => enabledIds.includes(id)) : null,
+        ...(browserConflict ? { browserConflict: true } : {}),
+      },
+      activeMcpInSession: current ? current.servers.filter(server => server.state === 'ready' && server.errorCode !== 'MCP_DISABLE_PENDING').length : null,
       sessionMcp: { scope: 'current-session', sessionId: replay.sessionId || null, observation: current ? 'current' : snapshot ? 'stale' : 'unavailable', snapshot: current },
       defaultProvider: config.defaultProviderId ?? 'not set',
       defaultProviderScope: 'global-fallback',
@@ -3530,6 +3574,14 @@ EXAMPLE
 RECOVERY
   ${input.recovery}`;
 }
+
+const TASK_WAKE_EXAMPLE = 'myagents task wake --after 20m --prompt "Check build 42 and report the result here." --idempotency-key build-42-check --json';
+const TASK_CLOCK_HELP = 'Choose --now, --at T, --after D, --every D or --cron EXPR. D is a positive whole number with m, h or d. T needs an ISO offset or Z. --every waits a full interval (minimum 5m) unless you choose --first now or --first-at T. --timezone IANA applies only to --cron and defaults to local time.';
+const TASK_LIMIT_HELP = 'Use --deadline T or --for D for time, --max-executions N for total AI runs. --ai-can-exit true|false defaults to false on creation. --now takes no timed limits.';
+const TASK_EDIT_HELP = TASK_CLOCK_HELP + ' ' + TASK_LIMIT_HELP + ' Keep used runs. --remaining N sets N more. Use --clear-deadline or --clear-max-executions to remove a limit.';
+const TASK_RESULT_HELP = 'Check data.receipt.outcome (saved or enabled), session, budget and next.kind (ai, check, none or unknown). Running means enabled. Delivery is separate. A preview returns dryRun and preview only.';
+const TASK_RECOVERY_HELP = 'On ENABLE_FAILED inspect the saved ID with task get. On a lost response use task get --idempotency-key KEY --json or retry unchanged with the same key. Never create another copy to recover.';
+const TASK_FOLLOW_UP_EXAMPLE = 'myagents task create-direct --name "check deployment" --taskMdFile follow-up.md --executionMode scheduled --dispatchAt "<ISO-with-offset>" --runMode single-session --preselectedSessionId current --json';
 
 const LEAF_HELP: Record<string, string> = {
   status: `myagents status — Show current configuration and active Session status
@@ -4132,7 +4184,7 @@ Examples:
 
 Why this exists:
   'runtime describe' is the command to consult BEFORE choosing values for
-  'task create-direct --runtime / --model / --permissionMode'. The help text
+  'task create --runtime / --model / --permissionMode'. The help text
   for those flags intentionally does NOT list models or modes — values depend
   on which CLI you have installed and are dynamic. Use this command instead.`,
 
@@ -4604,25 +4656,33 @@ RECOVERY
 
   task: `myagents task — Manage Task Center tasks
 
+For a later step in this session:
+  ${TASK_WAKE_EXAMPLE}
+  Use the current reminder for reschedule and exit. Prefer an existing callback.
+
 Commands:
-  list                            Compact current-workspace list (--query / --limit supported)
-  get <taskId>                    Task metadata + .task/ doc paths
+  wake --after D|--at T --prompt TEXT   Return here once. Enabled unless --dry-run.
+  create <time> --prompt TEXT     Save a Todo. --enable arms it. --dry-run previews only.
+  enable ID                       Start or resume the saved plan without resetting usage
+  reschedule --turn TURN --after D      Request another wake on successful settlement
+  list [--session current|ID] [--active]  Filter by execution target. Compact current-workspace list (--query / --limit supported)
+  get ID|--idempotency-key KEY    Task metadata + .task/ doc paths
   comments <taskId>               Read Task comments
   comment <taskId> --body-file <path>  Publish a comment from this Session
-  create-direct <name>            Create a task (--taskMdFile preferred)
+  create-direct <name>            Legacy creation syntax (--taskMdFile preferred)
   create-attached                 Create a running task attached to the current AI session
   update <taskId>                 Patch task fields (schedule / notification /
-                                  prompt / overrides). Rejected while running.
+                                  prompt / overrides). In-app waiting plans allow time and budget edits.
   update-status <taskId> <status> Transition state (running/verifying/done/blocked/stopped)
-  append-session <taskId> <sid>   Link an SDK session id to a task
+  append-session <taskId> <sid>   Link a product session for history only
   run <taskId>                    Enable the Task scheduler from todo
   start <taskId>                  Resume a stopped schedule and return its next tick
-  stop <taskId>                   Pause schedule and stop an active execution
+  stop ID [--if-waiting]          Pause and interrupt unless protected by --if-waiting
   runs <taskId> [--limit N]       Show recent AI execution records
-  exit [--reason <text>]          End the current eligible scheduled Task from inside its run
+  exit --turn TURN --reason TEXT  Ask to finish an authorized scheduled run
   readme                          Full scheduled/conditional automation guide
   run-now <taskId>                Bypass Detector and dispatch one AI execution
-  rerun <taskId>                  Reset to 'todo' and dispatch
+  rerun ID [time] [limits]        Re-enable a terminal plan. Preserve usage.
   check-now <taskId>              Run Detector now; activate AI only on a hit
   trigger validate --spec-file <json>
                                   Validate a Trigger without running it
@@ -4634,7 +4694,17 @@ Commands:
   archive <taskId>                User-only recoverable long-lived archive state
   delete <taskId>                 Irreversible product deletion (alias: remove)
 
-Options for 'create-direct':
+Options for create and wake (wake accepts only --after or --at and always targets this session):
+  --prompt TEXT or --prompt-file PATH. Omit --name to use the first line (32 characters).
+  --idempotency-key KEY protects creation retries. Preview does not reserve the key.
+  create defaults to --session new. --session current or ID fixes the execution target.
+  wake fixes this session and defaults to done,blocked,endCondition within inherited subscriptions.
+  Only create accepts --trigger-file. A one-shot quiet check ends there.
+  ${TASK_CLOCK_HELP}
+  ${TASK_LIMIT_HELP}
+  ${TASK_RESULT_HELP}
+
+Compatibility options for 'create-direct':
   --name               Task name (required; may also be the 1st positional)
   --executor           'agent' | 'user' (default: agent)
   --description        Short description
@@ -4645,8 +4715,8 @@ Options for 'create-direct':
   --taskMdContent      Inline task.md body (use --taskMdFile instead when
                        content spans multiple lines / has backticks / quotes).
                        Exactly one of --taskMdFile / --taskMdContent must be set.
-    --executionMode      'once' | 'scheduled' | 'recurring' (inferred from schedule flags; otherwise once)
-  --runMode            'single-session' | 'new-session'
+  --executionMode      'once' | 'scheduled' | 'recurring' (inferred from schedule flags; otherwise once)
+  --runMode            'single-session' | 'new-session' (default: new-session)
   --preselectedSessionId current|<id>
                        Required for single-session; current resolves from
                        MYAGENTS_SESSION_ID before the Task is created
@@ -4655,20 +4725,18 @@ Options for 'create-direct':
   --sourceRecordId     Link back to the originating Record
 
 End conditions for scheduled/recurring Task creation:
-  --deadline 2026-08-31T23:59:00+08:00  Stop starting AI turns after this instant
-  --maxExecutions <n>                    Cap settled AI turns; quiet checks do not count
+  --deadline <ISO-with-offset>          Stop starting AI turns after this instant
+  --maxExecutions <n>                    Count admitted AI turns, including failures and stops. Quiet checks do not count.
   --aiCanExit true|false                 Allow the Task AI to call 'task exit'
 
-Scheduling (for executionMode = 'recurring' / 'scheduled'; omitting
---intervalMinutes on recurring silently defaults to 60 min — the CLI now
-emits a warning when you do):
+Scheduling (choose one clock, no fallback interval):
   --intervalMinutes <n>            Fixed interval in minutes (recurring; min 5)
   --startAt <ISO-with-offset>       First interval tick. Without it, the first
                                    interval tick is about 2 seconds after run.
-  --cronExpression "0 */3 * * *"   Cron expression (recurring; takes precedence over interval)
+  --cronExpression "0 */3 * * *"   Cron expression (recurring, cannot combine with interval)
   --cronTimezone Asia/Shanghai     IANA tz id for cronExpression; create-direct
                                   defaults to local timezone when omitted
-  --dispatchAt 2026-06-01T09:00:00+08:00  Epoch-ms or ISO 8601 (scheduled mode;
+  --dispatchAt <time>                     Epoch-ms or ISO 8601 (scheduled mode;
                                           offset/Z required; offset MUST be
                                           +HH:MM, not +HH)
 
@@ -4680,10 +4748,10 @@ Task notifications:
            {"type":"recent-private","scope":"channel","channelId":"…"};
            {"type":"recent-private","scope":"agent","agentId":"…"}
   --notificationDesktop true|false        Independent desktop toggle
-  --notificationPrimarySession true|false Send Task results to the Agent assistant workspace’s main chat. Defaults on for new Tasks in an Agent assistant workspace, unless inherited from a Task in that workspace. Omit on update to keep the saved setting.
+  --notificationPrimarySession true|false Send results to the workspace main chat. Defaults on for an Agent assistant or direct Team AI main-chat and heartbeat work. An applicable parent Task setting takes precedence. Omit on update to keep the saved setting.
   --notificationEvents <comma-separated events>  Optional filter; explicit lists replace the default/inherited events; [] subscribes to none
   For ordinary delegation without a parent Task, omit --notificationEvents to receive every successful/failed AI execution result through enabled notification targets.
-  On create, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
+  For task create and create-direct, omitted events inherit the parent Task execution's events (including []), or default to execution,done,blocked,endCondition when there are no events to inherit. On update, omission leaves events unchanged.
   Events:
     execution     Every AI execution settles, successfully or unsuccessfully, including each recurring run
     done          Task enters done, including natural/end-condition completion and manual completion; recurring runs need not finish the Task
@@ -4693,18 +4761,20 @@ Task notifications:
     verifying     Task enters verifying (not subscribed by default)
   Use execution for every AI execution result, or done,blocked for Task completion/blocking only. State and end-condition events may coexist; multiple matches in one settlement produce one notification.
   Legacy --notificationBotChannelId/--notificationBotThread remain accepted; thread was never used as an exact destination. Do not mix old and new target flags.
-  Inspect data.receipt.notification using task create-direct/get/run/rerun --json: destination.events/executionResultsSubscribed describe the current filter; configured only describes the address.
+  Inspect data.receipt.notification using task get ID --json: destination.events/executionResultsSubscribed describe the current filter; configured only describes the address.
   lastExecutionDecision records the last execution's events, subscribedEvents, reason and optional deliveryId; null means no execution decision is available (not yet executed or an older execution without a decision). not-subscribed/disabled/internal-task explain a missing IM delivery; desktop-only plans a desktop notification; delivery-recorded links to notificationDeliveries for progress (handed-off means Session admission, not IM sent).
   task notification <taskId> --deliveryId <id> --action retry|resend|cancel
   retry never repeats a sent/unknown notification; resend explicitly accepts possible duplicates. Neither reruns the business Task.
 
-Per-task RUNTIME overrides (all optional; omit to inherit workspace defaults):
+Per-task RUNTIME overrides for new sessions:
+  A fixed session keeps its runtime, provider, model and MCP settings.
+  Its permission mode can be restricted within the caller and target limits.
   --runtime            Override runtime (${RUNTIMES_ENUM_LINE})
                        See: myagents runtime list
-  --providerId         Override builtin provider; must be paired with --model
+  --providerId         A provider override must be paired with --model
   --model              Override model — values depend on runtime
                        See: myagents runtime describe <runtime>
-  --permissionMode     Override permission mode — values depend on runtime
+  --permissionMode     Set the per-run permission mode for the target runtime
                        See: myagents runtime describe <runtime>
   --runtimeConfig      JSON string for runtime-specific extra config
   --mcpEnabledServers  Comma-separated MCP ids; "" means explicit no MCP
@@ -4727,20 +4797,19 @@ Options for 'create-attached':
 
 Options for 'update' <taskId>:
   Accepts schedule, prompt, routing, notification and runtime fields from
-  create-direct (each optional; missing = leave unchanged). End-condition
-  flags are create-only; edit existing end conditions in Task Center.
+  create-direct (each optional, missing = leave unchanged).
+  ${TASK_EDIT_HELP}
   Additional flags for clearing overrides:
     --clearProviderOverride   Reset providerId + model to follow Agent
     --clearRuntimeOverride    Reset runtime + runtimeConfig to follow Agent
     --clearMcpOverride        Reset MCP override to follow Agent
     --clear-trigger           Restore the effective always Detector
-  Update is rejected when the task is Running/Verifying.
+  In an ordinary in-app conversation, only time and budget can change on an enabled, idle plan. Busy or verifying Tasks reject edits.
   Notification semantics: --notification* flags MERGE with the existing
   config (CLI sends only provided fields; the Task owner merges them under
   its authoritative write lock). So
   '--notificationDesktop false' preserves the IM target and events.
-  To clear bot routing entirely, recreate the task — empty values are
-  rejected at the CLI boundary to catch typos.
+  --notificationTarget off disables IM only.
 
 Detector safety:
   --trigger-file / --spec-file are regular non-symlink UTF-8 JSON files.
@@ -4760,33 +4829,67 @@ Output:
 
 Examples:
   myagents task list --query "review" --limit 20
-  myagents task create-direct --name "review PR" \\
-      --taskMdContent "Review the latest PR and verify the acceptance criteria" \\
-      --runtime codex --model gpt-5.2 --permissionMode full-auto
-  # Recurring + IM push — was GUI-only before issue #205
-  myagents task create-direct --name "issue triage" \\
-      --taskMdFile /tmp/triage-prompt.md \\
-      --executionMode recurring --intervalMinutes 180 \\
-      --notificationBotChannelId feishu_main
+  myagents task wake --after 20m --prompt "Check build 42 here" --json
+  myagents task create --now --prompt-file review.md --json
+  myagents task create --every 3h --prompt-file triage.md --enable --dry-run --json
   myagents task create-attached --name "Space Issue #123" \\
       --workspaceId my-proj --workspacePath /path/to/my-proj \\
       --taskMdContent-file task.md --source space-issue --sourceIssueId iss_123
-  myagents task run t_abc123
+  myagents task enable t_abc123
   myagents task run-now t_abc123  # force AI without running Detector
-  myagents task update t_abc123 --intervalMinutes 240   # change cadence after the fact
+  myagents task update t_abc123 --every 4h --json
   myagents task update-status t_abc123 done --message "shipped in v0.1.70"
 
 Related:
   myagents agent show <id>          Inspect an agent's effective defaults first,
                                     so you know what you are overriding.`,
 
+  'task/create': taskLeafHelp({
+    usage: 'myagents task create <time> (--prompt TEXT | --prompt-file PATH) [--enable] [--dry-run] [--json]',
+    when: 'Save a plan, run a periodic service or check for a condition. For a single return here use task wake.',
+    effect: 'Default Todo with a fresh session per AI run. --enable starts the plan. --dry-run only previews.',
+    options: TASK_CLOCK_HELP + '\n  ' + TASK_LIMIT_HELP +
+      '\n  --session new|current|ID. Fixed sessions keep their model and tools. Use --permissionMode to restrict access.' +
+      '\n  --trigger-file PATH checks before AI. A quiet one-shot ends. Use --every with a deadline to keep checking.' +
+      '\n  --name, --tags, --sourceRecordId, --idempotency-key KEY, --workspaceId or --workspacePath.' +
+      '\n  For independent runs use --runtime, --runtimeConfig, --providerId, --model or --mcpEnabledServers. See task --help for notification flags.',
+    mutation: 'Preview writes nothing. Saving alone never starts a check or AI.',
+    output: TASK_RESULT_HELP,
+    example: 'myagents task create --every 30m --prompt-file report.md --for 8h --enable --dry-run --json',
+    recovery: TASK_RECOVERY_HELP,
+  }),
+  'task/wake': taskLeafHelp({
+    usage: 'myagents task wake (--after D | --at T) (--prompt TEXT | --prompt-file PATH) [--dry-run] [--json]',
+    when: 'In this app session, return later for an authorized action with no reliable callback.',
+    effect: 'Fix this session and enable one AI run. D is 20m, 2h or 1d. T is an ISO instant with Z or offset.',
+    options: '--name, --idempotency-key KEY, --permissionMode, --for D or --deadline T, --max-executions N. Notification flags as in task --help. No detector or runtime overrides.',
+    mutation: 'One Task unless previewing. Default extra reports only at done, blocked or endCondition, subject to inherited settings.',
+    output: TASK_RESULT_HELP, example: TASK_WAKE_EXAMPLE, recovery: TASK_RECOVERY_HELP,
+  }),
+  'task/enable': taskLeafHelp({
+    usage: 'myagents task enable ID [--json]', when: 'Start Todo or resume Stopped.',
+    effect: 'Follow the saved schedule and preserve usage. Already enabled returns changed=false.',
+    options: 'ID from task get or list.', mutation: 'May start a check or an AI run when due.',
+    output: TASK_RESULT_HELP, example: 'myagents task enable <taskId> --json',
+    recovery: 'Update expired times first. For blocked or finished work use rerun.',
+  }),
+  'task/reschedule': taskLeafHelp({
+    usage: 'myagents task reschedule --turn TURN (--after D | --at T) [--progress TEXT] [--json]',
+    when: 'Only during the scheduled single AI run, if ongoing follow-up was authorized and time or runs are bounded.',
+    effect: 'Ask to move the same Task to another future instant. No separate timer.',
+    options: 'Copy --turn from this reminder. Use --after 20m or --at with Z or offset. --progress holds a short fact and next step.',
+    mutation: 'Only successful settlement changes the plan. The same request replays once per turn. Conflicts with exit.',
+    output: 'pending_settlement means requested. Inspect task get for the committed outcome.',
+    example: 'myagents task reschedule --turn <turn> --after 20m --progress "Build 42 still running" --json',
+    recovery: 'If out of time or runs, report what remains unresolved. Never extend the budget yourself.',
+  }),
   'task/list': taskLeafHelp({
     usage: 'myagents task list — Discover Tasks in the current workspace',
     when: 'Before creating a possible duplicate, or when the Task id is unknown.',
     effect:
       'Read-only. Defaults to the current workspace and returns a compact projection; task get owns full detail.',
     options:
-      '  --query <text>       Match id, name, description, or tag\n  --limit <1..200>     Bound returned rows\n  --status / --tag     Existing lifecycle/tag filters\n  --workspaceId <id>   Explicit cross-workspace scope',
+      '  --session current|ID  Actual execution target, never comment history\n  --active              Enabled plans, sorted before --limit. Check truncated.\n  --query <text>       Match id, name, description, or tag\n  --limit <1..200>     Bound returned rows\n  --status / --tag     Existing lifecycle/tag filters\n  --workspaceId <id>   Explicit cross-workspace scope',
     mutation:
       'None; never starts AI. JSON omits expanded sessionIds and returns sessionCount.',
     output:
@@ -4797,12 +4900,12 @@ Related:
   }),
 
   'task/get': taskLeafHelp({
-    usage: 'myagents task get <taskId> — Read one authoritative Task',
+    usage: 'myagents task get (ID | --idempotency-key KEY) — Read one authoritative Task',
     when: 'After creation/mutation or whenever full configuration, docs, sessions, or Detector health is needed.',
     effect:
       'Read-only. Returns the full ordinary Task plus docs paths, runtime health, and computed nextExecutionAt.',
     options:
-      '  <taskId>             Required Task id\n  --json               Machine-readable full record',
+      '  ID or --idempotency-key KEY in the same workspace and caller scope\n  --json               Machine-readable full record',
     mutation: 'None; never starts AI.',
     output:
       'Full Task record. Unlike task list, sessionIds and detailed Trigger state are intentionally included.',
@@ -4813,19 +4916,18 @@ Related:
   'task/create-direct': taskLeafHelp({
     usage:
       'myagents task create-direct --name <name> --taskMdFile <path> — Create a Task',
-    when: 'When work must persist beyond this turn and run once in the future, on a schedule, or after a conditional check.',
+    when: 'Track work, schedule an independent run, or wake this Session later to continue an authorized objective.',
     effect:
       'Creates a Todo Task in the current workspace. Omit workspace flags normally; pass both only for explicit cross-workspace creation.',
     options:
-      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time\n  --intervalMinutes <n> Fixed interval; --startAt controls the first tick\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --notificationPrimarySession true|false Deliver results to the Agent assistant workspace’s main chat (default on)\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
+      '  --taskMdFile <path>  Preferred action body (or --taskMdContent)\n  --executionMode once|scheduled|recurring\n  --dispatchAt <ISO>    Scheduled one-shot time with offset or Z\n  --runMode new-session (default) | single-session\n  --preselectedSessionId current|<id>  Required for single-session. In-app current binds this Session at creation.\n  --intervalMinutes <n> Fixed interval (min 5). --startAt controls the first tick\n  --deadline <ISO> / --maxExecutions <n> / --aiCanExit true|false  Limits for scheduled or recurring work\n  --cronExpression / --cronTimezone for wall-clock recurrence\n  --trigger-file <path> Optional command Detector\n  --notificationPrimarySession true|false Deliver results to the workspace main chat (Team AI defaults on only for direct main-chat and heartbeat work)\n  --runtime <rt>        Optional per-task runtime override (builtin|dsh|claude-code|codex|antigravity)\n  --providerId <id> --model <id>  Optional provider/model override\n  --permissionMode <m>  Optional per-task permission mode (see runtime describe <rt>)\n  --runtimeConfig <json> Optional runtime-specific JSON config',
     mutation:
       'Persists Todo only; does not start AI. A recurring interval without startAt gets its first tick about 2 seconds after task run.',
     output:
       'Persisted Task, caller audit provenance, docs path, overrides, nextExecutionAt, and next-step commands.',
-    example:
-      'myagents task create-direct --name "daily review" --taskMdFile task-action.md --executionMode recurring --cronExpression "0 9 * * *" --json',
+    example: TASK_FOLLOW_UP_EXAMPLE,
     recovery:
-      'Run task get <id> to verify. agent current is diagnostic, not a prerequisite.',
+      'Check task get <id> --json, then task enable <id> --json. Verify status and nextExecutionAt before ending the turn.',
   }),
 
   'task/create-attached': taskLeafHelp({
@@ -4846,16 +4948,16 @@ Related:
 
   'task/update': taskLeafHelp({
     usage: 'myagents task update <taskId> [fields] — Patch Task configuration',
-    when: 'When a non-running Task schedule, action, Trigger, notification, or runtime override must change.',
+    when: 'Change the time, budget or configuration on the same Task.',
     effect:
       'Updates the existing Task under its authoritative lock; omitted fields stay unchanged.',
     options:
-      '  <taskId>             Required Task id\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride\n  --notificationPrimarySession true|false Set main chat delivery (omit to keep the saved setting)',
-    mutation: 'Rejected while Running/Verifying; does not start AI.',
+      TASK_EDIT_HELP + '\n  --session new|current|ID, --prompt TEXT or --prompt-file PATH.\n  Use create-direct schedule/runtime flags; --clear-trigger restores always\n  --clearProviderOverride / --clearRuntimeOverride / --clearMcpOverride\n  --notificationPrimarySession true|false Set main chat delivery (omit to keep the saved setting)',
+    mutation: 'In-app time and budget edits can move a waiting plan. Execution or verification in progress rejects edits.',
     output: 'Authoritative updated Task and docs.',
-    example: 'myagents task update <taskId> --intervalMinutes 30 --json',
+    example: 'myagents task update <taskId> --every 30m --json',
     recovery:
-      'Stop first when a running Task must be edited; inspect task get after failure.',
+      'Use the original authorized conversation. To edit an enabled Task without stopping its schedule, open Task Center in the MyAgents desktop app.',
   }),
 
   'task/run': taskLeafHelp({
@@ -4865,7 +4967,7 @@ Related:
     options:
       '  <taskId>             Required Todo Task id\n  --json               Return the authoritative post-mutation state',
     mutation:
-      'Does not wait for an AI result. Interval recurrence without startAt gets a tick in about 2 seconds; Cron waits for its next wall-clock tick; scheduled waits for dispatchAt.',
+      'Does not wait for an AI result. create --every waits one interval. Legacy create-direct without startAt gets a tick in about 2 seconds, Cron waits for its next wall-clock tick; scheduled waits for dispatchAt.',
     output:
       'Current Task, attemptOrdinal, and scheduler-computed nextExecutionAt.',
     example: 'myagents task run <taskId> --json',
@@ -4891,11 +4993,11 @@ Related:
 
   'task/rerun': taskLeafHelp({
     usage: 'myagents task rerun <taskId> — Re-dispatch a terminal Task',
-    when: 'When blocked, stopped, done, or archived work should start again from Todo.',
+    when: 'When an eligible blocked, stopped, done or archived Task should run again.',
     effect:
-      'Writes the audited rerun transition and arms the same Task scheduler.',
+      'Re-enables the same Task. Keeps used runs and unchanged limits.',
     options:
-      '  <taskId>             Required Task id\n  --json               Authoritative post-mutation state',
+      TASK_EDIT_HELP,
     mutation:
       'May start AI asynchronously according to the Task schedule; attached-session Tasks cannot rerun.',
     output: 'Current Task, attemptOrdinal, and nextExecutionAt.',
@@ -4905,10 +5007,10 @@ Related:
   }),
 
   'task/stop': taskLeafHelp({
-    usage: 'myagents task stop <taskId> — Pause a Task',
+    usage: 'myagents task stop <taskId> [--if-waiting] — Pause a Task',
     when: 'When future ticks and any active execution must stop.',
     effect:
-      'Stops the scheduler/execution and preserves command Detector checkpoint state.',
+      'Stops scheduling and active execution. --if-waiting refuses to interrupt work. Check changed. Preserves checkpoint.',
     options:
       '  <taskId>             Required Task id\n  --json               Return the authoritative post-mutation state',
     mutation:
@@ -4916,12 +5018,12 @@ Related:
     output: 'Current stopped state and nextExecutionAt=null.',
     example: 'myagents task stop <taskId> --json',
     recovery:
-      'Use task start to resume or reset-checkpoint only when the managed cursor must be cleared.',
+      'Use task enable to resume or reset-checkpoint only when the managed cursor must be cleared.',
   }),
 
   'task/runs': taskLeafHelp({
     usage:
-      'myagents task runs <taskId> [--limit N] — Read recent AI execution history',
+      'myagents task runs <taskId> [--limit N] — Read recent execution attempts',
     when: 'To inspect settled AI outputs/errors after asynchronous admission.',
     effect:
       'Read-only compatibility projection over the existing Task run history.',
@@ -4929,7 +5031,7 @@ Related:
       '  <taskId>             Required Task id\n  --limit <n>           Positive row limit\n  --full                Do not truncate human output',
     mutation: 'None; never waits, retries, or starts AI.',
     output:
-      'Recent settled run rows; no new execution-receipt protocol is added.',
+      'admitted=true counts one AI run. false means no admission. Missing means unknown or legacy. decision shows how a request settled.',
     example: 'myagents task runs <taskId> --limit 5 --json',
     recovery:
       'Use task get for current executionState when no settled row exists yet.',
@@ -4988,14 +5090,14 @@ Related:
 
   'task/exit': taskLeafHelp({
     usage:
-      'myagents task exit --reason <text> — End the currently executing eligible Task',
-    when: 'Only from inside that Task run when aiCanExit is enabled and the recurring goal is genuinely finished.',
+      'myagents task exit --turn <turn> --reason <text> — Request completion of this Task',
+    when: 'Only from inside that Task run when aiCanExit is enabled and the goal is genuinely finished.',
     effect: 'Requests terminal settlement for the active Task-owned turn.',
-    options: '  --reason <text>      Concise completion reason',
+    options: 'Copy --turn from this reminder and give a concise --reason.',
     mutation:
       'Mutates only the active authorized Task run; rejected outside Task context.',
-    output: 'Accepted Task exit request.',
-    example: 'myagents task exit --reason "goal achieved" --json',
+    output: 'pending_settlement. Exit takes effect after this run succeeds.',
+    example: 'myagents task exit --turn <turn> --reason "goal achieved" --json',
     recovery:
       'Use ordinary error handling for transient failures; do not exit a Task that still serves user intent.',
   }),
@@ -5007,7 +5109,7 @@ Related:
     options:
       '  <taskId>             Required running or stopped ordinary Task id\n  --json               Machine-readable admission result',
     mutation:
-      'Starts AI asynchronously; schedule anchor and Detector checkpoint are unchanged.',
+      'An admitted run consumes budget and can finish an enabled plan. The schedule anchor and Detector checkpoint stay unchanged.',
     output:
       'Admission data including taskId and sessionId. It is not a terminal execution receipt.',
     example: 'myagents task run-now <taskId> --json',
@@ -5215,7 +5317,7 @@ Commands:
                                       Send text and/or local attachments; - reads stdin
   send-media --file <path> [--caption <text>]
                                       Compatibility alias for one attachment
-  wake [--text <text>]                Request a heartbeat in IM or a personal Agent's main chat
+  wake [--text <text>]                Request a heartbeat in IM or the Agent's main chat
   readme                              Full reference + when-to-use guidance
 
 Use 'myagents im channels' to discover channels; --notificationTarget selects off, current, a conversation, or a recent-private scope.
@@ -5424,6 +5526,7 @@ OPTIONS
   --workspacePath <abs>      Existing absolute directory to register (incompatible with --template)
   --template <templateId>    Initialize a new managed directory from a template (e.g. mino);
                              run 'myagents agent templates' to list available IDs
+  --templateSource <source>  Select builtin or user when template IDs overlap
   --runtime <runtime>        Optional initial runtime (builtin|dsh|claude-code|codex|antigravity)
   --providerId <id>          Optional initial provider for integrated runtimes
   --model <id>               Optional initial model
@@ -5435,8 +5538,9 @@ BEHAVIOR / SAFETY
   - Without --workspacePath, creates an empty directory at ~/.myagents/projects/<sanitized-name>
     (or copies --template into it). Fails closed with WORKSPACE_ALREADY_EXISTS if that path
     already exists; never silently appends '-2'.
-  - Newly created Agents always start with enabled=false (proactive Heartbeat/Memory paused),
-    even when initialized from --template mino. Does not start AI or open network access.
+  - The personal assistant starts disabled, including for --template mino.
+  - The built-in --template timo creates a Team AI workspace with its own main chat,
+    heartbeat and automatic memory maintenance. Open Team AI to manage it.
   - Registering an already-registered --workspacePath without config/name overrides is idempotent;
     passing config/name overrides for an already-registered workspace fails closed so existing
     settings are not overwritten (use 'myagents agent set <agentId> ...' instead).`,
@@ -5879,7 +5983,8 @@ A return already being delivered remains pending until its settlement.`,
 Read network protocol/capabilities and paginated device appVersion and identity
 metadata on demand. For each data.networks[] entry, use its connectionId
 with --network and its data.nextCursor with --cursor for the next device page.
-Check each network's data.complete and data.error before inferring absence.`,
+Check each network's data.complete and data.error before inferring absence.
+When disconnected, data.error.stage and data.error.code identify the last failed connection step. No identity reset is performed.`,
   'session/watch': `myagents session watch <sessionId> — Observe without assigning work
 
 WHEN TO CALL
@@ -6168,7 +6273,7 @@ async function verifyCronTaskOwnership(
   taskId: string,
 ): Promise<AdminResponse | null> {
   const workspacePath = defaultCronWorkspace();
-  const qs = `?workspacePath=${encodeURIComponent(workspacePath)}`;
+  const qs = qsFrom({ workspacePath });
   const resp = await managementApi(`/api/cron/list${qs}`);
   if (!resp.ok) {
     return mgmtError(resp, 'Failed to verify task ownership');
@@ -6188,6 +6293,7 @@ async function verifyCronTaskOwnership(
 }
 
 export async function handleCronList(payload: {
+  visibilityScope?: string;
   workspacePath?: string;
 }): Promise<AdminResponse> {
   // Default to current sidecar's workspace if caller didn't specify. Without
@@ -6195,7 +6301,7 @@ export async function handleCronList(payload: {
   // workspace on the system — see ownership-guard rationale above.
   const explicit = Boolean(payload.workspacePath);
   const workspacePath = payload.workspacePath ?? defaultCronWorkspace();
-  const qs = `?workspacePath=${encodeURIComponent(workspacePath)}`;
+  const qs = qsFrom({ workspacePath, visibilityScope: payload.visibilityScope });
   const resp = await managementApi(`/api/cron/list${qs}`);
   if (resp.ok) {
     const { scope, hint } = buildCronScope(workspacePath, explicit);
@@ -6269,7 +6375,7 @@ export async function handleTaskStop(payload: {
   taskId: string;
 }): Promise<AdminResponse> {
   const resp = await managementApi('/api/cron/stop', 'POST', payload);
-  return wrapMgmtResponse(resp);
+  return withTaskAgentReceipt(wrapMgmtResponse(resp), 'stop', { changed: resp.changed !== false, taskId: String(payload.taskId) });
 }
 
 export async function handleCronStart(payload: {
@@ -6284,7 +6390,7 @@ export async function handleTaskStart(payload: {
   taskId: string;
 }): Promise<AdminResponse> {
   const resp = await managementApi('/api/cron/run', 'POST', payload);
-  return wrapMgmtResponse(resp);
+  return withTaskAgentReceipt(wrapMgmtResponse(resp), 'start', { changed: resp.changed !== false, taskId: String(payload.taskId) });
 }
 
 /// PRD 0.2.5 R4 — fire one immediate execution without changing schedule.
@@ -6318,38 +6424,68 @@ export async function handleCronDelete(payload: {
   return wrapMgmtResponse(resp);
 }
 
+export type CheckBoundPermission = (
+  id: string,
+  requested?: string,
+  inherited?: { sessionId?: string; runtime?: RuntimeType },
+) => string | null | undefined;
+
+// Both CLI spellings must validate against the post-patch Session, even
+// when a permission-only edit omits the target. The store compares that
+// target again under Task control before applying the patch.
+async function validateTaskEdit(
+  id: string,
+  patch: Record<string, unknown>,
+  checkBoundPermission?: CheckBoundPermission,
+): Promise<AdminResponse | null> {
+  delete patch.permissionCheck;
+  if (!hasTaskRuntimeOverride(patch) && !patch.preselectedSessionId && patch.permissionMode === undefined) {
+    return validateTaskOverrides(patch, patch);
+  }
+  const current = await handleTaskGet({ id });
+  if (!current.success) return current;
+  if (!current.data || typeof current.data !== 'object' || Array.isArray(current.data)) {
+    return { success: false, error: `Task '` + id + `' returned invalid persisted data.` };
+  }
+  const row = current.data as Record<string, unknown>;
+  const previous = {
+    previousMode: row.permissionMode ?? null,
+    previousSessionId: row.preselectedSessionId ?? null,
+    previousRuntime: row.runtime ?? null,
+  };
+  const merged = mergeTaskRuntimeValidationPayload(row, patch);
+  if (merged.runMode === 'single-session' && typeof merged.preselectedSessionId === 'string'
+      && merged.preselectedSessionId) {
+    if (patch.preselectedSessionId || patch.permissionMode !== undefined) {
+      // Selecting the same Session again must not reset a narrower Task ceiling.
+      const requested = patch.permissionMode ?? previous.previousMode;
+      if (requested != null && (typeof requested !== 'string' || !requested.trim())) {
+        return { success: false, code: 'TASK_PERMISSION_INVALID', error: 'Use a valid --permissionMode.' };
+      }
+      const mode = patch.permissionMode == null && typeof requested === 'string'
+        ? checkBoundPermission?.(merged.preselectedSessionId, requested, {
+            sessionId: row.preselectedSessionId as string | undefined,
+            runtime: row.runtime as RuntimeType | undefined,
+          })
+        : checkBoundPermission?.(merged.preselectedSessionId, requested ?? undefined);
+      if (!mode) return { success: false, code: 'TASK_PERMISSION_INVALID',
+        error: 'Cannot verify the previous, current or target permission. Specify an allowed --permissionMode for the target.' };
+      patch.permissionMode = mode;
+      patch.permissionCheck = { sessionId: merged.preselectedSessionId, ...previous };
+    }
+    return validateTaskOverrides({ ...merged, permissionMode: undefined }, patch);
+  }
+  if (patch.permissionMode !== undefined) patch.permissionCheck = { sessionId: null, ...previous };
+  return validateTaskOverrides(merged, patch);
+}
+
 export async function handleCronUpdate(payload: {
   taskId: string;
   patch: Record<string, unknown>;
-}): Promise<AdminResponse> {
+}, checkBoundPermission?: CheckBoundPermission): Promise<AdminResponse> {
   const reject = await verifyCronTaskOwnership(payload.taskId);
   if (reject) return reject;
-  let validationPayload: Record<string, unknown> = {
-    workspacePath: defaultCronWorkspace(),
-    ...payload.patch,
-  };
-  if (hasTaskRuntimeOverride(payload.patch)) {
-    const current = await handleTaskGet({ id: payload.taskId });
-    if (!current.success) return current;
-    if (
-      !current.data ||
-      typeof current.data !== 'object' ||
-      Array.isArray(current.data)
-    ) {
-      return {
-        success: false,
-        error: `Task '${payload.taskId}' returned invalid persisted data.`,
-      };
-    }
-    // Runtime updates are patches. Validate against the persisted complete
-    // identity so changing runtimeConfig/model alone cannot inherit an
-    // unrelated current-Agent default.
-    validationPayload = mergeTaskRuntimeValidationPayload(
-      current.data as Record<string, unknown>,
-      payload.patch,
-    );
-  }
-  const validationError = await validateTaskOverrides(validationPayload, payload.patch);
+  const validationError = await validateTaskEdit(payload.taskId, payload.patch, checkBoundPermission);
   if (validationError) return validationError;
   const resp = await managementApi('/api/cron/update', 'POST', payload);
   if (resp.ok) {
@@ -6391,11 +6527,12 @@ export async function handleTaskRuns(payload: {
 }
 
 export async function handleCronStatus(payload: {
+  visibilityScope?: string;
   workspacePath?: string;
 }): Promise<AdminResponse> {
   const explicit = Boolean(payload.workspacePath);
   const workspacePath = payload.workspacePath ?? defaultCronWorkspace();
-  const qs = `?workspacePath=${encodeURIComponent(workspacePath)}`;
+  const qs = qsFrom({ workspacePath, visibilityScope: payload.visibilityScope });
   const resp = await managementApi(`/api/cron/status${qs}`);
   const wrapped = wrapMgmtResponse(resp);
   // Same workspace-scoping as `cron list` → same "0 ≠ none anywhere" misread
@@ -6665,7 +6802,7 @@ function compactTaskForAgent(
   };
 }
 
-type TaskAgentReceiptOperation = 'create' | 'get' | 'run' | 'rerun';
+type TaskAgentReceiptOperation = 'wake' | 'enable' | 'reschedule' | 'exit' | 'create' | 'get' | 'run' | 'rerun' | 'update' | 'stop' | 'start';
 
 function taskStatusMeaning(
   status: string | null,
@@ -6681,7 +6818,7 @@ function taskStatusMeaning(
     case 'verifying':
       return 'The Task is settling or verifying an execution. Do not dispatch a duplicate run.';
     case 'stopped':
-      return 'The Task scheduler is paused. Use task start to resume it.';
+      return 'The Task scheduler is paused. Use task enable to resume it.';
     case 'blocked':
       return 'The Task stopped after a failure or blocker. Inspect it, resolve the cause, then use task rerun.';
     case 'done':
@@ -6747,7 +6884,7 @@ function withTaskAgentReceipt(
       : typeof task.nextExecutionAt === 'number'
         ? task.nextExecutionAt
         : null;
-  const changed =
+  const changed = data.replayed === true ? false :
     typeof data.changed === 'boolean' ? data.changed : options.changed;
   const boundSession =
     task.runMode === 'single-session' ||
@@ -6764,6 +6901,12 @@ function withTaskAgentReceipt(
         operation,
         taskId,
         status,
+        ...taskPlanSummary({ ...task, status, nextExecutionAt, executionState, admission: task.admission ?? data.admission }, process.env.MYAGENTS_SESSION_ID),
+        outcome: operation === 'reschedule' || operation === 'exit' ? 'pending_settlement' : data.startupError ? 'enable_failed' : status === 'todo' ? 'saved' : status === 'running' ? 'enabled' : status,
+        replayed: data.replayed === true,
+        originalTargetAt: (task.automation as { creation?: { targetAt?: number } } | undefined)?.creation?.targetAt,
+        recoveryCommand: data.startupError ? `myagents task get ${taskId} --json` : undefined,
+        enableCommand: status === 'todo' ? `myagents task enable ${taskId} --json` : undefined,
         statusMeaning: taskStatusMeaning(status, executionState),
         changed,
         nextExecutionAt,
@@ -6787,6 +6930,10 @@ function withTaskAgentReceipt(
 }
 
 export async function handleTaskList(payload: {
+  session?: string;
+  active?: boolean;
+  callerSession?: string;
+  visibilityScope?: string;
   workspaceId?: string;
   workspacePath?: string;
   status?: string;
@@ -6801,6 +6948,7 @@ export async function handleTaskList(payload: {
     query,
     limit,
     workspacePath: _workspacePath,
+    session, active, visibilityScope, callerSession,
     ...filters
   } = resolved.payload;
   if (
@@ -6828,11 +6976,15 @@ export async function handleTaskList(payload: {
             .some((value) => value.includes(needle));
         })
       : tasks;
-    const limited =
-      limit === undefined ? matched : matched.slice(0, Number(limit));
+    const visible = matched.filter(t => (!session || (t.runMode === 'single-session' && t.preselectedSessionId === session))
+      && (!active || t.status === 'running')
+      && (!visibilityScope || (visibilityScope === 'personal' && !(typeof t.historyScope === 'string' && /^(team|peer):/.test(t.historyScope))) || visibilityScope === t.historyScope));
+    if (session || active) visible.sort((a, b) => Number(a.nextExecutionAt ?? Infinity) - Number(b.nextExecutionAt ?? Infinity));
+    const limited = limit === undefined ? visible : visible.slice(0, Number(limit));
     return {
       success: true,
-      data: limited.map(compactTaskForAgent),
+      truncated: limited.length < visible.length,
+      data: limited.map(t => ({ ...compactTaskForAgent(t), ...taskPlanSummary(t, String(callerSession ?? '')) })),
       scope: {
         workspacePath: String(resolved.payload.workspacePath),
         source:
@@ -6851,11 +7003,18 @@ export async function handleTaskNotification(payload: Record<string, unknown>): 
 }
 
 export async function handleTaskGet(payload: {
-  id: string;
+  id?: string; idempotencyKey?: string; principal?: unknown; visibilityScope?: string;
 }): Promise<AdminResponse> {
-  const resp = await managementApi(
-    `/api/task/get${qsFrom({ id: payload.id })}`,
-  );
+  let keyDigest: string | undefined;
+  if (payload.idempotencyKey !== undefined) {
+    const resolved = resolveTaskWorkspace(payload);
+    if ('response' in resolved) return resolved.response;
+    keyDigest = taskKey(resolved.payload.workspaceId, payload.principal, payload.idempotencyKey);
+  }
+  // A creation key only identifies the task. Its visibility is checked by
+  // the host after lookup, before loading documents or execution state.
+  const visibilityScope = keyDigest ? payload.visibilityScope : undefined;
+  const resp = await managementApi(`/api/task/get${qsFrom({ id: payload.id, keyDigest, visibilityScope })}`);
   if (resp.ok) {
     return withTaskAgentReceipt(
       { success: true, data: (resp as Record<string, unknown>).task },
@@ -6913,6 +7072,7 @@ export async function handleTaskComment(payload: {
 
 export async function handleTaskCreateDirect(
   payload: Record<string, unknown>,
+  action: 'wake' | 'create' | 'create-direct' = 'create-direct',
 ): Promise<AdminResponse> {
   const resolved = resolveTaskWorkspace(payload);
   if ('response' in resolved) {
@@ -6926,18 +7086,36 @@ export async function handleTaskCreateDirect(
     ...resolved.payload,
     ...normalizedTaskCliCaller(resolved.payload as TaskCliCaller),
   };
-  const validationError = await validateTaskOverrides(request);
+  // A fixed target has already had its mode checked against its own runtime.
+  const validationError = await validateTaskOverrides(action !== 'create-direct' && request.runMode === 'single-session'
+    ? { ...request, permissionMode: undefined } : request);
   if (validationError) return validationError;
 
   const overridden = computeOverriddenFields(request);
-  const resp = await managementApi('/api/task/create-direct', 'POST', request);
+  let plan;
+  try { plan = prepareTaskPlan(request, action); }
+  catch (error) { return { success: false, code: 'TASK_PLAN_INVALID', error: String(error) }; }
+  const resp = await managementApi('/api/task/create-direct', 'POST', plan);
+  if (resp.ok && resp.dryRun) {
+    const preview = resp.preview as Record<string, unknown>;
+    return { success: true, dryRun: true, preview: { ...preview, ...taskPlanSummary(preview, process.env.MYAGENTS_SESSION_ID) } };
+  }
   const wrapped = wrapMgmtResponse(resp);
-  const enriched = enrichTaskCreateResponse(wrapped, request, overridden);
-  if (enriched.success) {
+  const enriched = enrichTaskCreateResponse(wrapped, request, overridden, { wake: action === 'wake' });
+  if (resp.startupError) return { ...enriched, success: false, code: 'ENABLE_FAILED', error: String(resp.startupError) };
+  if (enriched.success && !resp.replayed) {
+    const taskRecord = (
+      (enriched.data as { task?: Record<string, unknown> } | undefined)?.task
+      ?? (plan as Record<string, unknown>)
+    );
+    const trigger = taskRecord.trigger as { detector?: { type?: string } } | undefined;
     trackServer('task_create', {
       source: taskCliAnalyticsSource(request as TaskCliCaller),
       origin: 'manual',
       has_workspace: true,
+      execution_mode: typeof taskRecord.executionMode === 'string' ? taskRecord.executionMode : 'once',
+      detector_type: trigger?.detector?.type === 'command' ? 'command' : 'always',
+      run_mode: typeof taskRecord.runMode === 'string' ? taskRecord.runMode : 'single-session',
     });
   }
   return enriched;
@@ -6966,12 +7144,20 @@ export async function handleTaskCreateAttached(
     attached: true,
   });
   if (enriched.success) {
+    const taskRecord = (
+      (enriched.data as { task?: Record<string, unknown> } | undefined)?.task
+      ?? payload
+    );
+    const trigger = taskRecord.trigger as { detector?: { type?: string } } | undefined;
     trackServer('task_create', {
       source: cliSource(),
       origin: 'space_issue_attached',
       has_workspace:
         typeof payload.workspacePath === 'string' &&
         payload.workspacePath.length > 0,
+      execution_mode: typeof taskRecord.executionMode === 'string' ? taskRecord.executionMode : 'once',
+      detector_type: trigger?.detector?.type === 'command' ? 'command' : 'always',
+      run_mode: typeof taskRecord.runMode === 'string' ? taskRecord.runMode : 'single-session',
     });
   }
   return enriched;
@@ -6979,21 +7165,29 @@ export async function handleTaskCreateAttached(
 
 export async function handleTaskRun(payload: {
   id: string;
+  enable?: boolean;
 }): Promise<AdminResponse> {
   const resp = await managementApi('/api/task/run', 'POST', payload);
-  const wrapped = withTaskAgentReceipt(wrapMgmtResponse(resp), 'run', {
+  const wrapped = withTaskAgentReceipt(wrapMgmtResponse(resp), payload.enable ? 'enable' : 'run', {
     changed: resp.changed !== false,
     taskId: payload.id,
   });
   if (wrapped.success) {
-    const { attemptOrdinal, changed } = wrapped.data as {
+    const { attemptOrdinal, changed, task } = wrapped.data as {
       attemptOrdinal?: number;
       changed?: boolean;
+      task?: {
+        executionMode?: string;
+        trigger?: { detector?: { type?: string } };
+      };
     };
     if (changed !== false && typeof attemptOrdinal === 'number') {
       trackServer('task_run', {
         source: taskCliAnalyticsSource(payload as TaskCliCaller),
         run_count: attemptOrdinal,
+        execution_mode: typeof task?.executionMode === 'string' ? task.executionMode : 'once',
+        detector_type: task?.trigger?.detector?.type === 'command' ? 'command' : 'always',
+        trigger_cause: 'manual',
       });
     }
   }
@@ -7001,19 +7195,29 @@ export async function handleTaskRun(payload: {
 }
 
 export async function handleTaskRerun(payload: {
-  id: string;
+  id: string; patch?: Record<string, unknown>;
 }): Promise<AdminResponse> {
+  if (payload.patch) payload = { ...payload, patch: prepareTaskPlan(payload.patch, 'update') };
   const resp = await managementApi('/api/task/rerun', 'POST', payload);
   const wrapped = withTaskAgentReceipt(wrapMgmtResponse(resp), 'rerun', {
     changed: true,
     taskId: payload.id,
   });
   if (wrapped.success) {
-    const { attemptOrdinal } = wrapped.data as { attemptOrdinal?: number };
+    const { attemptOrdinal, task } = wrapped.data as {
+      attemptOrdinal?: number;
+      task?: {
+        executionMode?: string;
+        trigger?: { detector?: { type?: string } };
+      };
+    };
     if (typeof attemptOrdinal === 'number') {
       trackServer('task_run', {
         source: taskCliAnalyticsSource(payload as TaskCliCaller),
         run_count: attemptOrdinal,
+        execution_mode: typeof task?.executionMode === 'string' ? task.executionMode : 'once',
+        detector_type: task?.trigger?.detector?.type === 'command' ? 'command' : 'always',
+        trigger_cause: 'rerun',
       });
     }
   }
@@ -7108,7 +7312,7 @@ function enrichTaskCreateResponse(
   response: AdminResponse,
   payload: Record<string, unknown>,
   requestedOverrides: string[],
-  options: { attached?: boolean } = {},
+  options: { attached?: boolean; wake?: boolean } = {},
 ): AdminResponse {
   if (!response.success) return response;
   const existing = (response.data ?? {}) as Record<string, unknown>;
@@ -7158,30 +7362,29 @@ function enrichTaskCreateResponse(
       'permissionMode',
     ].filter((f) => !fieldsWithValue.includes(f)),
   };
-  if (taskId) {
-    enriched.nextSteps = options.attached
-      ? {
-          inspect: `myagents task get ${taskId}`,
-          complete: `myagents task update-status ${taskId} done --message "<summary>"`,
-        }
-      : {
-          dispatch: `myagents task run ${taskId}`,
-          inspect: `myagents task get ${taskId}`,
-        };
+  if (taskId && options.attached) {
+    enriched.nextSteps = {
+      inspect: `myagents task get ` + taskId,
+      complete: `myagents task update-status ` + taskId + ' done --message "<summary>"',
+    };
   }
-  return withTaskAgentReceipt({ ...response, data: enriched }, 'create', {
+  if (taskId && !options.attached) {
+    enriched.nextSteps = {
+      inspect: 'myagents task get ' + taskId + ' --json',
+      ...(persistedTask.status === 'todo' && !existing.replayed && !existing.startupError
+        ? { dispatch: 'myagents task enable ' + taskId + ' --json' } : {}),
+    };
+  }
+  return withTaskAgentReceipt({ ...response, data: enriched }, options.wake ? 'wake' : 'create', {
     changed: true,
     taskId,
   });
 }
 
 /**
- * Patch a Task's fields after creation. Rust handler reuses `TaskStore::update`,
- * which is rejected on Running/Verifying tasks and projects schedule /
- * notification / override changes back to the linked CronTask. The CLI accepts
- * the same flag set as `task create-direct`, and the same override validator
- * runs first so a bad `--runtime` / `--model` / `--permissionMode` is caught
- * before serde would silently drop it.
+ * Validate edits against the existing Task. A verified in-app conversation
+ * can change only time and budget on an enabled, idle plan. Rust checks the
+ * patch scope and live execution again under the Task control lock.
  *
  * The payload's `id` field is required by Rust (`TaskUpdateInput.id`); CLI
  * promotes the positional `taskId` into `id` so callers don't have to know
@@ -7189,33 +7392,15 @@ function enrichTaskCreateResponse(
  */
 export async function handleTaskUpdate(
   payload: Record<string, unknown>,
+  checkBoundPermission?: CheckBoundPermission,
 ): Promise<AdminResponse> {
   if (typeof payload.id !== 'string' || payload.id.length === 0) {
     return { success: false, error: 'task id is required' };
   }
-  let validationPayload = payload;
-  if (hasTaskRuntimeOverride(payload)) {
-    const current = await handleTaskGet({ id: payload.id });
-    if (!current.success) return current;
-    if (
-      !current.data ||
-      typeof current.data !== 'object' ||
-      Array.isArray(current.data)
-    ) {
-      return {
-        success: false,
-        error: `Task '${payload.id}' returned invalid persisted data.`,
-      };
-    }
-    validationPayload = mergeTaskRuntimeValidationPayload(
-      current.data as Record<string, unknown>,
-      payload,
-    );
-  }
-  const validationError = await validateTaskOverrides(validationPayload, payload);
+  const validationError = await validateTaskEdit(payload.id, payload, checkBoundPermission);
   if (validationError) return validationError;
-  const resp = await managementApi('/api/task/update', 'POST', payload);
-  return wrapMgmtResponse(resp);
+  const resp = await managementApi('/api/task/update', 'POST', prepareTaskPlan(payload, 'update'));
+  return withTaskAgentReceipt(wrapMgmtResponse(resp), 'update', { changed: resp.changed !== false, taskId: String(payload.id) });
 }
 
 export async function handleTaskUpdateStatus(
@@ -7403,33 +7588,20 @@ export async function handleRecordDelete(payload: { id: string }): Promise<Admin
 // need a durable local Task/session link use MYAGENTS_SESSION_ID explicitly.
 // ---------------------------------------------------------------------------
 
-export function handleCronExit(payload: { reason?: string }): AdminResponse {
-  const ctx = getCronTaskContext();
-  if (!ctx.taskId) {
-    return {
-      success: false,
-      error:
-        'No active scheduled Task in this session. This command only works inside a scheduled Task run.',
-    };
+export async function handleTaskTurnAction(payload: Record<string, unknown>, operation: 'exit' | 'reschedule'): Promise<AdminResponse> {
+  const engine = getSessionEngine();
+  const turn = engine.getCurrentTurnIdentity();
+  const sessionId = engine.getCurrentSessionContext().sessionId;
+  if (!sessionId || !turn || turn.owner.kind !== 'task' || !payload.turn ||
+      turn.queueId !== payload.turn || engine.getExecutionTurnId() !== payload.turn) {
+    return { success: false, code: 'TASK_TURN_INVALID', error: 'Use the command in this scheduled turn’s reminder.' };
   }
-  if (!ctx.canExit) {
-    return {
-      success: false,
-      error:
-        'This Task has "Allow AI to exit" disabled — only the user can stop it from the UI.',
-    };
-  }
-  const reason = payload.reason?.trim() || 'AI requested task exit';
-  const request = markCronTaskExitRequested(reason) ?? {
-    taskId: ctx.taskId,
-    reason,
-    timestamp: new Date().toISOString(),
-  };
-  return {
-    success: true,
-    data: { taskId: request.taskId, reason: request.reason },
-    hint: `${CRON_TASK_EXIT_TEXT}. Reason: ${request.reason}`,
-  };
+  const action = operation === 'exit' ? { exitReason: payload.reason || 'Goal complete' }
+    : { dispatchAt: payload.dispatchAt, afterMinutes: payload.afterMinutes, progress: payload.progress };
+  const resp = await managementApi('/api/task/turn/authorize', 'POST', {
+    sessionId, taskId: turn.owner.id, queueId: turn.queueId, action,
+  });
+  return withTaskAgentReceipt(wrapMgmtResponse(resp), operation, { changed: resp.changed === true, taskId: turn.owner.id });
 }
 
 /**
@@ -7443,11 +7615,20 @@ export async function handleImWake(payload: {
   text?: string;
 }): Promise<AdminResponse> {
   let botId = getImMediaContext()?.botId;
+  let sidecarId: string | undefined;
   if (!botId && process.env.MYAGENTS_SIDECAR_ID) {
     try {
       const { readChannelScope } = await import('./tools/channel-messaging');
       const scope = await readChannelScope();
       if (scope?.isPrimarySession === true && typeof scope.primaryAgentId === 'string') {
+        if (scope.isTeamPrimary) {
+          const engine = getSessionEngine();
+          if (engine.getHistoryOrigin() || engine.getCurrentTurnIdentity() ||
+              engine.getHistoryRestrictions().length || !engine.getExecutionTurnId()) {
+            return { success: false, error: 'Team AI wake requires a direct main chat turn.' };
+          }
+          sidecarId = process.env.MYAGENTS_SIDECAR_ID;
+        }
         botId = scope.primaryAgentId;
       }
     } catch (error) {
@@ -7455,10 +7636,11 @@ export async function handleImWake(payload: {
     }
   }
   if (!botId) {
-    return { success: false, error: 'Heartbeat wake requires an IM conversation or a personal Agent primary session.' };
+    return { success: false, error: 'Heartbeat wake requires an IM conversation or a current primary session.' };
   }
   const resp = await managementApi('/api/im/wake', 'POST', {
     botId,
+    ...(sidecarId ? { sidecarId } : {}),
     text: payload.text || undefined,
   });
   if (resp.ok) {
@@ -7510,7 +7692,9 @@ export async function handleImChannels(): Promise<AdminResponse> {
 
 export async function handleImSendMessage(payload: unknown): Promise<AdminResponse> {
   const { sendChannelMessage } = await import('./tools/channel-messaging');
-  const result = await sendChannelMessage(payload, getAgentState().agentDir);
+  const turn = getSessionEngine().getCurrentTurnIdentity();
+  const result = await sendChannelMessage(payload, getAgentState().agentDir,
+    turn?.owner.kind === 'task' ? { taskId: turn.owner.id, queueId: turn.queueId } : undefined);
   return { success: result.status === 'sent' || result.status === 'accepted', data: result, ...(result.error ? { error: result.error } : {}) };
 }
 
@@ -7541,20 +7725,40 @@ PRODUCT MODEL
   Use the required system skill 'myagents-task-automation' for the complete
   Agent workflow. It routes command Detector authoring to its protocol reference.
 
+SESSION AND FOLLOW-UP
+  Prefer an existing reply or session watch. If the work needs a later check here:
+    ${TASK_WAKE_EXAMPLE}
+  The next turn reads task.md again. Check new instructions before acting.
+  A single check stays single. For ongoing work set a finite --for or --max-executions
+  upfront. Use the exact task reschedule or myagents task exit command in this
+  turn’s reminder only. pending_settlement means requested. Success commits it.
+  Never extend a depleted budget by creating another Task.
+  For a condition, use --every with --trigger-file, --for and --max-executions 1.
+  Independent work uses a fresh session. --session current or ID fixes a session.
+  Preview a recurring plan with a local action file:
+    myagents task create --every 30m --prompt-file report.md --for 8h --enable --dry-run --json
+  Remove --dry-run to enable it. Remove both --dry-run and --enable to save only.
+  Legacy spelling: --runMode single-session --preselectedSessionId current.
+
 CANONICAL COMMANDS
+  create <time> --prompt TEXT       Save a plan. Add --enable to start, --dry-run to preview.
+  list --session current --active   Check existing work here before creating another
+  enable ID                         Enable or resume according to plan
+  update ID --after 30m             Move a waiting plan in the app
+  stop ID --if-waiting              Cancel an unnecessary follow-up before AI starts
   create-direct ...                 Create ordinary or scheduled Task
   get <taskId> --json               Read authoritative config and runtime health
-  run <taskId>                      Enable a newly-created Todo Task
-  start <taskId>                    Resume schedule; read returned nextExecutionAt
+  run <taskId>                      Legacy alias for first enable on Todo
+  start <taskId>                    Legacy resume command for Stopped
   stop <taskId>                     Pause schedule and stop active execution
-  runs <taskId> [--limit N]         Read recent AI execution history
-  run-now <taskId>                  Bypass Detector; does not change schedule/checkpoint
+  runs <taskId> [--limit N]         Read attempts. admitted confirms AI usage. decision shows each settled request.
+  run-now <taskId>                  Bypass Detector. Uses AI budget and preserves the schedule anchor and checkpoint.
   check-now <taskId>                Real Detector check; commits state and may activate AI
   trigger validate/test ...         Validate without committing MyAgents state
   reset-checkpoint <taskId>         Clear only platform-managed Detector checkpoint
   rerun <taskId>                    Re-dispatch a terminal Task
-  exit --reason <text>              End the current eligible scheduled Task from inside it
-  delete <taskId>                   Ask the user in conversation before executing
+  exit --turn TURN --reason TEXT    Request exit when explicitly allowed
+  delete <taskId>                   Requires explicit deletion authorization
 
 DETECTOR OUTCOMES
   quiet          No Activation Event was emitted; checkpoint may still advance.
@@ -7563,32 +7767,18 @@ DETECTOR OUTCOMES
                  again. The checkpoint can still advance after reset-checkpoint.
   error          Detector failed; inspect task get/check-now for the cause.
 
-SCHEDULE CREATION
-  --executionMode scheduled --dispatchAt <ISO-with-offset>
-  --executionMode recurring --intervalMinutes <n>             (minimum 5)
-  --startAt <ISO-with-offset>                                 (optional first interval tick)
-  --executionMode recurring --cronExpression "0 9 * * *" \
-                            --cronTimezone Asia/Shanghai
-
-  Wall-clock Cron schedules use an IANA timezone. Absolute dispatch/deadline
-  inputs require ISO 8601 with an explicit offset or Z.
-
-END CONDITIONS
-  --deadline <ISO-with-offset>       Stop starting new AI turns after the instant
-  --maxExecutions <n>                Cap settled AI turns; quiet checks do not count
-  --aiCanExit true|false             Allow/disallow 'myagents task exit'
+SCHEDULE AND BUDGET
+  ${TASK_EDIT_HELP}
+  Legacy create-direct --intervalMinutes without --startAt checks as soon as enabled.
+  A scheduled one-shot Detector that returns quiet ends without AI.
 
 LIFECYCLE
-  create --json -> parse taskId -> get --json -> run --json.
-  'run' is initial Todo enablement; 'start' resumes Stopped; 'rerun' handles a
-  terminal Task. Running means scheduler enabled, not necessarily executing now.
-  create/get/run/rerun expose one stable data.receipt with statusMeaning,
-  changed, nextExecutionAt, executionState, and resultAccess. Repeating run for
-  an already-Running Task succeeds with changed=false and does not dispatch twice.
-  Results remain in the bound/execution Session and run history; ordinary
-  assistant output is never copied back to the creating Session or comments.
-  A new fixed-interval Task without startAt gets its first tick about 2 seconds
-  after run; Cron waits for the next wall-clock tick; scheduled waits for dispatchAt.
+  ${TASK_RESULT_HELP}
+  ${TASK_RECOVERY_HELP}
+  Save data.receipt.taskId. Results stay in execution history and the execution
+  session. Notification addresses and delivery decisions are separate. For wake,
+  default extra reports are limited to subscribed terminal events. A normal
+  periodic report retains its event policy.
 
 SAFETY
   Never use system cron/crontab/at/launchctl/schtasks for a MyAgents Task.
@@ -7644,8 +7834,8 @@ COMMANDS
   start <taskId>                  Enable scheduled task (resume from stopped).
                                   Does not bypass schedule/Detector; an overdue
                                   interval anchor may make the next tick near now.
-  run-now <taskId>                Fire one execution immediately without
-                                  changing the task's schedule or status.
+  run-now <taskId>                Request one AI run without moving the schedule anchor.
+                                  It counts toward the limit and can finish an enabled plan.
   stop <taskId>                   Pause a running task
   remove <taskId>                 Delete a task
   update <taskId> OPTIONS         Change name / prompt / schedule
@@ -7736,8 +7926,9 @@ EXAMPLES
 EXIT FROM INSIDE A TASK
   If you are currently running as a scheduled Task AND the task creator enabled
   "Allow AI to exit", call:
-    myagents task exit --reason "goal achieved"
-  to mark the task complete and stop future executions.
+    myagents task exit --turn <turn> --reason "goal achieved"
+  Copy --turn from this run’s reminder. Completion takes effect only after
+  the run succeeds. Check task get for the settled decision.
 
 DO NOT
   Use system cron / crontab / at / launchctl — they can't see MyAgents state.
@@ -7795,7 +7986,8 @@ Other commands:
   send-media --file <path> [--caption <text>]
       Published compatibility alias for one attachment to the default target.
   wake [--text <text>]
-      Request a heartbeat for the bound channel or the personal Agent's main chat.
+      Request a heartbeat for the bound channel or the Agent's main chat.
+      Team AI accepts wake only from the current main chat, with heartbeat enabled.
   channels
       Session: scoped Agent connections and exact default target.
       App administration: configured channels for notification settings.
@@ -8072,11 +8264,20 @@ export async function handleSpaceAttachmentInspect(
 }
 
 export function handleReadme(payload: {
+  external?: boolean;
   topic?: string;
   modules?: string[];
 }): AdminResponse {
   const topic = (payload.topic ?? '').toLowerCase();
   if (topic === 'task') {
+    if (payload.external) return { success: true, data: { text: [
+      'Use myagents task create with --workspaceId ID or --workspacePath DIR and --prompt TEXT or --prompt-file PATH.',
+      'Save a Todo by default, add --enable to start or --dry-run to preview. Use --session new or an authorized explicit ID.',
+      TASK_EDIT_HELP, TASK_RESULT_HELP,
+      'Recovery: myagents task get --workspaceId ID --idempotency-key KEY --json. Reuse the original key and arguments.',
+      'task enable follows the plan. run-now skips the detector. check-now commits the check and may start AI.',
+      'Use task list with a workspace selector and --active to find enabled plans. stop --if-waiting protects running work.',
+    ].join('\n') } };
     return { success: true, data: { text: README_TASK_AUTOMATION } };
   }
   if (topic === 'cron') {
@@ -9088,6 +9289,7 @@ export async function handleAgentShow(payload: {
     };
   }
   const { agent, project, workspacePath } = identity;
+  const teamMemory = project?.purpose === 'team-ai' ? teamMemorySettings(agent) : undefined;
   const projectPluginIds = identity.association === 'project-linked' ? project?.enabledPluginIds : undefined;
   const enabledPluginIds = agent.enabledPluginIds ?? projectPluginIds;
 
@@ -9132,6 +9334,18 @@ export async function handleAgentShow(payload: {
       agentId: agent.id,
       name: agent.name,
       enabled: agent.enabled,
+      // Keep the personal switch compatible. Team settings describe configured
+      // intent, including while archival suspends scheduled work.
+      ...(teamMemory ? {
+        purpose: project?.purpose,
+        teamSettings: {
+          heartbeat: agent.teamHeartbeatIndependent === true
+            ? agent.heartbeat?.enabled ?? DEFAULT_HEARTBEAT_CONFIG.enabled
+            : heartbeatOnTeamEntry(agent).enabled === true,
+          memoryAutoUpdate: teamMemory.memoryAutoUpdate.enabled,
+          memoryEvolution: teamMemory.memoryEvolution.enabled,
+        },
+      } : {}),
       projectId: project?.id ?? null,
       workspacePath,
       archived: project ? isProjectArchived(project) : false,
@@ -9933,13 +10147,11 @@ async function mutateMcpForCurrentProject(serverId: string, enabled: boolean): P
       if (!project || !workspacePathsEqual(project.path, workspacePath)) {
         return { ok: false, response: { success: false, error: 'Workspace ownership changed; retry the MCP command' } };
       }
-      const selection = new Set(current.mcpEnabledServers ?? []);
+      const selection = applyBuiltinBrowserExecutionToolToggle(current.mcpEnabledServers ?? [], serverId, enabled, true);
       if (enabled && !getAllMcpServers(config).some(server => server.id === serverId)) {
         return { ok: false, response: { success: false, error: `MCP server '${serverId}' is no longer available` } };
       }
-      if (enabled) selection.add(serverId);
-      else selection.delete(serverId);
-      return agentMcpSelectionIntent(current, config, [...selection]);
+      return agentMcpSelectionIntent(current, config, selection);
     }, enabled ? 'mcp-enable' : 'mcp-disable');
     return response.success ? { status: 'updated', workspacePath }
       : { status: 'failed', workspacePath, error: response.error ?? 'Agent MCP configuration failed' };
@@ -9956,9 +10168,7 @@ async function mutateMcpForCurrentProject(serverId: string, enabled: boolean): P
         .filter(({ project }) => workspacePathsEqual(project.path, workspacePath));
       if (matches.length !== 1) return projects;
       const { project, index } = matches[0];
-      const selection = new Set(project.mcpEnabledServers ?? []);
-      if (enabled) selection.add(serverId);
-      else selection.delete(serverId);
+      const selection = applyBuiltinBrowserExecutionToolToggle(project.mcpEnabledServers ?? [], serverId, enabled, true);
       const next = [...projects];
       next[index] = { ...project, mcpEnabledServers: [...selection] };
       result = { status: 'updated', workspacePath };
@@ -10015,10 +10225,19 @@ type AgentConfigIntentResolution =
   | { ok: false; response: AdminResponse };
 
 function agentMcpSelectionIntent(agent: AgentConfigSlim, config: AdminAppConfig, selection: readonly string[]): AgentConfigIntentResolution {
+  if (introducesBrowserSelectionConflict(agent.mcpEnabledServers, selection)) {
+    return { ok: false, response: { success: false, error: 'Select either playwright or myagents-browser for this Agent.' } };
+  }
   const ids = [...new Set(selection)];
   const catalogue = getAllMcpServers(config);
   const globalEnabled = new Set(getEnabledMcpServerIds(config));
-  const servers = catalogue.filter(server => ids.includes(server.id) && globalEnabled.has(server.id));
+  const unavailable = ids.find(id => isReservedBuiltinBrowserMcpId(id)
+    && !agent.mcpEnabledServers?.includes(id) && !globalEnabled.has(id));
+  if (unavailable) {
+    return { ok: false, response: { success: false, error: `Enable ${unavailable} globally in Skills & Tools before selecting it for this Agent.` } };
+  }
+  const active = projectBrowserSelection(ids);
+  const servers = catalogue.filter(server => active.includes(server.id) && globalEnabled.has(server.id));
   const mcpServersJson = servers.length ? JSON.stringify(servers) : undefined;
   return {
     ok: true,

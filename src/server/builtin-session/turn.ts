@@ -1,3 +1,4 @@
+import { settleBrowserTurn } from '../browser-host/execution';
 import type { ImEventType } from '../utils/im-event-bus';
 import type {
   BuiltinTurnStartContext,
@@ -614,6 +615,7 @@ export function recordCurrentTurnCompletionTerminal(params: {
     origin: item.activityFacts?.origin ?? currentTurnAnalyticsOrigin ?? UNKNOWN_SESSION_ORIGIN,
     status: params.status,
   };
+  settleBrowserTurn(lastSessionCompletionTerminal);
   return lastSessionCompletionTerminal;
 }
 

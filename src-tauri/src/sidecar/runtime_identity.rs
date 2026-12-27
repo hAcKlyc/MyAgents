@@ -433,42 +433,28 @@ fn workspace_paths_match(agent_path: &str, workspace_path: &std::path::Path) -> 
         == crate::cron_task::normalize_path(&workspace_path.to_string_lossy())
 }
 
-/// Look up the `runtime` field from session metadata in ~/.myagents/sessions.json.
-/// Returns Some("builtin") for builtin/missing-runtime sessions that are found,
-/// and None only when no authoritative session metadata is available.
-///
-/// This is the authoritative source for EXISTING sessions — the session's own metadata
-/// records which runtime created it, regardless of the current agent config.
-/// Agent config (resolve_agent_runtime_identity_from_config) decides the default for NEW sessions
-/// using explicit preference or the root default; session metadata is stable once
-/// created so an existing runtime-A history is never reopened as
-/// runtime B under the same MyAgents session_id.
-#[allow(dead_code)]
-pub fn resolve_session_runtime_identity(session_id: &str) -> Option<String> {
-    resolve_session_runtime_identity_full(session_id).map(|identity| identity.runtime)
-}
-
-pub fn resolve_session_runtime_identity_full(session_id: &str) -> Option<RuntimeIdentity> {
-    let sessions_path = dirs::home_dir()?.join(".myagents").join("sessions.json");
-    let content = std::fs::read_to_string(&sessions_path).ok()?;
-    resolve_session_runtime_identity_full_from_json(session_id, &content)
+/// Only an absent row permits resolving a new Session from Agent defaults.
+/// An incompatible binding is still a published row. Storage errors propagate.
+pub fn resolve_session_runtime_identity_full(
+    session_id: &str,
+) -> Result<Option<RuntimeIdentity>, String> {
+    let root = crate::app_dirs::myagents_data_dir().ok_or("Home directory unavailable")?;
+    Ok(crate::session_index::one(&root, session_id)?
+        .as_ref()
+        .and_then(identity_from_session))
 }
 
 /// Session binding validation for workspace-scoped owners such as Tasks.
-/// `sessions.json` owns the persisted Session identity, including the
+/// the session index owns the persisted Session identity, including the
 /// workspace in which that Session was created; callers must not bind an
 /// existing Session to a Task executing in a different workspace.
 pub fn session_metadata_matches_workspace(session_id: &str, workspace_path: &str) -> bool {
-    let Some(sessions_path) = dirs::home_dir().map(|home| home.join(".myagents/sessions.json"))
-    else {
-        return false;
-    };
-    let Ok(content) = std::fs::read_to_string(sessions_path) else {
-        return false;
-    };
-    session_metadata_matches_workspace_from_json(session_id, workspace_path, &content)
+    crate::app_dirs::myagents_data_dir()
+        .and_then(|root| crate::session_index::one(&root, session_id).ok().flatten())
+        .is_some_and(|row| workspace_matches(&row, workspace_path))
 }
 
+#[cfg(test)]
 fn session_metadata_matches_workspace_from_json(
     session_id: &str,
     workspace_path: &str,
@@ -480,14 +466,14 @@ fn session_metadata_matches_workspace_from_json(
     sessions.as_array().is_some_and(|sessions| {
         sessions.iter().any(|session| {
             session.get("id").and_then(|value| value.as_str()) == Some(session_id)
-                && session
-                    .get("agentDir")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|agent_dir| {
-                        crate::cron_task::normalize_path(agent_dir)
-                            == crate::cron_task::normalize_path(workspace_path)
-                    })
+                && workspace_matches(session, workspace_path)
         })
+    })
+}
+
+fn workspace_matches(row: &serde_json::Value, workspace_path: &str) -> bool {
+    row["agentDir"].as_str().is_some_and(|dir| {
+        crate::cron_task::normalize_path(dir) == crate::cron_task::normalize_path(workspace_path)
     })
 }
 
@@ -573,6 +559,7 @@ pub(super) fn resolve_session_runtime_identity_from_json(
         .map(|identity| identity.runtime)
 }
 
+#[cfg(test)]
 pub(super) fn resolve_session_runtime_identity_full_from_json(
     session_id: &str,
     content: &str,
@@ -582,60 +569,89 @@ pub(super) fn resolve_session_runtime_identity_full_from_json(
 
     for session in sessions_arr {
         if session.get("id").and_then(|v| v.as_str()) == Some(session_id) {
-            if let Some(binding) = session.get("runtimeBinding") {
-                return Some(match runtime_identity_from_binding(binding) {
-                    Ok(identity) => admit_runtime_identity(identity),
-                    Err(error) => RuntimeIdentity::incompatible(error),
-                });
-            }
-            if let Some(compatibility) = session.get("runtimeBindingCompatibility") {
-                let code = compatibility
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("unknown");
-                return Some(RuntimeIdentity::incompatible(format!(
-                    "Session Runtime binding is quarantined: {code}"
-                )));
-            }
-            return Some(match runtime_identity_from_legacy_session(session) {
-                Ok(identity) => admit_runtime_identity(identity),
-                Err(error) => RuntimeIdentity::incompatible(error),
-            });
+            return identity_from_session(session);
         }
     }
     None
 }
 
-/// Lazy validation for tab restore (Issue #232 / PRD 0.2.25).
-///
-/// A persisted tab can read its Session history even if its recorded primary
-/// is gone. Filesystem execution is admitted separately at the turn boundary.
+fn identity_from_session(session: &serde_json::Value) -> Option<RuntimeIdentity> {
+    if let Some(binding) = session.get("runtimeBinding") {
+        return Some(match runtime_identity_from_binding(binding) {
+            Ok(identity) => admit_runtime_identity(identity),
+            Err(error) => RuntimeIdentity::incompatible(error),
+        });
+    }
+    if let Some(compatibility) = session.get("runtimeBindingCompatibility") {
+        let code = compatibility
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        return Some(RuntimeIdentity::incompatible(format!(
+            "Session Runtime binding is quarantined: {code}"
+        )));
+    }
+    return Some(match runtime_identity_from_legacy_session(session) {
+        Ok(identity) => admit_runtime_identity(identity),
+        Err(error) => RuntimeIdentity::incompatible(error),
+    });
+}
+
+/// Validate the saved layout against a single snapshot. A missing primary
+/// directory does not prevent reading history. IO errors are retryable.
 #[tauri::command]
-#[allow(non_snake_case)]
-pub fn cmd_can_restore_session(sessionId: String, agentDir: String) -> bool {
-    let Some(sessions_path) = dirs::home_dir().map(|h| h.join(".myagents").join("sessions.json"))
-    else {
-        return false;
-    };
-    let Ok(content) = std::fs::read_to_string(&sessions_path) else {
-        return false;
-    };
-    let Ok(sessions) = serde_json::from_str::<serde_json::Value>(strip_bom(&content)) else {
-        return false;
-    };
-    let Some(arr) = sessions.as_array() else {
-        return false;
-    };
-    // The session must exist AND belong to this workspace. Cross-checking
-    // agentDir prevents a corrupted/stale localStorage entry from restoring
-    // session A under workspace B (which would apply the wrong workspace / MCP /
-    // model config to an existing conversation).
-    arr.iter().any(|s| {
-        s.get("id").and_then(|v| v.as_str()) == Some(&sessionId)
-            && s.get("agentDir").and_then(|v| v.as_str()).is_some_and(|path| {
-                crate::cron_task::normalize_path(path) == crate::cron_task::normalize_path(&agentDir)
-            })
+pub async fn cmd_can_restore_sessions(targets: Vec<(String, String)>) -> Result<Vec<bool>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = crate::app_dirs::myagents_data_dir().ok_or("Home directory unavailable")?;
+        let ids = targets.iter().map(|(id, _)| id.clone()).collect();
+        let rows = crate::session_index::restore_paths(&root, &ids)?;
+        validate_restore_rows(&rows, &targets)
     })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+fn validate_restore_sessions(
+    content: &str,
+    targets: &[(String, String)],
+) -> Result<Vec<bool>, String> {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(strip_bom(content)).map_err(|e| e.to_string())?;
+    validate_restore_rows(&rows, targets)
+}
+
+fn validate_restore_rows(
+    rows: &[serde_json::Value],
+    targets: &[(String, String)],
+) -> Result<Vec<bool>, String> {
+    Ok(targets
+        .iter()
+        .map(|(id, dir)| {
+            let expected = crate::cron_task::normalize_path(dir);
+            rows.iter().any(|row| {
+                row["id"].as_str() == Some(id.as_str())
+                    && row["agentDir"]
+                        .as_str()
+                        .is_some_and(|path| crate::cron_task::normalize_path(path) == expected)
+            })
+        })
+        .collect())
+}
+
+#[test]
+fn restore_batch_preserves_order_scope_and_read_failures() {
+    let targets = vec![
+        ("a".into(), "/other".into()),
+        ("a".into(), "/workspace".into()),
+        ("gone".into(), "/workspace".into()),
+    ];
+    let rows = r#"[{"id":"a","agentDir":"/workspace"}]"#;
+    assert_eq!(
+        validate_restore_sessions(rows, &targets).unwrap(),
+        vec![false, true, false]
+    );
+    assert!(validate_restore_sessions("[", &targets).is_err());
 }
 
 /// v0.1.69 T13: Runtime invariant check on Sidecar reuse.

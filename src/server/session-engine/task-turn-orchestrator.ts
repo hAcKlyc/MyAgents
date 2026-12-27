@@ -2,6 +2,7 @@ import { managedCodexSessionIdentity } from '../../shared/providerExecution';
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import type { SessionOrigin } from '../../shared/session-origin';
 import { resolveDshTaskModel } from '../../shared/types/task';
+import { boundTaskMode } from '../task-plan';
 import type { RuntimeConfig, RuntimeType } from '../../shared/types/runtime';
 import type { RequiredSystemSkill } from '../../shared/systemSkills';
 import type { AgentConfig } from '../../shared/types/agent';
@@ -14,10 +15,6 @@ import type { SessionMetadata } from '../types/session';
 import type { DispatchGuard } from '../session-core/turn-queue';
 import {
   clearCronTaskContext,
-  consumeCronTaskExitRequest,
-  CRON_TASK_COMPLETE_PATTERN,
-  CRON_TASK_EXIT_REASON_PATTERN,
-  CRON_TASK_EXIT_TEXT,
   setCronTaskContext,
 } from '../tools/cron-tools';
 import { findProjectAgentByWorkspacePath, loadConfig } from '../utils/admin-config';
@@ -35,12 +32,17 @@ import {
   beginTaskSessionBirth,
   runTaskSessionBirthAdmission,
 } from './task-session-birth';
+import { runtimeConfigModel } from './scheduled-turn-preparation';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
 import type { SessionEngine } from './types';
 
 export type TaskExecutePayload = {
   taskId: string;
   queueId: string;
+  budget?: { deadline?: number; maxExecutions?: number };
+  scheduled?: boolean;
+  fixedSession?: boolean;
+  progress?: string;
   prompt: string;
   managedKind?: string;
   initializeSession?: boolean;
@@ -61,6 +63,7 @@ export type TaskExecutePayload = {
 };
 
 export type TaskScheduledTurnResult = {
+  startupFailure?: import('../runtimes/types').RuntimeStartupFailure;
   success: boolean;
   /** True only after the Runtime adapter accepted this exact queue id. */
   turnDispatched?: boolean;
@@ -78,9 +81,10 @@ export function createTaskDispatchGuard(
   taskId: string,
   queueId: string,
   sessionId: string,
+  checkTarget?: 'memory-update' | ((scope: string) => Promise<boolean>),
 ): DispatchGuard {
   let canceled = false;
-  const guard: DispatchGuard = async () => {
+  const check = async (atAdmission: boolean): ReturnType<DispatchGuard> => {
     if (canceled) {
       return { accepted: false, code: 'task_dispatch_canceled', error: 'Task execution was canceled before dispatch' };
     }
@@ -88,12 +92,22 @@ export function createTaskDispatchGuard(
       taskId,
       queueId,
       sessionId,
+      ...(atAdmission ? { atAdmission } : {}),
     });
     if (canceled) {
       return { accepted: false, code: 'task_dispatch_canceled', error: 'Task execution was canceled before dispatch' };
     }
     if (response.ok === true) {
+      if ((response.memoryUpdate === true) !== (checkTarget === 'memory-update')) {
+        return { accepted: false, code: 'task_permission_changed', error: 'Task maintenance identity changed' };
+      }
+      // A host-verified maintenance turn contributes no other chat's content.
+      // Restrict this turn's history access without reclassifying its Session.
+      if (checkTarget === 'memory-update') return { accepted: true, historyScope: 'deny' };
       const scope = typeof response.historyScope === 'string' ? response.historyScope : 'deny';
+      if (checkTarget && !(await checkTarget(scope))) {
+        return { accepted:false, code:'task_permission_changed', error:'The bound session or its permissions changed. Review this Task.' };
+      }
       const { guardHistoryMix } = await import('../session-history');
       await guardHistoryMix(sessionId, scope);
       if (canceled) return { accepted: false, code: 'task_dispatch_canceled', error: 'Task canceled before dispatch' };
@@ -105,6 +119,8 @@ export function createTaskDispatchGuard(
       error: String(response.error ?? 'Task execution is no longer authorized'),
     };
   };
+  const guard: DispatchGuard = () => check(false);
+  guard.recheckBeforeAdmission = () => check(true);
   guard.cancel = () => {
     canceled = true;
   };
@@ -139,6 +155,10 @@ async function initializeTaskSession(
     const selection = resolveDshTaskModel(taskModel, payload.runtimeConfig?.model);
     if (selection.error) return { accepted: false, code: 'configuration_failed', error: selection.error };
     taskModel = selection.model;
+  } else if (runtimeSource === 'system-cli') {
+    // The task override must survive a failed startup before admission has
+    // persisted any native config. Continuations read the owned snapshot.
+    taskModel = runtimeConfigModel(payload.runtimeConfig, runtime) ?? taskModel;
   }
   const agentSnapshot: Partial<SessionMetadata> = agent
     ? snapshotForOwnedSession(agent, {
@@ -198,14 +218,36 @@ async function initializeTaskSession(
 }
 
 export function createTaskTurnOrchestrator() {
+  // withScheduledTurnDispatchLock admits one request at a time. Stop may own
+  // Rust Task control while the admission callback is waiting on that lock.
+  let current: { taskId: string; queueId: string; admitted: boolean } | undefined;
   return {
+    admissionFor(taskId: string, queueId: string): Readonly<{ admitted: boolean }> | undefined {
+      return current?.taskId === taskId && current.queueId === queueId ? current : undefined;
+    },
     async runScheduledTurn(
       engine: SessionEngine,
       payload: TaskExecutePayload,
       workspacePath: string,
     ): Promise<TaskScheduledTurnResult> {
       const origin: SessionOrigin = { kind: 'automation', surface: 'task_run' };
-      const dispatchGuard = createTaskDispatchGuard(payload.taskId, payload.queueId, payload.sessionId);
+      const targetMode = () => {
+        const metadata = getSessionMetadata(payload.sessionId);
+        if (!metadata || payload.initializeSession) return null;
+        const config = engine.getSessionConfigSnapshot();
+        const pinned = boundTaskMode(config.runtime, metadata.permissionMode ?? config.permissionMode, payload.permissionMode);
+        return pinned && boundTaskMode(config.runtime, config.permissionMode ?? pinned, pinned);
+      };
+      const permissionMode = payload.fixedSession ? targetMode() : payload.permissionMode;
+      if (payload.fixedSession && !permissionMode) {
+        return {success:false, code:'task_permission_changed',error:'Cannot verify the bound session permission.',status:403};
+      }
+      const dispatchGuard = createTaskDispatchGuard(payload.taskId, payload.queueId, payload.sessionId,
+        payload.fixedSession ? async scope => {
+          const { taskTargetStillVisible } = await import('../session-history');
+          return await taskTargetStillVisible(payload.sessionId, payload.taskId, payload.queueId, scope)
+            && targetMode() === permissionMode;
+        } : undefined);
       const birthLease = payload.initializeSession
         ? beginTaskSessionBirth(
             payload.taskId,
@@ -254,7 +296,6 @@ export function createTaskTurnOrchestrator() {
           const scenario = {
             type: 'cron' as const,
             taskId: payload.taskId,
-            intervalMinutes: payload.intervalMinutes ?? 15,
             aiCanExit: payload.aiCanExit ?? false,
           };
           const prepared = await engine.prepareScheduledTurn({
@@ -266,7 +307,7 @@ export function createTaskTurnOrchestrator() {
               initializeSession: payload.initializeSession === true,
               model: payload.model,
               providerId: payload.providerId,
-              permissionMode: payload.permissionMode,
+              permissionMode: permissionMode ?? undefined,
               runtimeConfig: payload.runtimeConfig,
               mcpEnabledServers: payload.mcpEnabledServers,
               requiredSystemSkill: requiredMemorySystemSkill(payload.managedKind),
@@ -300,14 +341,19 @@ export function createTaskTurnOrchestrator() {
 
           setCronTaskContext(payload.taskId, payload.aiCanExit ?? false, effectiveSessionId);
           let admissionAttempted = false;
+          const turn = { taskId: payload.taskId, queueId: payload.queueId, admitted: false };
+          current = turn;
           try {
             const wrappedPrompt = buildCronTaskReminder({
               prompt: payload.prompt,
               taskId: payload.taskId,
+              turn: payload.scheduled ? payload.queueId : undefined,
+              budget: payload.budget,
+              progress: payload.progress,
               aiCanExit: payload.aiCanExit ?? false,
               scheduleKind: payload.scheduleKind,
-              runMode: payload.runMode ?? 'single_session',
-              intervalMinutes: payload.intervalMinutes ?? 15,
+              runMode: payload.runMode,
+              intervalMinutes: payload.intervalMinutes,
               executionNumber: payload.executionNumber,
               activationEvent: payload.activationEvent,
               includeTaskCollaboration: payload.managedKind === undefined,
@@ -335,62 +381,49 @@ export function createTaskTurnOrchestrator() {
               beforeDispatch: prepared.beforeDispatch ?? dispatchGuard,
               requiredSystemSkill: prepared.requiredSystemSkill,
               onDispatched: async (acceptedQueueId, acceptedSessionId) => {
-                const admitted = await managementApi('/api/task/turn/admitted', 'POST', {
+                turn.admitted = acceptedQueueId === payload.queueId && acceptedSessionId === effectiveSessionId;
+                const receipt = await managementApi('/api/task/turn/admitted', 'POST', {
                   taskId: payload.taskId,
                   queueId: acceptedQueueId,
                   sessionId: acceptedSessionId,
                 });
-                if (admitted.ok !== true) {
-                  throw new Error(String(admitted.error ?? 'Task admission receipt was rejected'));
+                if (receipt.ok !== true) {
+                  throw new Error(String(receipt.error ?? 'Task admission receipt was rejected'));
                 }
               },
             });
             if (!turnResult.success) {
               return {
                 success: false,
-                turnDispatched: turnResult.enqueued === true,
+                turnDispatched: turn.admitted || (!turnResult.terminationUnconfirmed && turnResult.enqueued === true),
                 error: turnResult.error ?? 'Execution failed',
                 ...(turnResult.code ? { code: turnResult.code } : {}),
+                ...(!turn.admitted && turnResult.enqueued === false && !turnResult.terminationUnconfirmed && turnResult.startupFailure
+                  ? { startupFailure: turnResult.startupFailure } : {}),
                 ...(turnResult.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
                 status: turnResult.status ?? 503,
               };
             }
 
             const text = turnResult.text ?? '';
-            let aiRequestedExit = false;
-            let exitReason: string | undefined;
-            const completionMatch = text.match(CRON_TASK_COMPLETE_PATTERN);
-            if (completionMatch) {
-              aiRequestedExit = true;
-              exitReason = completionMatch[1].trim();
-            }
-            if (text.includes(CRON_TASK_EXIT_TEXT)) {
-              aiRequestedExit = true;
-              const reasonMatch = text.match(CRON_TASK_EXIT_REASON_PATTERN);
-              if (reasonMatch) exitReason = reasonMatch[1].trim();
-            }
-            const exitRequest = consumeCronTaskExitRequest(effectiveSessionId);
-            if (exitRequest) {
-              aiRequestedExit = true;
-              exitReason = exitRequest.reason;
-            }
+            // Text and legacy completion markers cannot authorize a control operation.
             return {
               success: true,
               turnDispatched: true,
-              aiRequestedExit,
-              exitReason,
+              aiRequestedExit: false,
               outputText: text || undefined,
               sessionId: effectiveSessionId,
             };
           } catch (error) {
             return {
               success: false,
-              turnDispatched: false,
+              turnDispatched: turn.admitted,
               ...(admissionAttempted ? { terminationUnconfirmed: true } : {}),
               error: error instanceof Error ? error.message : 'Unknown error',
               status: 500,
             };
           } finally {
+            current = undefined;
             clearCronTaskContext(effectiveSessionId);
             await prepared.release?.();
           }

@@ -5,6 +5,7 @@
 // cold history, and must still reach its normal projection path.
 
 import type { ContentBlock } from '@/types/chat';
+import { parseStoredAssistantBlocks } from '../../shared/sessionTranscript';
 
 export function isRestoreActionBlocked(
     phase: 'inactive' | 'restoring' | 'ready' | 'failed',
@@ -85,25 +86,14 @@ function isContentBlock(value: unknown): value is ContentBlock {
 
 export function normalizeSessionMessageContent(
     content: unknown,
+    role: 'user' | 'assistant',
 ): string | ContentBlock[] {
     if (Array.isArray(content)) {
         return content.every(isContentBlock) ? content : JSON.stringify(content);
     }
     if (typeof content !== 'string') return '';
-    if (!content.startsWith('[') || !content.includes('"type"')) return content;
-
-    try {
-        const parsed = JSON.parse(content) as unknown;
-        if (
-            Array.isArray(parsed)
-            && parsed.every(isContentBlock)
-        ) {
-            return parsed as ContentBlock[];
-        }
-    } catch {
-        // Persisted plain text is allowed to resemble JSON.
-    }
-    return content;
+    const blocks: unknown[] | null = parseStoredAssistantBlocks(role, content);
+    return blocks?.length && blocks.every(isContentBlock) ? blocks : content;
 }
 
 /**

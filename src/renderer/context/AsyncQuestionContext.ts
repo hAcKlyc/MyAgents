@@ -26,14 +26,7 @@ export function useAsyncQuestionComposerDraft(sessionId: string | null) {
   const target = draft?.sessionId === sessionId ? draft : null;
   const targetRef = useRef(target);
   useLayoutEffect(() => { targetRef.current = target; }, [target]);
-  const capture = useCallback(
-    (explicitReply?: AsyncQuestionReply, retryFailedMessageId?: string) => {
-      // Card actions and failed-row retries own their reply identity. They must
-      // not borrow the annotation of an independently edited composer draft.
-      return explicitReply || retryFailedMessageId ? null : targetRef.current;
-    },
-    [],
-  );
+  const capture = useCallback(() => targetRef.current, []);
   const handoff = useCallback((submitted: AsyncQuestionComposerDraft | null, clearComposer?: () => void) => {
     // Compare the exact draft, so a newly selected reply to the same question
     // cannot be consumed by an earlier submission.

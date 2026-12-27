@@ -12,7 +12,7 @@ import { resolveAntigravityModelSelection } from '../../shared/antigravityModelC
  * live in the App Shell sidebar; this page owns only launch composition.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { perfMark } from '@/utils/perfMark';
@@ -31,19 +31,18 @@ import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import {
   type Project,
   type PermissionMode,
-  type McpServerDefinition,
   isProjectActiveForUser,
   isProjectVisibleToUser,
 } from '@/config/types';
 import { CUSTOM_EVENTS } from '../../shared/constants';
 import {
   applyBuiltinBrowserExecutionToolToggle,
-  MANAGED_BROWSER_MCP_ID,
+  browserPresetUnavailableReason,
+  isReservedBuiltinBrowserMcpId,
 } from '../../shared/browserTools';
+import { getAllMcpServersFromConfig } from '@/config/services/mcpService';
 import { workspacePathsEqual } from '../../shared/workspacePath';
 import {
-  getAllMcpServers,
-  getEnabledMcpServerIds,
   isImageUnderstandingSelectionAvailable,
   resolveProvider,
   pairBuiltinSelection,
@@ -54,7 +53,7 @@ import {
   getAgentById,
 } from '@/config/services/agentConfigService';
 import { persistInputOptionChange } from '@/api/persistInputOption';
-import { createAndStartCronTask } from '@/api/cronTaskClient';
+import { createAndStartCronTask, type ReadCronDraft } from '@/api/cronTaskClient';
 import type {
   RuntimePermissionMode,
 } from '../../shared/types/runtime';
@@ -94,8 +93,13 @@ import {
 import type { InitialMessage, LaunchSessionBirthHint } from '@/types/tab';
 import { speechModelPackStatus } from '@/api/recording';
 import type { RecordingSourceSelection } from '../../shared/types/record';
+import { supportsGuide, type GuideRequest } from '@/features/launcher/onboarding/useStartupGuide';
+
+const OnboardingDialog = lazy(() => import('@/features/launcher/onboarding/OnboardingDialog'));
 
 interface LauncherProps {
+  guideRequest?: GuideRequest;
+  openGuideSettings?: (section: 'providers' | 'general') => Promise<boolean>;
   onLaunchProject: (
     project: Project,
     initialMessage?: InitialMessage,
@@ -107,6 +111,7 @@ interface LauncherProps {
   isActive: boolean;
   attachmentSessionId?: string | null;
   selectedWorkspacePath?: string | null;
+  onInteraction?: () => void;
   onWorkspaceSelectionChange?: (workspacePath: string | null) => void;
   onStartRecording: (selection: RecordingSourceSelection) => Promise<void>;
   onOpenRecord: (recordId: string) => void;
@@ -116,12 +121,15 @@ interface LauncherProps {
 }
 
 export default function Launcher({
+  guideRequest,
+  openGuideSettings,
   onLaunchProject,
   isStarting,
   startError: _startError,
   isActive,
   attachmentSessionId,
   selectedWorkspacePath,
+  onInteraction,
   onWorkspaceSelectionChange,
   onStartRecording,
   onOpenRecord,
@@ -248,16 +256,17 @@ export default function Launcher({
   const runtimeSelectorAvailable = isAgentRuntimeSelectorAvailable();
 
   const runtimeDetection = useRuntimeDetections();
+  const [choosingRuntime, setChoosingRuntime] = useState(false);
+  const guideOpen = isActive && (!!guideRequest || choosingRuntime);
+  useEffect(() => {
+    if (!isActive) setChoosingRuntime(false);
+  }, [isActive]);
   const runtimeDetections = runtimeDetection.detections;
   const systemCliUpdates = useSystemCliUpdates(runtimeDetections, runtimeDetection.detecting, runtimeDetection.retry);
 
   // MCP state
-  const [launcherMcpServers, setLauncherMcpServers] = useState<
-    McpServerDefinition[]
-  >([]);
-  const [launcherGlobalMcpEnabled, setLauncherGlobalMcpEnabled] = useState<
-    string[]
-  >([]);
+  const launcherMcpServers = useMemo(() => getAllMcpServersFromConfig(config), [config]);
+  const launcherGlobalMcpEnabled = useMemo(() => config.mcpEnabledServers ?? [], [config.mcpEnabledServers]);
   const [launcherWorkspaceMcpEnabled, setLauncherWorkspaceMcpEnabled] =
     useState<string[]>([]);
   // PRD 0.2.17 — Launcher's per-session plugin selection. Default seeded
@@ -284,6 +293,10 @@ export default function Launcher({
   runtimeConfigRef.current = selectedAgent?.runtimeConfig;
 
   const selectedRuntime = resolveAgentRuntimeSelection(selectedAgent, config.defaultIntegratedRuntime);
+  const defaultProjectId = config.defaultWorkspaceProjectId ??
+    resolveDefaultWorkspaceProject(visibleProjects, config.defaultWorkspacePath)?.id;
+  const canChooseRuntime = supportsGuide && openGuideSettings && selectedWorkspace?.id === defaultProjectId &&
+    !!selectedWorkspace?.agentId && selectedWorkspace.purpose !== 'team-ai' && selectedRuntime === 'builtin';
   const isExternalRuntime = selectedRuntime !== 'builtin' && selectedRuntime !== 'dsh';
   const projectDefaults = ordinaryProviderDefaults(selectedWorkspace);
   const workspaceProviderId = selectedAgent?.providerId ?? projectDefaults?.providerId ?? (isRuntimeBackedProviderId(config.defaultProviderId) ? undefined : config.defaultProviderId);
@@ -373,21 +386,6 @@ export default function Launcher({
     [imageUnderstandingConfiguredForInput],
   );
 
-  // MCP definitions and global availability are shared across workspaces.
-  useEffect(() => {
-    if (!isActive) return;
-    void (async () => {
-      try {
-        const servers = await getAllMcpServers();
-        const enabled = await getEnabledMcpServerIds();
-        setLauncherMcpServers(servers);
-        setLauncherGlobalMcpEnabled(enabled);
-      } catch (err) {
-        console.warn('[Launcher] Failed to load MCP servers:', err);
-      }
-    })();
-  }, [isActive, selectedWorkspace?.id]);
-
   // PRD 0.2.17 — Launcher plugin toggle (local state only; persisted via
   // launcherLastUsed at send time and carried to the new Tab via
   // InitialMessage.enabledPluginIds). No disk write here — Launcher
@@ -432,42 +430,34 @@ export default function Launcher({
   // (PRD 0.2.7) so launcher and chat-tab persist identical fields.
   const handleWorkspaceMcpToggle = useCallback(
     (serverId: string, enabled: boolean) => {
-      if (
-        serverId === MANAGED_BROWSER_MCP_ID &&
-        enabled &&
-        !managedBrowserReady
-      ) {
-        toastRef.current.warning(
-          tSettings('toolbox.browserResource.installFirst'),
-        );
+      const reason = browserPresetUnavailableReason(serverId, launcherGlobalMcpEnabled, managedBrowserReady);
+      if (enabled && reason) {
+        toastRef.current.warning(tSettings(`toolbox.browserSelection.${reason}`));
         return;
       }
-      setLauncherWorkspaceMcpEnabled((prev) => {
-        const newEnabled = applyBuiltinBrowserExecutionToolToggle(
-          prev,
-          serverId,
-          enabled,
-          managedBrowserReady,
-        );
-        if (selectedWorkspace) {
-          void persistInputOptionChange({
-            workspaceId: selectedWorkspace.id,
-            agentId: selectedWorkspace.agentId ?? null,
-            isExternalRuntime,
-            fields: { mcpEnabledServers: newEnabled },
-            patchProject,
-            patchAgentConfig,
-            patchAgentProjectConfig,
-            // Launcher has no Sidecar — sidecar push happens after handoff.
-          });
-        }
-        return newEnabled;
-      });
+      const newEnabled = applyBuiltinBrowserExecutionToolToggle(
+        launcherWorkspaceMcpEnabled, serverId, enabled, managedBrowserReady,
+      );
+      setLauncherWorkspaceMcpEnabled(newEnabled);
+      if (selectedWorkspace) {
+        void persistInputOptionChange({
+          workspaceId: selectedWorkspace.id,
+          agentId: selectedWorkspace.agentId ?? null,
+          isExternalRuntime,
+          fields: { mcpEnabledServers: newEnabled, mcpServerToggle: { serverId, enabled } },
+          patchProject,
+          patchAgentConfig,
+          patchAgentProjectConfig,
+          // Launcher has no Sidecar — sidecar push happens after handoff.
+        });
+      }
     },
     [
       selectedWorkspace,
       patchProject,
       isExternalRuntime,
+      launcherWorkspaceMcpEnabled,
+      launcherGlobalMcpEnabled,
       managedBrowserReady,
       tSettings,
     ],
@@ -882,6 +872,7 @@ export default function Launcher({
       images?: ImageAttachment[],
       cron?: import('@/types/tab').InitialMessageCron,
       context?: import('../../shared/agentMentions').QueryMentionContext,
+      readDraft?: ReadCronDraft,
     ) => {
       if (!selectedWorkspace) {
         toastRef.current.error(t('toasts.selectWorkspaceFirst'));
@@ -930,9 +921,10 @@ export default function Launcher({
         text,
         images,
         permissionMode: effectiveLauncherPermissionMode,
+        // Preserve browser intent until conflict resolution, even when just one preset is globally available.
         mcpEnabledServers: !usesManagedCodexProvider && (selectedRuntime === 'codex' || selectedRuntime === 'antigravity')
           ? [...launcherWorkspaceMcpEnabled]
-          : launcherWorkspaceMcpEnabled.filter((id) => launcherGlobalMcpEnabled.includes(id)),
+          : launcherWorkspaceMcpEnabled.filter(id => isReservedBuiltinBrowserMcpId(id) || launcherGlobalMcpEnabled.includes(id)),
         ...(carriedEnabledPlugins.length > 0
           ? { enabledPluginIds: carriedEnabledPlugins }
           : {}),
@@ -1001,6 +993,9 @@ export default function Launcher({
             workspacePath: selectedWorkspace.path,
             sessionId: standaloneSessionId,
             prompt: text,
+            images,
+            readDraft,
+            onCancelFailure: taskId => toastRef.current.error(t('chat:input.scheduledCancelFailed', { taskId })),
             intervalMinutes: cron.intervalMinutes,
             endConditions: cron.endConditions,
             runMode: 'new_session',
@@ -1029,6 +1024,7 @@ export default function Launcher({
           toastRef.current.success(t('toasts.standaloneCronCreated'));
           return true;
         } catch (err) {
+          if (err instanceof DOMException && err.name === 'AbortError') return false;
           console.error(
             '[Launcher] Failed to create standalone cron task:',
             err,
@@ -1079,7 +1075,26 @@ export default function Launcher({
   );
 
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-[var(--paper)] text-[var(--ink)]">
+    <div
+      className="flex h-full flex-col overflow-hidden bg-[var(--paper)] text-[var(--ink)]"
+      onPointerDownCapture={onInteraction}
+      onKeyDownCapture={onInteraction}
+      onInputCapture={onInteraction}
+      onCompositionStartCapture={onInteraction}
+      onPasteCapture={onInteraction}
+    >
+      {guideOpen && openGuideSettings && (
+        <Suspense fallback={null}>
+          <OnboardingDialog
+            welcome={!!guideRequest}
+            detection={runtimeDetection}
+            selectedProjectId={selectedWorkspace?.id}
+            onVisible={guideRequest?.onVisible}
+            onClose={() => { setChoosingRuntime(false); guideRequest?.close(); }}
+            openSettings={openGuideSettings}
+          />
+        </Suspense>
+      )}
       {recordingSourceDialog && (
         <RecordingSourceDialog
           mode={recordingSourceDialog.mode}
@@ -1095,6 +1110,7 @@ export default function Launcher({
 
       <main className="flex min-h-0 flex-1 overflow-hidden">
         <BrandSection
+          onFilesDropped={onInteraction}
           projects={visibleProjects}
           selectedProject={selectedWorkspace}
           defaultWorkspacePath={config.defaultWorkspacePath}
@@ -1126,6 +1142,7 @@ export default function Launcher({
           providerVerifyStatus={providerVerifyStatus}
           workspaceMcpEnabled={launcherWorkspaceMcpEnabled}
           globalMcpEnabled={launcherGlobalMcpEnabled}
+          managedBrowserReady={managedBrowserReady}
           mcpServers={launcherMcpServers}
           onWorkspaceMcpToggle={handleWorkspaceMcpToggle}
           officialTools={OFFICIAL_TOOLS}
@@ -1147,6 +1164,8 @@ export default function Launcher({
           workspaceEnabledPlugins={launcherEnabledPlugins}
           onWorkspacePluginToggle={handleLauncherPluginToggle}
           onGoToSettings={handleGoToSettings}
+          onChooseRuntime={canChooseRuntime ? () => setChoosingRuntime(true) : undefined}
+          guideOpen={guideOpen}
           runtime={
             launcherRuntime !== 'builtin' ? launcherRuntime : undefined
           }

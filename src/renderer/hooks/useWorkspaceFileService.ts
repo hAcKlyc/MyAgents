@@ -330,6 +330,10 @@ export interface WorkspaceFileService {
    *  The file MUST already exist (no create-on-save). 2MB content cap.
    *  Atomic via tmp + rename. Resolves on success; rejects on failure. */
   saveFile(args: { path: string; content: string; expectedContent?: string }): Promise<void>;
+  deleteIntroduction(expectedContent: string): Promise<void>;
+  readSettingsFile(name: string): Promise<string | null>;
+  /** Null means the document was absent when opened. Never overwrite on first creation. */
+  saveSettingsFile(args: { path: string; content: string; expectedContent: string | null }): Promise<void>;
   /** [requires workspace] Read `<workspace>/CLAUDE.md`. `exists:false` is
    *  not an error — Settings UI shows an empty editor in that case. */
   readClaudeMd(): Promise<ReadClaudeMdResult>;
@@ -761,6 +765,26 @@ export function useWorkspaceFileService(workspacePath: string | null): Workspace
     [requireWorkspace, invokeIfTauri],
   );
 
+  const deleteIntroduction: WorkspaceFileService['deleteIntroduction'] = useCallback(
+    expectedContent => invokeIfTauri<void>('cmd_workspace_delete_introduction', { workspace: requireWorkspace(), expectedContent }),
+    [requireWorkspace, invokeIfTauri],
+  );
+
+  const readSettingsFile: WorkspaceFileService['readSettingsFile'] = useCallback(
+    name => {
+      const root = requireWorkspace();
+      return invokeIfTauri<string | null>('cmd_read_workspace_file', {
+        path: root + (root.includes('\\') ? '\\' : '/') + name,
+      });
+    },
+    [requireWorkspace, invokeIfTauri],
+  );
+
+  const saveSettingsFile: WorkspaceFileService['saveSettingsFile'] = useCallback(
+    args => invokeIfTauri<void>('cmd_workspace_save_settings_file', { workspace: requireWorkspace(), ...args }),
+    [requireWorkspace, invokeIfTauri],
+  );
+
   const readClaudeMd: WorkspaceFileService['readClaudeMd'] = useCallback(
     async () => {
       const ws = requireWorkspace();
@@ -844,6 +868,9 @@ export function useWorkspaceFileService(workspacePath: string | null): Workspace
       readFileAsBlobUrl,
       readLocalFileAsBlobUrl,
       saveFile,
+      deleteIntroduction,
+      readSettingsFile,
+      saveSettingsFile,
       readClaudeMd,
       writeClaudeMd,
       gitBranch,
@@ -888,6 +915,9 @@ export function useWorkspaceFileService(workspacePath: string | null): Workspace
       readFileAsBlobUrl,
       readLocalFileAsBlobUrl,
       saveFile,
+      deleteIntroduction,
+      readSettingsFile,
+      saveSettingsFile,
       readClaudeMd,
       writeClaudeMd,
       gitBranch,

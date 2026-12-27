@@ -23,9 +23,11 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { PRESET_PROVIDERS, type Provider } from "../../../shared/config-types";
+import { PRESET_MCP_SERVERS, PRESET_PROVIDERS, type Provider } from "../../../shared/config-types";
+import type { UnifiedEvent } from '../../runtimes/types';
+import { PLAYWRIGHT_MCP_PACKAGE_SPEC } from '../../../shared/mcpPackages';
 import { compileDshProductExtensionPlane } from "./extension-compiler";
 import { resolveDshMcpCredential } from './extension-host';
 import { createDshInitializeParams } from "./initialize";
@@ -518,13 +520,33 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       }
     }, 60_000);
 
-    it.runIf(Boolean(process.env.MYAGENTS_BROWSER_SMOKE_EXECUTABLE))('operates real Chromium through the production Browser Host from a native DSH turn', async () => {
+    it.runIf(Boolean(process.env.MYAGENTS_BROWSER_SMOKE_EXECUTABLE)).each([
+      ['myagents-browser', 'healthy'], ['playwright', 'healthy'],
+      ['myagents-browser', 'immediate failure'], ['myagents-browser', 'late failure'],
+      ['playwright', 'missing configuration failure'],
+    ] as const)(
+      'operates real Chromium through %s from a native DSH turn (%s)', async (id, discovery) => {
+      const managed = id === 'myagents-browser';
+      const recover = discovery !== 'healthy';
+      const firstHandshake = Promise.withResolvers<void>();
       const fixture = await createNativeHostFixture('real-browser', undefined, undefined, undefined, { mode: 'host-policy', policyRef: 'native-browser' });
-      const [{ chromium }, { BrowserContextRegistry }, { PlaywrightBrowserHost }] = await Promise.all([
-        import('playwright'), import('../../browser-host/context-registry'), import('../../browser-host/browser-host'),
-      ]);
+      const { startBrowserWorkerFixture } = await import('../../browser-host/worker.test-support');
+      const { PlaywrightBrowserHost } = await import('../../browser-host/browser-host');
       const token = 'c'.repeat(32);
       const modelInputs: string[] = [];
+      const navigate = 'browser_navigate';
+      const snapshot = 'browser_snapshot';
+      const read = 'read';
+      // In the native soak each run crosses the official 3/5/8 thresholds.
+      // Operation and tool ids remain distinct even for identical arguments.
+      const steps = recover ? [read, '', navigate] : nativeSoakEnabled
+        ? [...Array<string>(8).fill(navigate), ...Array<string>(8).fill(snapshot),
+          ...Array<string>(8).fill(read), navigate, snapshot, read, snapshot, snapshot, read]
+        : [navigate];
+      await writeFile(join(fixture.workspace, 'probe.txt'), 'Independent file read succeeded');
+      const calls: string[] = [];
+      let initialized = 0;
+      let expired = false;
       let pageLoads = 0;
       let origin = '';
       const server = createServer(async (request, response) => {
@@ -537,7 +559,25 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         const chunks: Buffer[] = [];
         for await (const chunk of request) chunks.push(Buffer.from(chunk));
         const bytes = Buffer.concat(chunks);
-        if (request.url?.startsWith('/mcp/')) {
+        if (browserHost && request.url?.startsWith('/mcp/')) {
+          if (request.method === 'POST' && bytes.length > 0) {
+            const rpc = JSON.parse(bytes.toString());
+            if (rpc.method === 'initialize' && ++initialized === 1 && recover) {
+              if (discovery === 'late failure') await firstHandshake.promise;
+              response.writeHead(503).end();
+              return;
+            }
+            if (rpc.method === 'tools/call') {
+              calls.push(rpc.params.name);
+              // Return an expired ID once. The following explicit call must
+              // initialize again, without replaying the failed operation.
+              if (!recover && nativeSoakEnabled && !expired && modelInputs.length === steps.length - 2) {
+                expired = true;
+                response.writeHead(404).end();
+                return;
+              }
+            }
+          }
           const headers = new Headers();
           for (const [key, value] of Object.entries(request.headers)) {
             if (typeof value === 'string') headers.set(key, value);
@@ -551,39 +591,45 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         }
         if (!new URL(request.url ?? '/', origin).pathname.endsWith('/messages')) { response.writeHead(404).end(); return; }
         modelInputs.push(bytes.toString());
-        const first = modelInputs.length === 1;
+        // When cold discovery takes a second boundary the model must have
+        // usable work, with a distinct input, before the real navigation.
+        if (recover && modelInputs.length === 3 && !JSON.parse(modelInputs[2]).tools
+          .some((tool: { name: string }) => tool.name === `mcp__${id}__${navigate}`)) steps.splice(2, 0, read, '');
+        const step = steps[modelInputs.length - 1];
+        const name = step === read ? read : `mcp__${id}__${step}`;
+        const args = step === read ? { file_path: 'probe.txt' } : step === navigate ? { url: `${origin}/page` } : {};
         const emit = (event: string, data: unknown) => response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         emit('message_start', { type: 'message_start', message: { id: `browser-${modelInputs.length}`, type: 'message', role: 'assistant', model: 'claude-sonnet-4-6', content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 10, output_tokens: 0 } } });
-        emit('content_block_start', { type: 'content_block_start', index: 0, content_block: first
-          ? { type: 'tool_use', id: 'navigate-browser', name: 'mcp__myagents-browser__browser_navigate', input: {} } : { type: 'text', text: '' } });
-        emit('content_block_delta', { type: 'content_block_delta', index: 0, delta: first
-          ? { type: 'input_json_delta', partial_json: JSON.stringify({ url: `${origin}/page` }) } : { type: 'text_delta', text: 'Browser verified.' } });
+        emit('content_block_start', { type: 'content_block_start', index: 0, content_block: step
+          ? { type: 'tool_use', id: `tool-${modelInputs.length}`, name, input: {} } : { type: 'text', text: '' } });
+        emit('content_block_delta', { type: 'content_block_delta', index: 0, delta: step
+          ? { type: 'input_json_delta', partial_json: JSON.stringify(args) } : { type: 'text_delta', text: 'Browser verified.' } });
         emit('content_block_stop', { type: 'content_block_stop', index: 0 });
-        emit('message_delta', { type: 'message_delta', delta: { stop_reason: first ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 10 } });
+        emit('message_delta', { type: 'message_delta', delta: { stop_reason: step ? 'tool_use' : 'end_turn', stop_sequence: null }, usage: { output_tokens: 10 } });
         emit('message_stop', { type: 'message_stop' }); response.end();
       });
       await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
       const address = server.address();
       if (!address || typeof address === 'string') throw new Error('Fixture port missing');
       origin = `http://127.0.0.1:${address.port}`;
-      const registry = new BrowserContextRegistry({
-        readIdentity: async () => ({ revision: 0, state: { cookies: [], origins: [] } }),
-        checkpointIdentity: async (_id, base, _observed, state) => ({ revision: base.revision + 1, state, conflictCount: 0 }),
-        resolveResource: async () => ({ revision: 'chromium-1212', executablePath: process.env.MYAGENTS_BROWSER_SMOKE_EXECUTABLE! }),
-        loadBrowserType: async () => new Proxy(chromium, { get(target, property, receiver) {
-          if (property === 'launch') return (options: Parameters<typeof chromium.launch>[0]) => chromium.launch({ ...options, headless: true });
-          return Reflect.get(target, property, receiver);
-        } }),
-        onContextClosed: () => undefined,
-      });
-      const browserHost = new PlaywrightBrowserHost(address.port, { registry, verifyCapability: async candidate => {
-        if (candidate !== token) throw new Error('Synthetic capability mismatch');
-        return { productSessionId: 'native-real-browser-product-session', workspacePath: fixture.workspace, hostGeneration: 1 };
-      } });
-      const plane = compileDshProductExtensionPlane({ revision: 'native-real-browser', workspacePath: fixture.workspace,
-        skills: [], commands: [], agents: [], dynamicTools: [], mcpServers: [{ id: 'myagents-browser', name: 'Browser', type: 'http', isBuiltin: true,
-          url: `${origin}/mcp/playwright`, headers: { Authorization: `Bearer ${token}` }, runtimeConfigRevision: 'native-browser-credential' }] });
+      const backend = managed ? await startBrowserWorkerFixture(fixture.workspace) : undefined;
+      const browserHost = backend ? new PlaywrightBrowserHost(address.port, {
+        client: backend.client, marker: async () => true,
+        authorize: ({ productSessionId }) => ({ sessionId: productSessionId, workspacePath: fixture.workspace, root: 'browser-turn', turnId: 'browser-turn' }),
+        verifyCapability: async candidate => {
+          if (recover) return (await import('../../browser-host/capability-client')).verifyBrowserCapability(candidate);
+          if (candidate !== token) throw new Error('Synthetic capability mismatch');
+          return { productSessionId: 'native-real-browser-product-session', workspacePath: fixture.workspace, hostGeneration: 1 };
+        },
+      }) : undefined;
+      const compile = (revision: string) => compileDshProductExtensionPlane({ revision, workspacePath: fixture.workspace,
+        skills: [], commands: [], agents: [], dynamicTools: [], mcpServers: [managed
+          ? { id, name: 'Browser', type: 'http', isBuiltin: true,
+            url: `${origin}/mcp/playwright`, headers: { Authorization: `Bearer ${token}` }, runtimeConfigRevision: 'native-browser-credential' }
+          : { id, name: 'Playwright', type: 'stdio', command: 'npx', isBuiltin: true,
+            args: [PLAYWRIGHT_MCP_PACKAGE_SPEC, '--isolated', '--headless', '--executable-path', process.env.MYAGENTS_BROWSER_SMOKE_EXECUTABLE!] }] });
+      let plane = compile('native-real-browser');
       const host = fixture.createHost({ ...fixture.hostHandlers,
         'host/credential/resolve': params => params.subject === 'mcp'
           ? resolveDshMcpCredential({ plane, extensionDigest: plane.snapshot.digest, params })
@@ -592,10 +638,89 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         'host/hook/execute': () => ({ state: 'continue' }),
       });
       try {
+        if (recover) {
+          // Run the Product Host's actual safe-boundary logic against a packed
+          // Runtime. Only the machine environment and the model are synthetic.
+          const sessionId = 'native-real-browser-product-session';
+          vi.stubEnv('HOME', fixture.temporaryRoot);
+          vi.stubEnv('USERPROFILE', fixture.temporaryRoot);
+          vi.stubEnv('MYAGENTS_INTERNAL_CLI_TOKEN', 'fixture-capability');
+          vi.stubEnv('MYAGENTS_SIDECAR_ID', sessionId);
+          vi.spyOn(await import('../../utils/platform'), 'getHomeDir').mockReturnValue(fixture.temporaryRoot);
+          vi.spyOn(await import('../../utils/sidecar-port'), 'getSidecarPort').mockReturnValue(address.port);
+          vi.spyOn(await import('../../utils/shell'), 'ensureShellPath').mockResolvedValue(process.env.PATH ?? '');
+          vi.spyOn(await import('../../utils/runtime'), 'getBundledNodePath')
+            .mockReturnValue(resolve(nativeSmokeResourceRoot ?? 'src-tauri/resources', process.platform === 'win32' ? 'nodejs/node.exe' : 'nodejs/bin/node'));
+          vi.spyOn(await import('../../utils/admin-config'), 'loadConfig').mockReturnValue({});
+          vi.spyOn(await import('../../SessionStore'), 'getSessionMetadata').mockReturnValue(null);
+          const provider = structuredClone(PRESET_PROVIDERS.find(({ id }) => id === 'anthropic-api'))!;
+          provider.id = 'native-browser-model';
+          provider.config.baseUrl = origin;
+          vi.spyOn(await import('./session-provider'), 'resolveDshSessionProvider').mockReturnValue({
+            provider, modelId: 'claude-sonnet-4-6', credential: { apiKey: 'synthetic-model-key' },
+            constraint: { kind: 'portable', apiFamily: 'anthropic-messages', credentialKind: 'api-key' },
+          });
+          const { DshRuntime } = await import('./runtime');
+          const runtime = new DshRuntime();
+          const events: UnifiedEvent[] = [];
+          const configPath = join(fixture.workspace, 'playwright.json');
+          const preset = PRESET_MCP_SERVERS.find(server => server.id === id)!;
+          const server = managed ? preset : { ...preset, args: [
+            PLAYWRIGHT_MCP_PACKAGE_SPEC, '--isolated', '--headless', '--executable-path',
+            process.env.MYAGENTS_BROWSER_SMOKE_EXECUTABLE!, '--config', configPath,
+          ] };
+          const child = await runtime.startSession({
+            sessionId, workspacePath: fixture.workspace, permissionMode: 'full-autonomous', scenario: { type: 'desktop' },
+            dshExtensions: { revision: 'native-browser-failure', workspacePath: fixture.workspace, skills: [], commands: [],
+              agents: [], dynamicTools: [], mcpServers: [server] },
+          }, event => events.push(event));
+          try {
+            if (!('host' in child) || !(child.host instanceof DshRuntimeProcessHost)) throw new Error('Native DSH Host missing');
+            const native = child.host;
+            const pid = child.pid;
+            const status = async () => (await native.request('extension/status', {})).components[0]?.reason;
+            if (managed) expect(await status()).toBe(discovery === 'late failure' ? 'mcp_browser_preparing' : 'mcp_prepare_failed');
+            const turn = async (input: string, n: number) => {
+              await runtime.sendMessage(child, input, [], { clientUserMessageId: `message-${n}`, clientOperationId: `turn-${n}` });
+              await expect.poll(() => events.filter(event => event.kind === 'turn_complete'), { timeout: 30_000 })
+                .toHaveLength(n);
+              expect(events.filter(event => event.kind === 'turn_complete').at(-1)).toMatchObject({ status: 'success' });
+            };
+            await turn('Read the file.', 1);
+            expect(modelInputs).toHaveLength(2);
+            expect(modelInputs[1]).toContain('Independent file read succeeded');
+            expect(initialized).toBe(managed ? 1 : 0);
+            expect(calls).toEqual([]);
+            firstHandshake.resolve();
+            await expect.poll(status, { timeout: 16_000 }).toBe('mcp_prepare_failed');
+            if (!managed) await writeFile(configPath, '{}');
+            await turn('Open the page.', 2);
+            if (steps.length > 3) {
+              expect(modelInputs[3]).toContain('Independent file read succeeded');
+              await expect.poll(status, { timeout: 16_000 }).toBe('mcp_browser_prepared');
+              await turn('Use the now available browser.', 3);
+            }
+            expect(child.pid).toBe(pid);
+            expect(initialized).toBe(managed ? 2 : 0);
+            expect(calls).toEqual(managed ? [navigate] : []);
+            expect(pageLoads).toBe(1);
+            expect(modelInputs).toHaveLength(steps.length + 1);
+            expect(modelInputs.at(-1)).toContain('Native browser reached page');
+          } finally { await runtime.stopSession(child); }
+          return;
+        }
         await host.start();
-        expect(await host.request('extension/replace', plane.snapshot)).toMatchObject({ state: 'applied', components: [{ key: 'mcp:myagents-browser', state: 'ready' }] });
+        let applied = await host.request('extension/replace', plane.snapshot);
+        if (applied.components.some(component => component.reason === 'mcp_browser_preparing' || component.reason === 'mcp_browser_prepared')) {
+          expect((await host.request('extension/catalog', {})).tools).not.toContain(`mcp__${id}__browser_navigate`);
+          await expect.poll(async () => (await host.request('extension/status', {})).components[0]?.reason,
+            { timeout: 16_000 }).toBe('mcp_browser_prepared');
+          plane = compile('native-ready-browser');
+          applied = await host.request('extension/replace', plane.snapshot);
+        }
+        expect(applied).toMatchObject({ state: 'applied', components: [{ key: `mcp:${id}`, state: 'ready' }] });
         const catalog = await host.request('extension/catalog', {});
-        expect(catalog.tools).toContain('mcp__myagents-browser__browser_navigate');
+        expect(catalog.tools).toContain(`mcp__${id}__browser_navigate`);
         const provider = structuredClone(PRESET_PROVIDERS.find(({ id }) => id === 'anthropic-api'))!;
         provider.id = 'native-browser-model'; provider.config.baseUrl = origin;
         const profile = compileDshModelExecutionProfile({ provider, modelId: 'claude-sonnet-4-6' });
@@ -606,24 +731,39 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           executionEnvironment: fixture.executionEnvironment, interaction: 'deterministic-headless' }).executionEnvironment.digest;
         await host.request('turn/start', { clientOperationId: 'browser-turn', clientUserMessageId: 'browser-message', input: { parts: [{ kind: 'text', text: 'Open the local fixture page.' }] },
           configRevision: 'browser-config', extensionDigest: catalog.digest, executionEnvironmentRevision: fixture.executionEnvironment.revision,
-          executionEnvironmentDigest: digest, limits: { maxTurns: 3 }, origin: { kind: 'headless', scenario: 'browser-smoke' } });
+          executionEnvironmentDigest: digest, limits: { maxTurns: steps.length + 3 }, origin: { kind: 'headless', scenario: 'browser-smoke' } });
         let completedTurn: DshRpcObject = {};
         await expect.poll(async () => {
           completedTurn = await host.request('turn/get', { clientOperationId: 'browser-turn' });
           return Boolean(completedTurn.terminal);
-        }, { timeout: 30_000 }).toBe(true);
+        }, { timeout: nativeSoakEnabled ? 90_000 : 30_000 }).toBe(true);
         expect(completedTurn, JSON.stringify({ stderr: fixture.stderr, modelCalls: modelInputs.length, pageLoads, completedTurn })).toMatchObject({ terminal: { kind: 'succeeded' } });
-        expect(pageLoads).toBe(1);
-        expect(modelInputs).toHaveLength(2);
+        expect(calls).toEqual(managed ? steps.filter(step => step !== read) : []);
+        expect(pageLoads).toBe(steps.filter(step => step === navigate).length);
+        expect(modelInputs).toHaveLength(steps.length + 1);
+        expect(initialized).toBe(managed ? nativeSoakEnabled ? 2 : 1 : 0);
+        if (nativeSoakEnabled) {
+          expect(expired).toBe(managed);
+          expect(modelInputs.at(-1)).toContain('Independent file read succeeded');
+          const replies = modelInputs.slice(1).map((body, index) => JSON.parse(body).messages
+            .flatMap((message: { content: unknown }) => message.content)
+            .find((block: { tool_use_id?: string }) => block?.tool_use_id === `tool-${index + 1}`));
+          expect(replies.every(Boolean)).toBe(true);
+          expect(replies.filter(reply => reply.is_error)).toHaveLength(managed ? 1 : 0);
+          if (managed) expect(replies.at(-3).is_error).toBe(true);
+          expect(JSON.stringify(replies.at(-2))).toContain('Native browser reached page');
+        }
         expect(modelInputs[1]).toContain('Native browser reached page');
         expect(JSON.stringify(plane.snapshot)).not.toContain(token);
         expect(fixture.stderr.join('\n')).not.toContain(token);
       } finally {
-        await host.stop(); await browserHost.shutdown();
+        firstHandshake.resolve();
+        if (recover) { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
+        await host.stop(); await browserHost?.shutdown(); await backend?.shutdown();
         server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
         await rm(fixture.temporaryRoot, { recursive: true, force: true });
       }
-    }, 60_000);
+    }, 120_000);
 
     it('consumes realtime followUp at the next model boundary inside the native root turn', async () => {
       const fixture = await createNativeHostFixture('realtime-inbox');

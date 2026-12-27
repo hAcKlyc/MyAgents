@@ -26,6 +26,15 @@ import {
  */
 export type RuntimeType = 'builtin' | 'dsh' | 'claude-code' | 'codex' | 'antigravity';
 
+/** Only a failed start before any prompt, after the worker has been retired. */
+export interface RuntimeStartupFailure {
+  phase: string;
+  reason: 'timeout' | 'cancelled' | 'exited';
+  startedAtMs: number;
+  elapsedMs: number;
+  timeoutMs: number;
+}
+
 /**
  * Distinguishes user-managed CLI runtimes from product-managed runtime-backed
  * providers. Missing source is treated as `system-cli` for existing sessions.
@@ -174,8 +183,8 @@ export function resolveAgentRuntimeSelection(
 
 /**
  * Resolve the **agent-config** effective runtime through the build distribution
- * and its selector policy. Agents without an explicit choice use the configured
- * Default Integrated Runtime; displaying that default does not persist a preference.
+ * and its selector policy. The optional root fallback is for pre-migration data.
+ * New workspaces persist their own preference at creation.
  *
  * SCOPE — this is the spawn runtime for a NEW session (and the pre-session
  * fallback), NOT the authoritative runtime of an EXISTING session. It mirrors

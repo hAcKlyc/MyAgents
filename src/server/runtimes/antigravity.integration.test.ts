@@ -1,8 +1,9 @@
-import { appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, appendFile, chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
-import { setSidecarPort } from "../session-core/sidecar-port";
+import { setSidecarPort } from "../utils/sidecar-port";
 import * as envUtils from "./env-utils";
 import * as subprocess from "../utils/subprocess";
 import {
@@ -10,6 +11,8 @@ import {
   type UnifiedEvent,
 } from "./types";
 import { AntigravityRuntime } from "./antigravity";
+import { PLAYWRIGHT_MCP_PACKAGE_SPEC } from "../../shared/mcpPackages";
+import { fingerprintSessionMcp } from "../session-core/mcp-sync-policy";
 import { computeAntigravityBinaryFingerprint, readAntigravityModelCache } from "./antigravity-model-cache";
 
 // Keep real SDK framing, pipes and process teardown. Only substitute the external executable.
@@ -84,10 +87,6 @@ lines.on('line', line => {
     const promptText = f.params.prompt[0]?.text ?? '';
     const update = (data, sessionId = 'native') => send({method:'session/update',params:{sessionId,update:data}});
     const content = text => ({type:'content',content:{type:'text',text}});
-    if (promptText.includes('/compact')) {
-      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:JSON.stringify(f.params.prompt)}});
-      return reply({stopReason:'end_turn'});
-    }
     if (turn !== undefined && ['steer-permission-race', 'steer-stop-race', 'steer-near-permission'].includes(promptText)) {
       const reject = () => send({
         id:f.id,
@@ -104,6 +103,10 @@ lines.on('line', line => {
     }
     const textChunk = text => ({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
     const auth401Text = '\\n⚠ UNAUTHENTICATED (code 401): Request had invalid authentication credentials. Expected OAuth 2 access token, login cookie or other valid authentication credential. See https://developers.google.com/identity/sign-in/web/devconsole-project.\\n';
+    if (promptText.includes('/compact')) {
+      update(textChunk(JSON.stringify(f.params.prompt)));
+      return reply({stopReason:'end_turn'});
+    }
     if (turn !== undefined && ['steer-auth-predecessor', 'steer-auth-successor', 'steer-auth-late-predecessor', 'steer-auth-rejected'].includes(promptText)) {
       const predecessor = turn;
       turn = f.id;
@@ -465,6 +468,78 @@ it.each([['session/new', true], ['session/resume', true], ['session/new', false]
   },
 );
 
+it('accepts a slow session/new response within the normal startup deadline (#741)', async () => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new')
+    return setTimeout(() => reply({sessionId:'native',configOptions:configOptions()}), 250);
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  processHandle = await runtime.startSession(options, receive);
+  expect(timeout).toHaveBeenCalledWith(60_000);
+  expect(spawn.mock.calls.filter(([argv]) => argv[1] === 'acp')).toHaveLength(1);
+});
+
+it('does not treat a peer -32800 as a local startup timeout (#741)', async () => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new')
+    return send({id:f.id, error:{code:-32800, message:'cancelled', data:{name:'TimeoutError'}}});
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const result = runtime.startSession(options, receive);
+  await expect(result).rejects.toThrow('ACP -32800');
+  await expect(result).rejects.not.toHaveProperty('startupFailure');
+});
+
+it('distinguishes worker exit while opening from local cancellation (#741)', async () => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new') process.exit(7);
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  await expect(runtime.startSession(options, receive)).rejects.toMatchObject({
+    startupFailure: { phase: 'session/new', reason: 'exited' },
+  });
+});
+
+it.each(['initialize', 'session/new', 'session/resume'])('classifies a local %s deadline only after the worker exits (#741)', async method => {
+  const { options, receive, spawn } = await setup();
+  const script = fixture.replace("  if (f.method === 'initialize')", `  if (f.method === '${method}') return;
+  if (f.method === 'initialize')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const deadline = method === 'initialize' ? 30_000 : 60_000;
+  vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => timeout(ms === deadline ? 350 : ms));
+  await expect(runtime.startSession({
+    ...options, startupSignal: new AbortController().signal,
+    ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+  }, receive)).rejects.toMatchObject({
+    startupFailure: { phase: method, reason: 'timeout', timeoutMs: deadline, elapsedMs: expect.any(Number) },
+  });
+  await expect(spawn.mock.results[0].value.exited).resolves.toEqual(expect.any(Number));
+});
+
+it.each(['initialize', 'session/new', 'session/resume'])('cancels a stalled %s before a prompt or native admission', async method => {
+  const { options, receive, spawn } = await setup();
+  const marker = join(directory, 'opening');
+  const script = fixture.replace("  if (f.method === 'initialize')", `  if (f.method === '${method}') {
+    require('node:fs').writeFileSync('opening', '');
+    return setTimeout(() => reply(f.method === 'initialize'
+      ? { protocolVersion: 1, agentCapabilities: {}, authMethods: [] }
+      : { sessionId: 'native', configOptions: configOptions() }), 2500);
+  }
+  if (f.method === 'initialize')`);
+  spawn.mockImplementationOnce((_argv, childOptions) => originalSpawn([process.execPath, '-e', script], childOptions));
+  const cancel = new AbortController();
+  const start = runtime.startSession({
+    ...options, startupSignal: cancel.signal,
+    ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+  }, receive).then(handle => { processHandle = handle; return handle; });
+  await vi.waitFor(() => access(marker), { timeout: 5000 });
+  cancel.abort();
+  await expect(start).rejects.toMatchObject({ startupFailure: { phase: method, reason: 'cancelled' } });
+  await expect(spawn.mock.results[0].value.exited).resolves.toEqual(expect.any(Number));
+});
+
 it("gives native model discovery 30 seconds", async () => {
   const timeout = vi.spyOn(AbortSignal, "timeout");
   vi.spyOn(subprocess, "spawn").mockImplementation((_argv, options) =>
@@ -513,6 +588,73 @@ it("writes one ACP block and adds channel facts only to an explicit /compact fol
     [{ type: "text", text: "/compact" }],
     [{ type: "text", text: "/compact " + commandReminder + "\nkeep $1\nnext" }],
   ]);
+  expect(events.filter(e => e.kind === "turn_complete").map(e => e.compactResult)).toEqual(["unconfirmed", undefined]);
+  expect(events.filter(e => e.kind === "status_change")).toEqual([{ kind: "status_change", state: "compacting" }]);
+});
+
+it("confirms only a fresh native checkpoint on a resumed silent ACP turn", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const nativeId = "a439e68d-ad79-4c24-b603-0ec808a9cb1a";
+  const conversations = join(directory, ".gemini", "antigravity-cli", "conversations");
+  await mkdir(conversations, { recursive: true });
+  const file = join(conversations, nativeId + ".db");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER); INSERT INTO steps VALUES (0,14,3),(1,23,3)");
+    const script = fixture
+      .replace("if (f.method === 'session/new')", `if (f.method === 'session/resume') return reply({sessionId:f.params.sessionId,configOptions:configOptions()});
+      if (f.method === 'session/new')`)
+      .replace("if (promptText.includes('/compact')) {", `if (promptText === '/compact') {
+        const db = new (require('node:sqlite').DatabaseSync)(${JSON.stringify(file)});
+        db.exec("INSERT OR IGNORE INTO steps VALUES (2,14,3),(3,101,3),(4,23,3)");
+        db.close();
+        return reply({stopReason:'end_turn'});
+      }
+      if (promptText.includes('/compact')) {`);
+    spawn.mockImplementationOnce((_argv, config) => originalSpawn([process.execPath, "-e", script], config));
+    processHandle = await runtime.startSession({ ...options, resumeSessionId: nativeId }, receive);
+    for (const count of [1, 2]) {
+      await runtime.sendMessage(processHandle, "/compact", [], { commandReminder: "<system-reminder>channel</system-reminder>" });
+      await expect.poll(() => events.filter(e => e.kind === "turn_complete").length).toBe(count);
+    }
+    expect(events.filter(e => e.kind === "turn_complete")).toEqual([
+      { kind: "turn_complete", status: "completed", compactResult: "success" },
+      { kind: "turn_complete", status: "completed", compactResult: "unconfirmed" },
+    ]);
+    expect(events.some(e => e.kind === "text_delta")).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
+it("keeps a bare /compact interruptible but excludes realtime steering until it settles", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const script = fixture.replace("if (promptText.includes('/compact')) {", `if (promptText === '/compact') { turn = f.id; return; }
+    if (promptText.includes('/compact')) {`);
+  spawn.mockImplementationOnce((_argv, config) => originalSpawn([process.execPath, "-e", script], config));
+  processHandle = await runtime.startSession(options, receive);
+  await runtime.sendMessage(processHandle, "/compact");
+  expect(events).toContainEqual({ kind: "status_change", state: "compacting" });
+  expect(runtime.canSteerMessage(processHandle)).toBe(false);
+  await runtime.interruptTurn(processHandle);
+  await expect.poll(() => events.find(e => e.kind === "turn_complete")?.status).toBe("cancelled");
+  expect(events.find(e => e.kind === "turn_complete")?.compactResult).toBeUndefined();
+  await runtime.sendMessage(processHandle, "steer-root");
+  expect(runtime.canSteerMessage(processHandle)).toBe(true);
+});
+
+it("does not send a conversational continuation after a /compact authentication failure", async () => {
+  const { options, receive, events, spawn } = await setup();
+  const script = fixture.replace("update(textChunk(JSON.stringify(f.params.prompt)))", "update(textChunk(auth401Text))");
+  spawn.mockImplementationOnce((_argv, config) => originalSpawn([process.execPath, "-e", script], config));
+  const adapter = new AntigravityRuntime({ authRetryDelaysMs: [1] });
+  processHandle = await adapter.startSession(options, receive);
+  await adapter.sendMessage(processHandle, "/compact");
+  await expect.poll(() => events.find(e => e.kind === "turn_complete")).toMatchObject({
+    status: "failed", error: expect.stringContaining("401"),
+  });
+  expect(events.some(e => e.kind === "text_delta")).toBe(false);
+  expect(events.find(e => e.kind === "turn_complete")?.compactResult).toBeUndefined();
 });
 
 it("projects real ACP command fields and replaces cumulative output without splitting root text", async () => {
@@ -1288,6 +1430,138 @@ it("propagates session-scoped internal myagents CLI env and bin PATH precedence 
     setSidecarPort(0);
     vi.unstubAllEnvs();
   }
+});
+
+it.each([
+  ['session/new', 'available'], ['session/resume', 'available'],
+  ['session/new', 'no-http'], ['session/new', 'conflict'], ['session/new', 'uncertain'],
+] as const)('projects the Browser on %s only with confirmed ACP HTTP and name availability (%s)', async (method, mode) => {
+  const { options, receive, spawn, events } = await setup();
+  const expected = mode === 'available';
+  await mkdir(join(directory, '.myagents'), { recursive: true });
+  await writeFile(join(directory, '.myagents', 'config.json'), JSON.stringify({ mcpEnabledServers: ['myagents-browser'] }));
+  const code = fixture
+    .replace('agentCapabilities:{', `agentCapabilities:{mcpCapabilities:{http:${mode !== 'no-http'}},`)
+    .replace("  if (f.method === 'session/new')", `  if (f.method === '${method}') {
+      const servers = f.params.mcpServers;
+      const server = servers[0];
+      if (${expected} ? servers.length !== 1 || server.name !== 'myagents-browser' ||
+        server.type !== 'http' || !server.headers.some(h => h.name === 'Authorization' && h.value.startsWith('Bearer '))
+        : servers.length !== 0) return send({id:f.id,error:{code:-32602,message:'incorrect browser projection'}});
+      return reply({sessionId:'native',configOptions:configOptions()});
+    }
+    if (f.method === 'session/new')`);
+  vi.stubEnv('MYAGENTS_SIDECAR_ID', 'product');
+  setSidecarPort(31337);
+  spawn.mockImplementation((argv, config) => {
+    if (argv[1] === 'mcp' || argv[1] === 'plugin') {
+      const output = argv[1] === 'plugin' ? (mode === 'uncertain' ? 'invalid' : '[]')
+        : mode === 'conflict' ? 'NAME TYPE STATUS COMMAND/URL\nmyagents-browser http active loopback'
+        : 'No MCP servers configured.';
+      return { stdout: new Response(output).body, exited: Promise.resolve(0), kill: () => {} } as unknown as subprocess.Subprocess;
+    }
+    return originalSpawn([process.execPath, '-e', code], config);
+  });
+  try {
+    processHandle = await runtime.startSession({
+      ...options,
+      ...(method === 'session/resume' ? { resumeSessionId: 'native' } : {}),
+      mcpServers: [{ id: 'myagents-browser', name: 'Browser', type: 'stdio', isBuiltin: true, command: '__browser_host__' }],
+    }, receive);
+    expect(events.find(e => e.kind === 'mcp_effective_update')).toMatchObject({
+      servers: [{ id: 'myagents-browser', state: expected ? 'unreported' : 'failed', toolCount: 0 }],
+      tools: [],
+    });
+  } finally {
+    setSidecarPort(0);
+  }
+});
+
+it.each(['session/new', 'session/resume'])('rechecks the browser grant before ACP %s after inventory', async method => {
+  const { options, receive, spawn, events } = await setup();
+  const config = join(directory, '.myagents', 'config.json');
+  await mkdir(join(directory, '.myagents'), { recursive: true });
+  await writeFile(config, JSON.stringify({ mcpEnabledServers: ['playwright', 'fixture'] }));
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<number>();
+  const code = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === '${method}') {
+    if (f.params.mcpServers.map(s => s.name).join(',') !== 'fixture')
+      return send({id:f.id,error:{code:-32602,message:'revoked browser or missing ordinary tool'}});
+    return reply({sessionId:'native',configOptions:configOptions()});
+  }
+  if (f.method === 'session/new')`);
+  spawn.mockImplementation((argv, opts) => {
+    if (argv[1] === 'mcp' || argv[1] === 'plugin') {
+      const list = argv[1] === 'mcp';
+      if (list) reached.resolve();
+      return { stdout: new Response(list ? 'No MCP servers configured.' : '[]').body,
+        exited: list ? release.promise : Promise.resolve(0), kill: vi.fn() } as unknown as subprocess.Subprocess;
+    }
+    return originalSpawn([process.execPath, '-e', code], opts);
+  });
+  const ordinary = { id:'fixture', name:'Fixture', type:'stdio' as const, command:'node', isBuiltin:false };
+  const starting = runtime.startSession({
+    ...options, ...(method === 'session/resume' ? { resumeSessionId:'native' } : {}),
+    mcpServers: [ordinary, { id:'playwright', name:'Playwright', type:'stdio', isBuiltin:true,
+      command:'npx', args:[PLAYWRIGHT_MCP_PACKAGE_SPEC, '--isolated'] }],
+  }, receive);
+  await reached.promise;
+  try {
+    // A shared inventory may outlive the browser-only discovery deadline.
+    if (method === 'session/new') await new Promise(resolve => setTimeout(resolve, 450));
+    await writeFile(config, JSON.stringify({ mcpEnabledServers:['fixture'] }));
+  } finally { release.resolve(0); }
+  processHandle = await starting;
+  expect(processHandle.sessionMcpFingerprint).toBe(fingerprintSessionMcp([ordinary]));
+  expect(events.find(e => e.kind === 'mcp_effective_update')).toMatchObject({
+    servers: [{ id:'fixture', state:'unreported' }],
+  });
+});
+
+it.each([[false, false], [true, false], [false, true], [true, true]] as const)(
+  'keeps mixed ACP startup independent of Playwright (queued=%s, denied=%s)', async (queued, denied) => {
+  const { options, receive, spawn, events } = await setup();
+  vi.stubEnv('MYAGENTS_SIDECAR_ID', 'mixed-acp');
+  await mkdir(join(directory,'.myagents'), { recursive:true });
+  await writeFile(join(directory,'.myagents','config.json'), JSON.stringify({mcpEnabledServers:['playwright','fixture']}));
+  const client = await import('../utils/mcp-startup-admission-client');
+  const grant = Promise.withResolvers<void>();
+  const lease = { requestId:'browser', executableIdentity:'browser', runtimeGeneration:1, configGeneration:1, leaseEpoch:1 };
+  const demand = vi.spyOn(client, 'startMcpStartupDemand').mockReturnValue({
+    ...lease, cancel:vi.fn(), ready:queued ? grant.promise.then(() => denied ? null : lease) : Promise.resolve(denied ? null : lease),
+  });
+  const settle = vi.spyOn(client, 'settleMcpStartupLease').mockResolvedValue(true);
+  const code = fixture.replace("  if (f.method === 'session/new')", `  if (f.method === 'session/new') {
+    if (f.params.mcpServers.map(s => s.name).join(',') !== '${queued || denied ? 'fixture' : 'fixture,playwright'}')
+      return send({id:f.id,error:{code:-32602,message:'incorrect MCP admission'}});
+    return reply({sessionId:'native',configOptions:configOptions()});
+  }
+  if (f.method === 'session/new')`);
+  spawn.mockImplementationOnce((_argv, opts) => originalSpawn([process.execPath, '-e', code], opts));
+  processHandle = await runtime.startSession({
+    ...options, mcpServers:[
+      { id:'fixture', name:'Files', type:'stdio', command:'node', isBuiltin:false },
+      { id:'playwright', name:'Playwright', type:'stdio', isBuiltin:true, command:'npx', args:[PLAYWRIGHT_MCP_PACKAGE_SPEC,'--isolated'] },
+    ],
+  }, receive);
+  expect(demand.mock.calls.map(([d]) => [d.priority,d.executables.length])).toEqual([['browser',1]]);
+  expect(settle).not.toHaveBeenCalled();
+  if (denied) {
+    grant.resolve();
+    await vi.waitFor(() => expect(events.findLast(e => e.kind === 'mcp_effective_update')).toMatchObject({
+      servers:[{ id:'fixture',state:'unreported' },{ id:'playwright',state:'failed',errorCode:'MCP_STARTUP_FAILED' }],
+    }));
+    expect(events.some(e => e.kind === 'mcp_runtime_replacement_required')).toBe(false);
+    return;
+  }
+  expect(events.find(e => e.kind === 'mcp_effective_update')).toMatchObject({
+    servers:[{ id:'fixture',state:'unreported' },{ id:'playwright',state:queued ? 'queued' : 'unreported' }],
+  });
+  await runtime.stopSession(processHandle);
+  processHandle = undefined;
+  grant.resolve();
+  await vi.waitFor(() => expect(settle).toHaveBeenCalledExactlyOnceWith(lease,'released'));
+  expect(events.some(e => e.kind === 'mcp_runtime_replacement_required')).toBe(false);
 });
 
 it("emits accurate MCP dispatch semantics instead of status_read_failed", async () => {

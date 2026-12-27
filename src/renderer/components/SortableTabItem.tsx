@@ -52,7 +52,7 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
                 data-dragging:z-10 data-dragging:shadow-lg data-dragging:ring-2 data-dragging:ring-[var(--accent)]/30
                 ${
                   isActive
-                    ? 'bg-[var(--hover-bg)] text-[var(--ink)]'
+                    ? 'bg-[var(--paper-elevated)] text-[var(--ink)] shadow-xs inset-ring-1 inset-ring-[var(--line-subtle)]'
                     : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
                 }
             `}
@@ -68,13 +68,15 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
     >
       <span
         ref={titleRef}
-        className="flex min-w-0 flex-1 items-center text-xs font-medium select-none"
+        className={`flex min-w-0 flex-1 items-center text-xs font-medium select-none${chrome.icon ? ' @container/tab-title' : ''}`}
         aria-label={accessibleTitle}
+        aria-pressed={isActive}
         role="button"
         tabIndex={0}
         aria-description={t('tabs.reorderHelp')}
       >
         {(isRecording || isPaused) && <span className="mr-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--error)]" />}
+        {chrome.icon && <chrome.icon className="mr-1.5 hidden size-3.5 shrink-0 @min-[4rem]/tab-title:block" />}
         <span className="min-w-0 truncate">{chrome.title}</span>
       </span>
 
@@ -104,14 +106,6 @@ export default memo(function SortableTabItem({ tab, chrome, isActive, onSelectTa
       >
         <CloseIcon className="h-3 w-3" />
       </button>
-
-      {/* Active indicator */}
-      {isActive && (
-        <div
-          className="absolute bottom-0.5 left-4 right-4 h-0.5 rounded-full bg-[var(--accent)]/70"
-          data-tab-active-indicator
-        />
-      )}
     </div>
   );
 });

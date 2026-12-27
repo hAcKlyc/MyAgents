@@ -21,7 +21,7 @@
 - **输入法屏障**：`CompositionGate` 归属当前文档，覆盖主编辑器与唯一活跃单元格；触发布局变化的动作会等到 `compositionend` 且 CM 接收最终 DOM 输入后再执行，卸载时取消待执行动作。
 - **全屏可见性与 Tab 隔离**：全屏 portal 位于 Tab DOM 隐藏边界之外，因此宿主从既有的 Tab API scope 与 `TabActiveContext` 派生展示资格。所属 Tab 隐藏时保留文档与全屏状态，但隐藏 portal 与浮动菜单、停止接收新图片，并让关闭快捷键交还给当前活跃 Tab；非 Tab 调用方不受影响。
 - **macOS 编辑菜单撤销 / 重做**：由 `macos_edit_menu` 统一路由——先按真实窗口定位同名应用 WebView，再判断原生 first responder 是否属于该视图（不能枚举 `webview_windows()`，因为添加浏览器子视图后主窗口会被该 API 过滤）。应用编辑面经 Tauri 事件送至当前 WebView 的 bootstrap 监听器并交给焦点元素的 keymap：emit 必须通过系统主队列异步退出 `with_webview` 的 Wry 锁域后再执行，避免内部 eval 重入同一 dispatcher mutex 且保证 Undo / Redo 顺序；监听器需通过 `listenWithCleanup` 的原生 options 显式绑定当前 WebView target（Tauri 的 `Any` 监听器会收到定向 emit）。普通原生文本框沿用 WebKit 历史，外部浏览器子视图与原生对话框保留 AppKit responder 链，复制/剪切/粘贴沿用原生菜单与系统剪贴板事件；禁止用 WebKit undo manager 替代 CM 或 Monaco 的程序化历史。
-- **表格内联编辑与其他编辑入口**：表格 mini 单元格的键盘与 `beforeinput historyUndo/historyRedo` 均委派给父文档历史；退出 mini 单元格的撤销、结构操作或 TSV 粘贴同时将焦点交回主编辑器。选区工具栏仅在非空选区时显示，引用操作通过分隔线与共享 Quote 图标区分格式按钮；表格操作菜单复用 `CustomSelect` 的弹出最小宽度配置避免紧凑触发器截断文案。设置页带 `onSave` 的调用方保留预览 / 编辑入口（底座为 CM 源码模式），不接入工作区图片、watcher 或冲突对比；外部本地文件只读，其余代码文件沿用 Monaco。文件操作的 Context 类型与消费 hook 独立在 `context/fileActionState.ts`，Provider 留在 `FileActionContext.tsx`，避免循环依赖。
+- **表格内联编辑与其他编辑入口**：表格 mini 单元格的键盘与 `beforeinput historyUndo/historyRedo` 均委派给父文档历史；退出 mini 单元格的撤销、结构操作或 TSV 粘贴同时将焦点交回主编辑器。选区工具栏仅在非空选区时显示，引用操作通过分隔线与共享 Quote 图标区分格式按钮；表格操作菜单复用 `CustomSelect` 的弹出最小宽度配置避免紧凑触发器截断文案。设置页带 `settingsDocument` 的调用方保留预览 / 编辑入口（底座为 CM 源码模式），按打开或上次保存时的正文校验，首次创建要求文件不存在，冲突保留草稿并可主动放弃修改、重新加载；不接入工作区图片、watcher 或冲突对比；外部本地文件只读，其余代码文件沿用 Monaco。文件操作的 Context 类型与消费 hook 独立在 `context/fileActionState.ts`，Provider 留在 `FileActionContext.tsx`，避免循环依赖。
 
 ## 文件链接与操作身份
 

@@ -329,19 +329,14 @@ impl SearchEngine {
         workspace_id: Option<&str>,
         limit: usize,
     ) -> Result<TaskSearchResult, String> {
-        let Some(store) = crate::task::get_task_store() else {
-            return Ok(TaskSearchResult {
-                hits: vec![],
-                total: 0,
-            });
-        };
+        let store = crate::task::get_task_store().ok_or("Task store not initialized")?;
         let start = std::time::Instant::now();
         let all = store
-            .list(crate::task::TaskListFilter {
+            .list_for_display(crate::task::TaskListFilter {
                 workspace_id: workspace_id.map(|s| s.to_string()),
                 ..Default::default()
             })
-            .await;
+            .await?;
         let needle = query.trim().to_lowercase();
         let mut hits: Vec<TaskSearchHit> = Vec::new();
         for t in all.into_iter() {

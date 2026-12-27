@@ -50,6 +50,26 @@ describe('buildCliToolsAppend', () => {
     expect(text.toLowerCase()).not.toContain('anydoc');
   });
 
+  it('makes independent work and same-Session follow-up discoverable before loading the skill', () => {
+    const scenarios: InteractionScenario[] = [
+      { type: 'desktop' },
+      { type: 'agent-channel', platform: 'feishu', sourceType: 'private' },
+      { type: 'cron', taskId: 'task-1', aiCanExit: false },
+    ];
+    for (const scenario of scenarios) {
+      const text = buildCliToolsAppend(scenario).replace(/\s+/g, ' ');
+      expect(text).toContain('myagents-task-automation');
+      expect(text).toContain('fresh Session or wake this same Session');
+      expect(text).toContain('even if the user never mentioned scheduling');
+      expect(text).toContain('existing completion callback');
+      expect(text).toContain('finite budget');
+      expect(text).toContain('task wake');
+      expect(text).toContain('Skip help when it covers the request');
+      expect(text).toContain('myagents task <action> --help');
+      expect(text).toContain('--dry-run');
+    }
+  });
+
   it('injects Goal Mode into private user-facing channel prompts', () => {
     const imText = buildCliToolsAppend(
       { type: 'im', platform: 'feishu', sourceType: 'private' },

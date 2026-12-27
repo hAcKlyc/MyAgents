@@ -65,6 +65,8 @@ vi.mock("@/features/agent-network/store", async (original) => ({
 }));
 vi.mock("@/identity/deviceIdentity", () => ({
   getDeviceId: () => "22222222-2222-4222-8222-222222222222",
+  getPlatform: () => "darwin-aarch64",
+  getAppVersionSync: () => "0.6.4",
   preloadDeviceId: async () => undefined,
 }));
 vi.mock("@/utils/openExternal", () => ({
@@ -397,12 +399,15 @@ describe("Agent network account and device management", () => {
     mocks.snapshot = {
       ...mocks.snapshot,
       state: "disconnected",
-      error: { code: "NETWORK_TRANSPORT_FAILED", retryable: false },
+      error: { code: "NETWORK_TRANSPORT_FAILED", stage: "upgrade", retryable: false },
     };
     render(<AgentNetwork />);
     expect(await screen.findByRole("status")).toHaveTextContent(
       "网络连接失败，正在自动重连",
     );
+    expect(screen.getByRole("status")).toHaveTextContent("upgrade");
+    expect(screen.getByRole("status")).toHaveTextContent("NETWORK_TRANSPORT_FAILED");
+    expect(screen.getByRole("status")).toHaveTextContent("WebSocket");
     expect(screen.queryByText(/尚未确认保存结果/)).not.toBeInTheDocument();
     expect(mocks.request).not.toHaveBeenCalled();
     expect(

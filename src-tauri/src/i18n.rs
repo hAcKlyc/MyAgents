@@ -150,6 +150,22 @@ fn persist_to_disk(value: UiLanguage) -> Result<(), String> {
 
 pub fn t<'a>(key: &'a str, locale: SupportedLocale) -> &'a str {
     match (locale, key) {
+        (SupportedLocale::ZhCn, "sessions.waiting") => "MyAgents 正在等待后台会话退出…",
+        (SupportedLocale::EnUs, "sessions.waiting") => "MyAgents is waiting for sessions to finish…",
+        (SupportedLocale::ZhCn, "sessions.migrating") => "MyAgents 正在升级会话索引",
+        (SupportedLocale::EnUs, "sessions.migrating") => "MyAgents is upgrading session history",
+        (SupportedLocale::ZhCn, "sessions.space") => "磁盘空间不足。请保留会话历史和备份，释放空间后重试。",
+        (SupportedLocale::EnUs, "sessions.space") => "Disk full. Keep your history and backups. Free up space and retry.",
+        (SupportedLocale::ZhCn, "sessions.access") => "无法读写会话目录。请检查数据目录权限后重试。",
+        (SupportedLocale::EnUs, "sessions.access") => "Cannot access session storage. Check the data folder permissions and retry.",
+        (SupportedLocale::ZhCn, "sessions.missing") => "会话索引文件缺失。请确认原数据目录可用，保留备份后重试。",
+        (SupportedLocale::EnUs, "sessions.missing") => "Session index files are missing. Keep your backups and reconnect the original data folder before retrying.",
+        (SupportedLocale::ZhCn, "sessions.retry") => "重试",
+        (SupportedLocale::EnUs, "sessions.retry") => "Retry",
+        (SupportedLocale::ZhCn, "sessions.busy") => "上一版本仍在运行。请等待后台会话结束并退出旧程序，然后重试。",
+        (SupportedLocale::EnUs, "sessions.busy") => "The previous version is still running. Wait for background sessions to finish and quit it before retrying.",
+        (SupportedLocale::ZhCn, "sessions.unavailable") => "无法安全打开会话历史。请保留原文件与备份，检查磁盘空间、数据目录权限和索引完整性后重试。",
+        (SupportedLocale::EnUs, "sessions.unavailable") => "Unable to open session history safely. Keep all files and backups. Check disk space, directory permissions and index integrity before retrying.",
         (SupportedLocale::ZhCn, "tray.open") => "打开 MyAgents",
         (SupportedLocale::ZhCn, "tray.recording") => "正在录音…",
         (SupportedLocale::ZhCn, "tray.settings") => "设置",

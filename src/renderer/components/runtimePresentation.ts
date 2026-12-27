@@ -1,10 +1,14 @@
-import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
+import type { RuntimeDetection, RuntimeSource, RuntimeType } from '../../shared/types/runtime';
 
 import antigravityIcon from '@/assets/runtime-icons/antigravity.png';
 import myagentsIcon from '@/assets/runtime-icons/myagents.png';
 import claudeCodeIcon from '@/assets/runtime-icons/claude-code.png';
 import codexIcon from '@/assets/runtime-icons/codex.png';
 import dshIcon from '@/assets/runtime-icons/deepseek-harness.png';
+
+export function isDetectedRuntimeReady(detection?: RuntimeDetection): boolean {
+  return !!detection?.installed && detection.reason !== 'protocol-mismatch';
+}
 
 export function runtimeChoicePatch(choice: RuntimeOption) {
   return choice === 'managed-codex'

@@ -83,7 +83,7 @@ describe('SelectionCommentMenu', () => {
     });
   });
 
-  it('cancels a deferred primary-button open when context-menu intent wins the frame', () => {
+  it.each(['contextmenu', 'unmount'])('cancels the deferred primary-button open on %s', action => {
     const frames = new Map<number, FrameRequestCallback>();
     let nextFrameId = 1;
     vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
@@ -95,7 +95,7 @@ describe('SelectionCommentMenu', () => {
       frames.delete(frameId);
     });
 
-    render(
+    const { unmount } = render(
       <div data-role="assistant">
         <span>selected text</span>
         <a href="https://example.com">external link</a>
@@ -120,7 +120,8 @@ describe('SelectionCommentMenu', () => {
     fireEvent.mouseUp(selectedText, { button: 0 });
     expect(frames).toHaveLength(1);
 
-    fireEvent.contextMenu(screen.getByRole('link', { name: 'external link' }), { button: 2 });
+    if (action === 'unmount') unmount();
+    else fireEvent.contextMenu(screen.getByRole('link', { name: 'external link' }), { button: 2 });
     expect(frames).toHaveLength(0);
 
     expect(screen.queryByRole('button', { name: '引用' })).not.toBeInTheDocument();

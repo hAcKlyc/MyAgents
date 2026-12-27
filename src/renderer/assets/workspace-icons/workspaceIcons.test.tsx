@@ -52,6 +52,7 @@ describe('workspace identity icons', () => {
     expect(resolveWorkspaceIconId('robot')).toBe('robot');
     expect(resolveWorkspaceIconId(getSystemPresetProjectMetadata('mino').icon)).toBe('lightning');
     expect(resolveWorkspaceIconId(PRESET_TEMPLATES.find(t => t.name === 'Mino')?.icon)).toBe('lightning');
+    expect(resolveWorkspaceIconId(PRESET_TEMPLATES.find(t => t.name === 'Timo')?.icon)).toBe('compass');
   });
 
   it('renders the bundled folder when no icon was saved', () => {

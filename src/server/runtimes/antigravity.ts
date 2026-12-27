@@ -30,9 +30,13 @@ import { fingerprintSessionMcp } from "../session-core/mcp-sync-policy";
 import { resolveRemoteMcpTransportConfig } from "../session-core/mcp-template-resolution";
 import { buildMcpStdioLaunchConfig } from "../utils/mcp-command";
 import { classifyToolAttachmentPresentation } from "../utils/tool-result-attachments";
-import { MANAGED_BROWSER_MCP_ID } from "../../shared/browserTools";
+import { authorizedBrowserProjection } from "../utils/browser-mcp-authorization";
+import { browserSafeServers, BROWSER_DISCOVERY_BUDGET_MS, isBrowserPreset } from "../session-core/browser-mcp-policy";
+import { MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from "../../shared/browserTools";
+import { beginNativePlaywrightAdmission } from "./playwright-admission";
 import {
   acquireBrowserCapability,
+  retireBrowserRuntime,
   adoptBrowserProductSession,
 } from "../browser-host/capability-client";
 import { onOAuthCredentialChange, resolveAuthHeaders } from "../mcp-oauth";
@@ -65,13 +69,13 @@ import {
   writeAntigravityModelCache,
 } from "./antigravity-model-cache";
 import type { AskUserQuestionAnswers } from "../../shared/types/askUserQuestion";
-import { getSidecarPort } from "../session-core/sidecar-port";
+import { getSidecarPort } from "../utils/sidecar-port";
 import { ensureShellPath } from "../utils/shell";
 import { maybeSpill, releaseLargeValueRef } from "../utils/large-value-store";
 import { spawn, type SubprocessHandle } from "../utils/subprocess";
 import { NATIVE_CUSTOMIZATION_DIRS, resolveNativeDiscoveryScope } from "./antigravity-skills";
 import { antigravityForm } from "./antigravity-form";
-import { readAntigravityFileResult } from "./antigravity-native-result";
+import { hasAntigravityCompaction, readAntigravityFileResult } from "./antigravity-native-result";
 import { readAntigravityParentAcknowledgements, readAntigravityParentTailStep } from "./antigravity-parent-ack";
 import { antigravityToolResult, presentAntigravityTool } from "./antigravity-tool";
 import { augmentedProcessEnv, resolveCommand } from "./env-utils";
@@ -80,6 +84,7 @@ import {
   isRuntimeModelQueryError,
   RuntimeModelQueryError,
   RuntimeSteerUnavailableError,
+  RuntimeStartupError,
   type AgentRuntime,
   type ResolvedImagePayload,
   type RuntimeDetectionOptions,
@@ -100,10 +105,37 @@ import {
 } from "./tool-attachments";
 import { killWithEscalation } from "./utils/kill-with-escalation";
 
-const rpcDeadline = (ms = 30_000) => ({
-  cancellationSignal: AbortSignal.timeout(ms),
+const rpcDeadline = (ms = 30_000, startup?: AbortSignal) => ({
+  cancellationSignal: startup
+    ? AbortSignal.any([startup, AbortSignal.timeout(ms)])
+    : AbortSignal.timeout(ms),
   stopWaitingOnCancel: true,
 });
+
+// ACP uses -32800 for both peer cancellation and local deadlines. Only
+// the SDK's local rejection carries the exact AbortSignal reason object.
+function startupDeadline(phase: string, timeoutMs: number, startup?: AbortSignal) {
+  const startedAtMs = Date.now();
+  const started = performance.now();
+  const options = rpcDeadline(timeoutMs, startup);
+  return {
+    options,
+    failure(error: unknown, session: AntigravitySession) {
+      const signal = options.cancellationSignal;
+      const local = error instanceof RequestError && error.code === -32800
+        && signal.aborted && error.data === signal.reason;
+      const reason = startup?.aborted ? 'cancelled'
+        : local && signal.reason?.name === 'TimeoutError' ? 'timeout'
+        : session.exited || session.connection.signal.aborted ? 'exited' : undefined;
+      if (!reason) return error;
+      const elapsedMs = Math.round(performance.now() - started);
+      console.warn(`[antigravity] startup phase=${phase} reason=${reason} elapsedMs=${elapsedMs} timeoutMs=${timeoutMs}`);
+      return new RuntimeStartupError(nativeError(error, phase).message, {
+        phase, reason, startedAtMs, elapsedMs, timeoutMs,
+      });
+    },
+  };
+}
 
 async function executable(policy?: RuntimeEnvPolicy, catalogTarget?: SystemCliCatalogTarget) {
   await ensureShellPath();
@@ -434,6 +466,8 @@ interface PromptRun {
   readonly settle: (outcome: PromptSettlement) => void;
   readonly clientUserMessageId?: string;
   readonly steered: boolean;
+  /** Native tail before a standalone /compact. -1 means no reliable baseline. */
+  compactAfterStep?: number;
   userMessageResolved: boolean;
   outcome?: PromptSettlement;
   supersededBy?: PromptRun;
@@ -1107,6 +1141,7 @@ class AntigravitySession implements RuntimeProcess {
     } else {
       this.clearBackgroundTasks();
     }
+    const compactAfterStep = this.activePrompt?.compactAfterStep;
     this.activePrompt = null;
     this.canContinue = status === "completed";
     if (!this.canContinue) {
@@ -1114,7 +1149,14 @@ class AntigravitySession implements RuntimeProcess {
     } else if (this.childLaunches.size && this.lastReplyText.trim()) {
       this.settledParentReplies.push(this.lastReplyText);
     }
-    this.emit({ kind: "turn_complete", status, error });
+    // ACP end_turn also completes ordinary prompts and no-ops. Only a new
+    // native checkpoint can confirm this command, even with no text deltas.
+    if (status === "completed" && compactAfterStep !== undefined) {
+      const confirmed = hasAntigravityCompaction(this.brainDirectory, this.sessionId, compactAfterStep);
+      this.emit({ kind: "turn_complete", status, compactResult: confirmed ? "success" : "unconfirmed" });
+    } else {
+      this.emit({ kind: "turn_complete", status, error });
+    }
   }
   async cancelTurn() {
     if (!this.turnKind) return;
@@ -1136,6 +1178,7 @@ class AntigravitySession implements RuntimeProcess {
       !this.connection.signal.aborted &&
       this.turnKind === "prompt" &&
       this.activePrompt !== null &&
+      this.activePrompt.compactAfterStep === undefined &&
       !this.steering &&
       !this.promptCancellationRequested &&
       this.pending.size === 0 &&
@@ -1408,6 +1451,11 @@ class AntigravitySession implements RuntimeProcess {
   }
   private retryAfterAuthWarning() {
     this.heldTransientAuthWarning = null;
+    // A conversational "continue" would start unrelated work after a command.
+    if (this.activePrompt?.compactAfterStep !== undefined) {
+      this.finishTurn("failed", "Antigravity 压缩时登录失效（HTTP 401），请检查 agy 登录状态后重试");
+      return;
+    }
     if (
       this.consecutiveAuthRetries >= this.authRetryDelaysMs.length ||
       this.totalAuthRetries >= ANTIGRAVITY_MAX_TOTAL_AUTH_RETRIES_PER_TURN
@@ -1531,6 +1579,11 @@ class AntigravitySession implements RuntimeProcess {
       throw new Error("当前 Antigravity CLI 不支持图片输入");
     this.beginTurn('prompt');
     const run = this.createPromptRun();
+    if (!images.length && message.trimEnd() === "/compact") {
+      run.compactAfterStep = this.hasPendingBackgroundWork()
+        ? readAntigravityParentTailStep(this.brainDirectory, this.sessionId)
+        : this.parentPlannerStep;
+    }
     this.activePrompt = run;
     let dispatched!: { resolve(): void; reject(reason: unknown): void };
     const written = new Promise<void>((resolve, reject) => {
@@ -1540,6 +1593,9 @@ class AntigravitySession implements RuntimeProcess {
     this.sendPromptRpc(run, message, images, { dispatched });
     try {
       await written;
+      if (run.compactAfterStep !== undefined && this.activePrompt === run && !this.promptCancellationRequested) {
+        this.emit({ kind: "status_change", state: "compacting" });
+      }
     } finally {
       if (this.dispatched === dispatched) this.dispatched = undefined;
     }
@@ -1667,11 +1723,12 @@ class AntigravitySession implements RuntimeProcess {
     };
   }
   async setOption(configId: string, value: string) {
+    const deadline = this.initialized ? undefined : startupDeadline("session/set_config_option", 30_000);
     const result = await this.connection.agent
       .request(
         "session/set_config_option",
         { sessionId: this.sessionId, configId, value },
-        rpcDeadline(),
+        deadline?.options ?? rpcDeadline(),
       )
       .catch((error) => {
         const offered =
@@ -1689,6 +1746,8 @@ class AntigravitySession implements RuntimeProcess {
         if (error instanceof RequestError && error.code === -32602) {
           throw unsupportedConfigOptionError(configId, value, offered, detail);
         }
+        const failure = deadline?.failure(error, this);
+        if (failure instanceof RuntimeStartupError) throw failure;
         throw nativeError(error, `session/set_config_option(${configId})`);
       });
     this.config = result.configOptions;
@@ -1841,6 +1900,7 @@ export class AntigravityRuntime implements AgentRuntime {
     if (skipPermissions) args.push("--dangerously-skip-permissions");
     const binaryFingerprint = await computeAntigravityBinaryFingerprint(path);
     const catalogObservedAt = performance.timeOrigin + performance.now();
+    options.startupSignal?.throwIfAborted();
     const child = spawn(args, {
       env,
       cwd: options.workspacePath,
@@ -1862,6 +1922,7 @@ export class AntigravityRuntime implements AgentRuntime {
       this.authRetryDelaysMs,
     );
     const agent = s.connection.agent;
+    const deadline = startupDeadline("initialize", 30_000, options.startupSignal);
     try {
       const hello = await agent.request(
         "initialize",
@@ -1874,8 +1935,8 @@ export class AntigravityRuntime implements AgentRuntime {
               ? { elicitation: { form: {} } }
               : {},
         },
-        rpcDeadline(),
-      );
+        deadline.options,
+      ).catch(error => { throw deadline.failure(error, s); });
       if (hello.protocolVersion !== 1)
         throw new Error("Antigravity 需要 ACP v1");
       const caps = hello.agentCapabilities ?? {};
@@ -1905,7 +1966,6 @@ export class AntigravityRuntime implements AgentRuntime {
   ): Promise<AntigravitySession> {
     const agent = s.connection.agent;
     s.emit = emit;
-    s.sessionMcpFingerprint = fingerprintSessionMcp(options.mcpServers ?? []);
     let phase = "initialize";
     try {
       if (options.resumeSessionId && !caps.sessionCapabilities?.resume)
@@ -1921,10 +1981,19 @@ export class AntigravityRuntime implements AgentRuntime {
         throw new Error("当前 Antigravity CLI 不支持 MyAgents 场景指令");
       const servers: McpServer[] = [];
       const projected: McpEffectiveServerSnapshot[] = [];
-      const nativeNames = options.mcpServers?.length
-        ? await readAntigravityMcpNames(path, env, options.workspacePath, s.connection.signal)
+      let browserCapability: Awaited<ReturnType<typeof acquireBrowserCapability>> | undefined;
+      const candidates = browserSafeServers(options.mcpServers ?? []);
+      const playwright = beginNativePlaywrightAdmission("antigravity", options.sessionId, candidates);
+      // ACP reports no per-server terminal status. Opening the Session is
+      // not proof of a handshake; rely on process close or Rust lease expiry.
+      if (playwright) void s.connection.closed.then(() => playwright.settle());
+      const inventorySignal = candidates.length && candidates.every(isBrowserPreset)
+        ? AbortSignal.any([s.connection.signal, AbortSignal.timeout(BROWSER_DISCOVERY_BUDGET_MS)])
+        : s.connection.signal;
+      const nativeNames = candidates.length
+        ? await readAntigravityMcpNames(path, env, options.workspacePath, inventorySignal)
         : undefined;
-      for (const definition of options.mcpServers ?? []) {
+      for (const definition of candidates) {
         const status = {
           id: definition.id,
           desired: true,
@@ -1945,8 +2014,12 @@ export class AntigravityRuntime implements AgentRuntime {
             definition.id === MANAGED_BROWSER_MCP_ID &&
             definition.command === "__browser_host__"
           ) {
+            if (!caps.mcpCapabilities?.http) throw new Error("ACP HTTP MCP unavailable");
+            retireBrowserRuntime();
             await adoptBrowserProductSession(options.sessionId);
             const capability = await acquireBrowserCapability();
+            browserCapability = capability;
+            void s.connection.closed.then(() => retireBrowserRuntime(capability));
             server = {
               ...definition,
               type: "http",
@@ -1978,28 +2051,47 @@ export class AntigravityRuntime implements AgentRuntime {
       if (relatedPaths.length > 0 && !supportsDirectories) {
         console.warn('[antigravity] ACP did not advertise additional workspace directories');
       }
+      // Native inventory and remote authentication can both outlive a
+      // global disable. Only the final synchronous bind may hand over stdio.
+      const granted = authorizedBrowserProjection(candidates);
+      const allowed = new Set(granted.map(server => server.id));
+      if (browserCapability && !allowed.has(MANAGED_BROWSER_MCP_ID)) retireBrowserRuntime(browserCapability, true);
+      s.sessionMcpFingerprint = fingerprintSessionMcp(granted);
+      const visible = projected.filter(server => allowed.has(server.id));
+      const projectedBrowser = visible.find(server =>
+        server.id === STANDARD_PLAYWRIGHT_MCP_ID && server.state === "unreported");
+      if (!projectedBrowser) playwright?.settle();
+      const playwrightQueued = projectedBrowser && playwright?.queued;
+      if (projectedBrowser && (playwrightQueued || playwright?.denied)) {
+        projectedBrowser.state = "queued";
+        allowed.delete(STANDARD_PLAYWRIGHT_MCP_ID);
+      }
       const params = {
         cwd: options.workspacePath,
         ...(supportsDirectories && relatedPaths.length > 0 ? { additionalDirectories: [...relatedPaths] } : {}),
-        mcpServers: servers,
+        mcpServers: servers.filter(server => allowed.has(server.name)),
         _meta: {
           antigravity: {
             systemPrompt: { append: options.systemPromptAppend ?? "" },
           },
         },
       };
+      // Binding can consume an independently warmed transport. Only this
+      // promotion owns the opening RPC, and the catch below retires its child.
+      options.startupSignal?.throwIfAborted();
       phase = options.resumeSessionId ? "session/resume" : "session/new";
-      const opened = options.resumeSessionId
-        ? await agent.request<ResumeSessionResponse>(
+      const deadline = startupDeadline(phase, 60_000, options.startupSignal);
+      const opened = await (options.resumeSessionId
+        ? agent.request<ResumeSessionResponse>(
             "session/resume",
             { ...params, sessionId: options.resumeSessionId },
-            rpcDeadline(60_000),
+            deadline.options,
           )
-        : await agent.request<NewSessionResponse>(
+        : agent.request<NewSessionResponse>(
             "session/new",
             params,
-            rpcDeadline(60_000),
-          );
+            deadline.options,
+          )).catch(error => { throw deadline.failure(error, s); });
       s.sessionId =
         options.resumeSessionId ||
         ("sessionId" in opened && typeof opened.sessionId === "string"
@@ -2038,9 +2130,9 @@ export class AntigravityRuntime implements AgentRuntime {
         s.publishCommands(s.earlyCommands.update);
       s.earlyCommands = undefined;
       const mcpDispatch =
-        projected.length === 0
+        visible.length === 0
           ? ({ state: "settled", releaseReason: "ready" } as const)
-          : projected.some((server) => server.state === "unreported")
+          : visible.some((server) => server.state === "unreported")
             ? ({ state: "released", releaseReason: "status_unreported" } as const)
             : ({ state: "released", releaseReason: "terminal_status" } as const);
       const publishMcp = (configured?: string[]) => emit({
@@ -2049,7 +2141,8 @@ export class AntigravityRuntime implements AgentRuntime {
         catalogGeneration: 1,
         configFingerprint: s.sessionMcpFingerprint,
         dispatch: mcpDispatch,
-        servers: projected,
+        servers: visible.map(server => server === projectedBrowser && playwright?.denied
+          ? { ...server, state: "failed", errorCode: "MCP_STARTUP_FAILED", updatedAt: Date.now() } : server),
         nativeServerNames: configured,
         tools: [],
       });
@@ -2060,8 +2153,8 @@ export class AntigravityRuntime implements AgentRuntime {
         });
       }
       const remote = new Set(
-        options.mcpServers
-          ?.filter(
+        granted
+          .filter(
             (server) =>
               server.type === "http" &&
               !Object.keys(server.headers ?? {}).some(
@@ -2097,6 +2190,15 @@ export class AntigravityRuntime implements AgentRuntime {
       }
       if (options.initialTurn)
         await this.sendMessage(s, options.initialTurn.message, options.initialTurn.images, options.initialTurn);
+      if (playwrightQueued) {
+        playwright?.onLateGrant(() => {
+          if (!s.exited && !s.connection.signal.aborted) {
+            emit({ kind: "mcp_runtime_replacement_required", serverId: STANDARD_PLAYWRIGHT_MCP_ID });
+          }
+        }, () => {
+          if (!s.exited && !s.connection.signal.aborted) publishMcp(nativeNames?.configured);
+        });
+      }
       return s;
     } catch (error) {
       await this.stopSession(s);
@@ -2144,13 +2246,16 @@ export class AntigravityRuntime implements AgentRuntime {
     if (legacyFamilyModel && splitAntigravityFlatModelId(currentModel)?.familyId === id) return;
     const nativeModel = legacyFamilyModel ?? id;
     if (nativeModel === currentModel) return;
+    const deadline = s.initialized ? undefined : startupDeadline("session/set_model", 30_000);
     await s.connection.agent
       .request(
         "session/set_model",
         { sessionId: s.sessionId, modelId: nativeModel },
-        rpcDeadline(),
+        deadline?.options ?? rpcDeadline(),
       )
       .catch((error) => {
+        const failure = deadline?.failure(error, s);
+        if (failure instanceof RuntimeStartupError) throw failure;
         throw nativeError(error, "session/set_model");
       });
     s.selectedModel = nativeModel;

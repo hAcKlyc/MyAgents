@@ -7,7 +7,7 @@ import {
     ensureConfigDir,
     getConfigDir,
     safeLoadJson,
-    safeWriteJson,
+    loadJsonForUpdate,
     createAsyncLock,
 } from './configStore';
 
@@ -40,25 +40,16 @@ export async function loadUserTemplates(): Promise<WorkspaceTemplate[]> {
     }
 }
 
-/** Save user-defined templates to disk */
-async function saveUserTemplates(templates: WorkspaceTemplate[]): Promise<void> {
-    if (isBrowserDevMode()) return;
-
-    try {
-        await ensureConfigDir();
-        const dir = await getConfigDir();
-        const filePath = await join(dir, TEMPLATES_FILE);
-        await safeWriteJson(filePath, templates);
-    } catch (error) {
-        console.error('[templateService] Failed to save user templates:', error);
-        throw error;
-    }
+async function openTemplatesForUpdate() {
+    if (isBrowserDevMode()) return { templates: [] as WorkspaceTemplate[], save: async () => undefined };
+    const { value, save } = await loadJsonForUpdate(TEMPLATES_FILE, isValidTemplatesArray);
+    return { templates: value ?? [], save };
 }
 
 /** Add a user template (metadata only — folder copy is done via Rust command) */
 export async function addUserTemplate(template: Omit<WorkspaceTemplate, 'isBuiltin'>): Promise<WorkspaceTemplate> {
     return withTemplatesLock(async () => {
-        const templates = await loadUserTemplates();
+        const { templates, save } = await openTemplatesForUpdate();
 
         // Check for ID collision
         const existing = templates.findIndex(t => t.id === template.id);
@@ -70,7 +61,7 @@ export async function addUserTemplate(template: Omit<WorkspaceTemplate, 'isBuilt
             templates.push(newTemplate);
         }
 
-        await saveUserTemplates(templates);
+        await save(templates);
         return newTemplate;
     });
 }
@@ -78,9 +69,9 @@ export async function addUserTemplate(template: Omit<WorkspaceTemplate, 'isBuilt
 /** Remove a user template (metadata only — folder deletion is separate) */
 export async function removeUserTemplate(templateId: string): Promise<void> {
     return withTemplatesLock(async () => {
-        const templates = await loadUserTemplates();
+        const { templates, save } = await openTemplatesForUpdate();
         const filtered = templates.filter(t => t.id !== templateId);
-        await saveUserTemplates(filtered);
+        await save(filtered);
     });
 }
 
@@ -90,11 +81,11 @@ export async function updateUserTemplate(
     updates: Partial<Pick<WorkspaceTemplate, 'name' | 'description' | 'icon'>>,
 ): Promise<void> {
     return withTemplatesLock(async () => {
-        const templates = await loadUserTemplates();
+        const { templates, save } = await openTemplatesForUpdate();
         const index = templates.findIndex(t => t.id === templateId);
         if (index >= 0) {
             templates[index] = { ...templates[index], ...updates };
-            await saveUserTemplates(templates);
+            await save(templates);
         }
     });
 }

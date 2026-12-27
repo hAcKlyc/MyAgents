@@ -1,4 +1,50 @@
 {
+  "guide": {
+    "welcome": "欢迎使用 MyAgents",
+    "intro": "我是 Mino，你在这台电脑上的 AI 助理。",
+    "files": {
+      "title": "整理文件，写出报告",
+      "body": "读完文件夹里的访谈和表格，整理出一份调研报告。"
+    },
+    "reports": {
+      "title": "按时跟进，主动汇报",
+      "body": "每周五汇总项目进展，列出还需要你拍板的事。"
+    },
+    "mobile": {
+      "title": "换到手机，接着聊",
+      "body": "绑定微信或飞书私聊，出门后也能继续安排工作。"
+    },
+    "next": "下一步",
+    "skip": "跳过",
+    "close": "关闭",
+    "back": "上一步",
+    "cancel": "取消",
+    "replay": "重新查看欢迎引导",
+    "title": "选择运行环境",
+    "targetTitle": "为默认工作区「{{name}}」选择运行环境",
+    "builtin": "内置的",
+    "configure": "配置 API Key 或登录已有订阅账号",
+    "local": "本机的 Runtime",
+    "scanning": "正在检测",
+    "detecting": "检测中…",
+    "found": "已检测到",
+    "missing": "未检测到",
+    "incompatible": "版本不兼容",
+    "rescan": "重新检测",
+    "timeout": "检测超时",
+    "failed": "检测失败",
+    "retry": "重试",
+    "choose": "请选择运行环境",
+    "settings": "打开模型供应商设置",
+    "start": "使用 {{name}} 开始",
+    "saving": "正在保存…",
+    "preparing": "正在准备工作区…",
+    "workspaceSettings": "设置默认工作区",
+    "changed": "默认工作区或其配置已变化，请重新确认。",
+    "lost": "原选择已不可用，请重新选择运行环境。",
+    "saveFailed": "保存失败，请重试。",
+    "openFailed": "无法打开设置，请关闭部分标签页后重试。"
+  },
   "brand": {
     "providerPrompt": {
       "prefix": "✨ 只需一步，即刻开启 AI 之旅 —",
@@ -142,6 +188,17 @@
       "capSkillsDescription": "文档处理、网页研究、代码开发、视频制作，还能自己创建新技能",
       "hint": "其他设置创建后可在「Agent 设置」中修改"
     },
+    "timo": {
+      "title": "团队伙伴 Timo",
+      "description": "面向团队协作、可持续演进的 AI 伙伴。用 6 份正交设定起步，在真实业务中越用越懂你们。",
+      "intro": "面向多人协作的长期业务搭档，内置 6 份团队设定。主对话、各群聊和私聊的历史彼此独立，共享工作区本地的业务记忆。",
+      "capEvolveTitle": "持续贴合团队演进",
+      "capEvolveDescription": "自动维护项目记忆、群聊上下文与 6 轴设定，越用越懂团队边界",
+      "capMethodsTitle": "内置团队工作法",
+      "capMethodsDescription": "自带冷启动自检、业务调研交付与 Heartbeat 持续跟进能力",
+      "hint": "创建后将打开 Team AI 并显示侧栏入口。可在「Agent 设置」调整记忆与心跳。",
+      "shortcutFailed": "工作区已创建。侧栏入口未能保存，可在「设置 → 关于与帮助 → 实验室」开启 Team AI 面板。"
+    },
     "template": {
       "detailTitle": "模板 · {{name}}",
       "noDescription": "这个模板还没有描述。",
@@ -177,6 +234,7 @@
       "exists": "该文件夹已经存在",
       "archived": "该文件夹已在归档中，可以从归档恢复",
       "createFailed": "创建失败：{{message}}",
+      "activationDeferred": "工作区已创建，启动待完成。可在「Agent 设置」检查记忆和心跳，无需重新创建。",
       "pickFailed": "选择文件夹失败：{{message}}",
       "addTemplateFailed": "添加模板失败：{{message}}",
       "updateTemplateFailed": "保存模板失败：{{message}}",

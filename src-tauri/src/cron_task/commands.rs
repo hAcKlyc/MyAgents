@@ -50,6 +50,8 @@ pub async fn cmd_create_cron_task(config: CronTaskConfig) -> Result<CronTask, St
 pub async fn cmd_create_and_start_cron_task(
     app_handle: tauri::AppHandle,
     config: CronTaskConfig,
+    image_refs: Option<Vec<String>>,
+    image_request_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     if config
         .managed_kind
@@ -61,7 +63,25 @@ pub async fn cmd_create_and_start_cron_task(
     if matches!(&config.schedule, Some(CronSchedule::Loop)) {
         return Err(LOOP_CRON_TASK_ERROR.to_string());
     }
-    let input = task_input_from_cron_config(config)?;
+    let images = image_refs.unwrap_or_default();
+    let creation = if images.is_empty() {
+        None
+    } else {
+        use sha2::{Digest, Sha256};
+        let id = image_request_id.ok_or("Missing image request ID")?;
+        let request = serde_json::to_vec(&(&config, &images)).map_err(|e| e.to_string())?;
+        Some(crate::task::automation::Creation {
+            key_digest: image_creation_key(&id)?,
+            request_digest: format!("{:x}", Sha256::digest(request)),
+            target_at: None,
+        })
+    };
+    let mut input = task_input_from_cron_config(config)?;
+    input.options.image_refs = images;
+    input.options.creation = creation;
+    if input.options.creation.is_some() && input.task_md_content.trim().is_empty() {
+        input.task_md_content = "请查看任务图片。".into();
+    }
     let application = crate::task_application::TaskApplication::from_globals()
         .map_err(|error| error.to_string())?;
     let (task, error) = application
@@ -74,7 +94,8 @@ pub async fn cmd_create_and_start_cron_task(
         "cron:task-started"
     };
     let _ = app_handle.emit(event, serde_json::json!({"taskId": task.id}));
-    Ok(serde_json::json!({"task": task_to_cron(&task), "error": error}))
+    let busy = get_cron_task_manager().is_task_executing(&task.id).await;
+    Ok(serde_json::json!({"task": task_to_cron(&task, busy), "error": error}))
 }
 
 /// Start a scheduled Task and arm its scheduler as one backend use case.
@@ -139,13 +160,32 @@ pub async fn cmd_get_cron_task(task_id: String) -> Result<CronTask, String> {
     get_ordinary_cron_task(manager, &task_id).await
 }
 
-/// Get all cron tasks
+fn image_creation_key(id: &str) -> Result<String, String> {
+    let uuid = uuid::Uuid::parse_str(id).map_err(|_| "Invalid image request ID")?;
+    Ok(format!("desktop-image:{uuid}"))
+}
+
+/// A dropped desktop receipt can be resolved against TaskStore without resubmission.
 #[tauri::command]
-pub async fn cmd_get_cron_tasks() -> Result<Vec<CronTask>, String> {
+pub async fn cmd_get_cron_tasks(image_request_id: Option<String>) -> Result<Vec<CronTask>, String> {
+    if let Some(id) = image_request_id {
+        let store = crate::task::get_task_store().ok_or("Task store not initialized")?;
+        store.ensure_writable()?;
+        let Some(task) = store
+            .find_creation(&image_creation_key(&id)?, Some("personal"))
+            .await
+            .filter(|task| !task.deleted)
+        else {
+            return Ok(Vec::new());
+        };
+        let busy = get_cron_task_manager().is_task_executing(&task.id).await;
+        let cron = task_to_cron(&task, busy);
+        return Ok(if is_managed_cron_task(&cron) { Vec::new() } else { vec![cron] });
+    }
     let manager = get_cron_task_manager();
     Ok(manager
         .get_all_tasks()
-        .await
+        .await?
         .into_iter()
         .filter(|task| !is_managed_cron_task(task))
         .collect())
@@ -157,7 +197,7 @@ pub async fn cmd_get_unmigrated_legacy_cron_tasks() -> Result<Vec<CronTask>, Str
     let manager = get_cron_task_manager();
     Ok(manager
         .get_unmigrated_legacy_tasks()
-        .await
+        .await?
         .into_iter()
         .filter(|task| !is_managed_cron_task(task))
         .collect())
@@ -169,7 +209,7 @@ pub async fn cmd_get_workspace_cron_tasks(workspace_path: String) -> Result<Vec<
     let manager = get_cron_task_manager();
     Ok(manager
         .get_tasks_for_workspace(&workspace_path)
-        .await
+        .await?
         .into_iter()
         .filter(|task| !is_managed_cron_task(task))
         .collect())
@@ -182,7 +222,7 @@ pub async fn cmd_get_session_cron_task(sessionId: String) -> Result<Option<CronT
     let manager = get_cron_task_manager();
     Ok(manager
         .get_active_task_for_session(&sessionId)
-        .await
+        .await?
         .filter(|task| !is_managed_cron_task(task)))
 }
 
@@ -205,7 +245,7 @@ pub async fn cmd_get_cron_runs(
 }
 
 /// Update editable fields of a cron task (name, prompt, schedule, endConditions)
-/// If the task is running, it will be stopped, updated, and restarted.
+/// Enabled plans can be edited while idle. A busy execution blocks the edit.
 #[tauri::command]
 pub async fn cmd_update_cron_task_fields(
     app_handle: tauri::AppHandle,
@@ -222,11 +262,7 @@ pub async fn cmd_update_cron_task_fields(
     delivery: Option<CronDelivery>,
     clear_delivery: Option<bool>,
 ) -> Result<CronTask, String> {
-    // Delegate to the single-source-of-truth implementation in
-    // `update_task_fields`. It handles the stop→apply→restart bounce
-    // uniformly for every caller (Tauri command + Task Center projection),
-    // so changing a running cron's schedule through any surface takes effect
-    // immediately.
+    // The manager validates and applies the patch under the Task control lock.
     let manager = get_cron_task_manager();
     get_ordinary_cron_task(manager, &task_id).await?;
     let mut patch = serde_json::Map::new();

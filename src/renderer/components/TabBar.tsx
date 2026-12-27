@@ -127,7 +127,7 @@ export default memo(function TabBar({
     menuOpen ? 260 : -1,
   );
 
-  const { onPointerDown, onKeyDown, announcement, checkWidth } = useTabReorder(tabs, onReorderTabs);
+  const { onPointerDown, onKeyDown, announcement, checkWidth, revealSelection } = useTabReorder(tabs, onReorderTabs);
 
   // Track scroll state for fade indicators
   const [scrollState, setScrollState] = useState({
@@ -202,18 +202,9 @@ export default memo(function TabBar({
     const container = scrollContainerRef.current;
     if (!container) return;
 
-    // Find the active tab element and scroll it into view
-    const activeTabElement = container.querySelector(
-      `[data-tab-id="${activeTabId}"]`,
-    );
-    if (activeTabElement) {
-      activeTabElement.scrollIntoView({
-        behavior: 'smooth',
-        block: 'nearest',
-        inline: 'nearest',
-      });
-    }
-  }, [activeTabId]);
+    const item = container.querySelector(`[data-tab-id="${activeTabId}"]`);
+    if (item) revealSelection(item);
+  }, [activeTabId, revealSelection]);
 
   const handleWheel = useCallback(
     (event: WheelEvent<HTMLDivElement>) => {
@@ -279,7 +270,7 @@ export default memo(function TabBar({
 
           <div
             ref={scrollContainerRef}
-            className="flex min-w-0 items-center overflow-x-auto scrollbar-none"
+            className="flex min-w-0 items-center overflow-x-auto py-1 scrollbar-none"
             style={{
               gap: TAB_BAR_GAP_PX,
               scrollbarWidth: 'none',
@@ -361,6 +352,7 @@ export default memo(function TabBar({
                               : 'bg-[var(--line-strong)]'
                       }`}
                     />
+                    {chrome.icon && <chrome.icon className="size-4 shrink-0" />}
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-sm font-medium">
                         {chrome.title}

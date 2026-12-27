@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { registerCloseLayer } from '@/utils/closeLayer';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '@/config/types';
@@ -15,7 +16,13 @@ vi.mock('@/components/AgentSettings/sections/AgentChannelsSection', () => ({
 }));
 vi.mock('@/utils/tauriListen', () => ({ listenWithCleanup: vi.fn(async (event, callback, signal) => { mocks.listeners.set(event, callback); signal?.addEventListener('abort', () => { if (mocks.listeners.get(event) === callback) mocks.listeners.delete(event); }); }) }));
 vi.mock('@/hooks/useWorkspaceFileService', () => ({ useWorkspaceFileService: () => ({ openPathExternal: mocks.openPath }) }));
-vi.mock('@/components/WorkspaceConfigPanel', () => ({ default: () => <div data-testid="workspace-config-panel" /> }));
+vi.mock('@/components/WorkspaceConfigPanel', () => ({
+  default: ({ projectId, agentDir, onClose, requestClose }: { projectId: string; agentDir: string; onClose: () => void; requestClose?: boolean }) => (
+    <div data-testid="workspace-config-panel" data-project={projectId} data-path={agentDir} data-closing={requestClose}>
+      <button onClick={onClose}>Close settings</button>
+    </div>
+  ),
+}));
 vi.mock('@/api/sessionClient', () => ({ getSessions: mocks.sessions }));
 vi.mock('@/features/team-ai/client', () => ({ teamChannels: mocks.channels, teamAction: mocks.action, reviewTeamGroup: mocks.review, teamStates: mocks.states, teamPeerConfig: mocks.peerConfig }));
 vi.mock('@/hooks/useRuntimeDetections', () => ({
@@ -46,7 +53,7 @@ const view = (overrides: Partial<TeamPeerConfig> = {}): TeamPeerConfig => ({
     { group: 'Other provider', name: 'Other model', isCurrent: false, appliesNow: false, selection: selectionB },
   ],
   effortChoices: ['low', 'high'],
-  tools: { canManageExtensions: true, mcp: [{ id: 'mcp-a', name: 'Department MCP' }], plugins: [{ id: 'plugin-a', name: 'Department plugin' }], official: [{ id: 'official-a', name: 'Official tool' }] },
+  tools: { canManageExtensions: true, mcp: [{ id: 'mcp-a', name: 'Department MCP' }], plugins: [{ id: 'plugin-a', name: 'Department plugin' }], official: [{ id: 'image-understanding', name: 'Official tool' }] },
   ...overrides,
 });
 const props = () => ({ isActive: true, onCreate: vi.fn(), onSelectProject: vi.fn(), onOpenSession: vi.fn(), onOpenWorkspace: vi.fn() });
@@ -71,6 +78,93 @@ beforeEach(() => {
 });
 
 describe('Team AI list', () => {
+  it('moves selection and keyboard focus together inside the active list', async () => {
+    const user = userEvent.setup();
+    mocks.channels.mockResolvedValue({ channels: [channel, { ...channel, channelId: 'bot-b', peers: [privatePeer] }] });
+    render(<TeamAi {...props()} />);
+    const other = render(<TeamAi {...props()} />);
+    const rows = await within(other.container).findAllByRole('option');
+    expect(rows).toHaveLength(3);
+    const detail = within(other.container).getByRole('main', { hidden: true });
+    rows[0].focus();
+    for (const [key, index] of [
+      ['ArrowDown', 1], ['ArrowDown', 2], ['ArrowDown', 2],
+      ['ArrowUp', 1], ['ArrowUp', 0], ['ArrowUp', 0],
+    ] as const) {
+      await user.keyboard(`{${key}}`);
+      expect(rows[index]).toHaveFocus();
+      expect(rows[index]).toHaveAttribute('aria-selected', 'true');
+      expect(detail).toHaveClass('hidden'); // keep the list visible in the narrow layout
+    }
+    for (const [key, index] of [['{Enter}', 1], [' ', 2]] as const) {
+      rows[index].focus();
+      await user.keyboard(key);
+      expect(rows[index]).toHaveAttribute('aria-selected', 'true');
+      expect(detail).not.toHaveClass('hidden');
+      fireEvent.click(within(detail).getByRole('button', { name: 'teamAi.back' }));
+    }
+  });
+
+  it('locks conflicting writes across contacts but keeps history openable until a failed action settles', async () => {
+    let fail!: () => void;
+    mocks.action.mockImplementationOnce(() => new Promise((_, reject) => { fail = () => reject(new Error('busy')); }));
+    const page = props();
+    render(<TeamAi {...page} />);
+    await selectPeer('Li');
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.new' }));
+    expect(screen.getByRole('button', { name: 'teamAi.creating' })).toBeDisabled();
+    await selectPeer();
+    const create = screen.getByRole('button', { name: 'teamAi.new' });
+    expect(create).toBeDisabled();
+    fireEvent.click(await screen.findByRole('button', { name: /Earlier analysis/ }));
+    expect(page.onOpenSession).toHaveBeenCalledWith(earlier, project);
+    await act(async () => fail());
+    expect(create).toBeEnabled();
+    expect(screen.queryByText('busy')).not.toBeInTheDocument();
+    fireEvent.click(create);
+    await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, { kind: 'new' }));
+  });
+
+  it('scopes shortcuts to one Bot, keeps its channel settings and clears the filter explicitly', async () => {
+    const pending = { ...peer, access: 'pending' as const, name: 'Apply here', id: 'pending', sessionKey: null, sessionId: null, sessionIds: [] };
+    const channels = [
+      { ...channel, peers: [pending, peer, privatePeer] },
+      { ...channel, channelId: 'bot-b', name: 'Other bot', peers: [{ ...pending, name: 'Other request' }] },
+    ];
+    mocks.channels.mockResolvedValue({ channels });
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} projectId={project.id} filter={{ channelId: 'bot-a', kind: 'pending' }} />);
+    await screen.findByRole('option', { name: /Apply here/ });
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('button', { name: 'teamAi.access.allow' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.filters.clear' }));
+    expect(page.onSelectProject).toHaveBeenCalledWith(project.id, undefined);
+    rerender(<TeamAi {...page} projectId={project.id} filter={{ channelId: 'bot-a', kind: 'group' }} />);
+    expect(screen.getAllByRole('option')).toHaveLength(1);
+    expect(screen.getByRole('option')).toHaveTextContent('Planning room');
+    rerender(<TeamAi {...page} projectId={project.id} filter={{ channelId: 'bot-a', kind: 'custom' }} />);
+    expect(screen.queryAllByRole('option')).toHaveLength(0);
+    expect(screen.getByText('teamAi.filters.empty')).toBeInTheDocument();
+    rerender(<TeamAi {...page} projectId={project.id} />);
+    expect(screen.getAllByRole('option')).toHaveLength(4);
+    expect(screen.queryByRole('button', { name: 'teamAi.access.allow' })).toBeNull();
+  });
+
+  it('never applies a stale channel shortcut to the default team when its project is gone', async () => {
+    render(<TeamAi {...props()} projectId="removed" filter={{ channelId: 'bot-a', kind: 'pending' }} />);
+    await screen.findByRole('option', { name: /Planning room/ });
+    expect(screen.getAllByRole('option')).toHaveLength(2);
+    expect(screen.queryByRole('button', { name: 'teamAi.filters.clear' })).toBeNull();
+  });
+
+  it('opens the desktop main chat even without a channel', async () => {
+    mocks.channels.mockResolvedValue({ channels: [] });
+    const open = vi.fn();
+    render(<TeamAi {...props()} onOpenPrimarySession={open} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.primary' }));
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ id: 'workspace' }));
+  });
+
   it('lists every peer flat, most recent first, with its kind and Bot', async () => {
     render(<TeamAi {...props()} />);
     const options = await screen.findAllByRole('option');
@@ -166,6 +260,29 @@ describe('Team AI peer detail', () => {
     await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, { kind: 'new' }));
   });
 
+  it('waits to offer a new Session when a slow refresh overlaps a later write', async () => {
+    const refresh = Promise.withResolvers<SessionMetadata[]>();
+    const save = Promise.withResolvers<{ success: boolean }>();
+    mocks.action.mockResolvedValueOnce({ success: true, peerProfile: 'saved', sessionApply: 'skipped' })
+      .mockReturnValueOnce(save.promise);
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    mocks.sessions.mockReturnValueOnce(refresh.promise);
+    fireEvent.click(within(row('teamAi.runtime')).getByRole('button'));
+    fireEvent.click(await screen.findByText('MyAgents (DeepSeek Harness)'));
+    await waitFor(() => expect(mocks.sessions).toHaveBeenCalledTimes(2));
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
+    expect(mocks.action).toHaveBeenCalledTimes(2);
+
+    await act(async () => refresh.resolve([metadata, earlier]));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    await act(async () => save.resolve({ success: true }));
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.config.needsNewConfirm' }));
+    expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, { kind: 'new' });
+  });
+
   it('asks nothing when the change reached the current Session', async () => {
     mocks.action.mockResolvedValueOnce({ success: true, peerProfile: 'saved', sessionApply: 'applied' });
     render(<TeamAi {...props()} />);
@@ -179,6 +296,45 @@ describe('Team AI peer detail', () => {
     expect(screen.queryByText('teamAi.config.differs')).not.toBeInTheDocument();
   });
 
+  it.each(['peer', 'rebound', 'removed', 'agent'])('drops a delayed new Session confirmation when the target changes (%s)', async change => {
+    let finish!: () => void;
+    mocks.action.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ success: true, peerProfile: 'saved', sessionApply: 'skipped' });
+    }));
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} projectId={project.id} />);
+    await selectPeer();
+    await openConfig();
+    fireEvent.click(within(row('teamAi.runtime')).getByRole('button'));
+    fireEvent.click(await screen.findByText('MyAgents (DeepSeek Harness)'));
+    expect(mocks.action).toHaveBeenCalledOnce();
+    if (change === 'peer') {
+      await selectPeer('Li');
+      expect(screen.getByRole('heading', { name: 'Li' })).toBeVisible();
+    } else if (change === 'agent') {
+      mocks.projects = [project, { ...project, id: 'other', agentId: 'agent-b', path: '/other' }];
+      rerender(<TeamAi {...page} projectId="other" />);
+    } else {
+      mocks.channels.mockResolvedValue({ channels: [{ ...channel,
+        peers: change === 'removed' ? [privatePeer] : [{ ...peer, sessionId: 'session-b' }],
+      }] });
+    }
+    await act(async () => finish());
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(mocks.action).toHaveBeenCalledOnce();
+  });
+
+  it('keeps reset feedback after the sole custom peer leaves the filter', async () => {
+    mocks.channels.mockResolvedValueOnce({ channels: [{ ...channel, peers: [{ ...peer, hasProfile: true }] }] });
+    mocks.peerConfig.mockResolvedValue(view({ custom: true }));
+    render(<TeamAi {...props()} projectId={project.id} filter={{ channelId: channel.channelId, kind: 'custom' }} />);
+    await openConfig();
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.profile.reset' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.profile.resetConfirm' }));
+    expect(await screen.findByText('teamAi.filters.empty')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('teamAi.profile.resetDone');
+  });
+
   it('restores Agent defaults for a peer that owns its settings', async () => {
     mocks.peerConfig.mockResolvedValue(view({ custom: true }));
     render(<TeamAi {...props()} />);
@@ -190,6 +346,23 @@ describe('Team AI peer detail', () => {
     await waitFor(() => expect(mocks.action).toHaveBeenCalledWith('agent', 'bot-a', expect.objectContaining({ sessionKey: peer.sessionKey }), { kind: 'clearProfile' }));
   });
 
+  it('lets a peer remove a globally disabled browser from a saved conflict without editing the Agent', async () => {
+    mocks.peerConfig.mockResolvedValue(view({
+      config: { ...view().config, mcpEnabledServers: ['mcp-a', 'myagents-browser', 'playwright'] },
+      tools: { ...view().tools, mcp: [{ id: 'playwright', name: 'Playwright' }, { id: 'myagents-browser', name: 'Managed' }] },
+    }));
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    expect(await screen.findByText('toolbox.browserSelection.conflict')).toBeInTheDocument();
+    expect(mocks.action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('switch', { name: 'Managed' }));
+    await waitFor(() => expect(mocks.action).toHaveBeenCalledWith('agent', 'bot-a', peer, {
+      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a', 'playwright'], enabledPluginIds: [], enabledOfficialToolIds: [] } },
+    }));
+  });
+
   it('saves each tool toggle as a whole tool set and keeps native CLI extensions read-only', async () => {
     render(<TeamAi {...props()} />);
     await selectPeer();
@@ -197,7 +370,7 @@ describe('Team AI peer detail', () => {
     fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
     fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
     await waitFor(() => expect(mocks.action).toHaveBeenCalledWith('agent', 'bot-a', peer, {
-      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: [], enabledOfficialToolIds: ['official-a'] } },
+      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: [], enabledOfficialToolIds: ['image-understanding'] } },
     }));
   });
 
@@ -209,12 +382,65 @@ describe('Team AI peer detail', () => {
     await openConfig();
     fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
     fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
+    mocks.peerConfig.mockReturnValueOnce(new Promise(() => {}));
     release();
     await waitFor(() => expect(screen.getByRole('switch', { name: 'Department plugin' })).toBeEnabled());
     fireEvent.click(screen.getByRole('switch', { name: 'Department plugin' }));
     await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, {
-      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: ['official-a'] } },
+      kind: 'updateConfig', change: { tools: { mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: ['image-understanding'] } },
     }));
+  });
+
+  it.each(['rejected', 'failed', 'saved', 'recovered'])('uses the last confirmed tools for another toggle (%s)', async outcome => {
+    if (outcome === 'rejected' || outcome === 'recovered') mocks.action.mockRejectedValueOnce('Channel is stopping');
+    else mocks.action.mockResolvedValueOnce({ success: false, peerProfile: outcome, sessionApply: 'failed' });
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    const first = await screen.findByRole('switch', { name: 'Official tool' });
+    const saved = outcome === 'saved' || outcome === 'recovered';
+    if (outcome === 'saved') mocks.peerConfig.mockReturnValueOnce(new Promise(() => {}));
+    if (outcome === 'recovered') {
+      mocks.peerConfig.mockResolvedValue(view({ config: { ...view().config, enabledOfficialToolIds: ['image-understanding'] } }));
+    }
+    fireEvent.click(first);
+    await waitFor(() => expect(mocks.peerConfig).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(first).toHaveAttribute('aria-checked', String(saved)));
+    const second = screen.getByRole('switch', { name: 'Department plugin' });
+    expect(second).toBeEnabled();
+    fireEvent.click(second);
+    await waitFor(() => expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, {
+      kind: 'updateConfig', change: { tools: {
+        mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: saved ? ['image-understanding'] : [],
+      } },
+    }));
+  });
+
+  it('requires a fresh tool set after losing a receipt, including when the first read fails', async () => {
+    mocks.action.mockRejectedValueOnce('lost receipt');
+    render(<TeamAi {...props()} />);
+    await selectPeer();
+    await openConfig();
+    const read = Promise.withResolvers<ReturnType<typeof view>>();
+    mocks.peerConfig.mockReturnValueOnce(read.promise);
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Official tool' }));
+    await waitFor(() => expect(mocks.peerConfig).toHaveBeenCalledTimes(2));
+    const plugin = screen.getByRole('switch', { name: 'Department plugin' });
+    expect(plugin).toBeDisabled();
+    read.reject(new Error('unavailable'));
+    const retry = await screen.findByRole('button', { name: 'teamAi.retry' });
+    mocks.peerConfig.mockResolvedValue(view({ config: { ...view().config, enabledOfficialToolIds: ['image-understanding'] } }));
+    fireEvent.click(retry);
+    await waitFor(() => expect(within(row('teamAi.tools')).getByRole('button')).toBeEnabled());
+    fireEvent.click(within(row('teamAi.tools')).getByRole('button'));
+    fireEvent.click(await screen.findByRole('switch', { name: 'Department plugin' }));
+    expect(mocks.action).toHaveBeenLastCalledWith('agent', 'bot-a', peer, {
+      kind: 'updateConfig', change: { tools: {
+        mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'], enabledOfficialToolIds: ['image-understanding'],
+      } },
+    });
   });
 
   it('says the settings were saved when the current Session could not take them', async () => {
@@ -321,6 +547,40 @@ describe('Team AI header and connected Channels', () => {
     expect(screen.queryByTestId('channel-page')).toBeNull();
   });
 
+  it.each([project.id, undefined])('keeps the opened workspace identity across demotion and a path change (tab=%s)', async projectId => {
+    const other = { ...project, id: 'other', agentId: 'other-agent', path: '/other', name: 'Other Team' };
+    mocks.projects = [project, other];
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} projectId={projectId} />);
+    const open = () => fireEvent.click(screen.getByRole('button', { name: 'teamAi.agentSettings' }));
+    open();
+    const editor = await screen.findByTestId('workspace-config-panel');
+    expect(editor).toHaveAttribute('data-project', project.id);
+    mocks.projects = [{ ...project, path: '/moved', purpose: undefined }, other];
+    rerender(<TeamAi {...page} projectId={projectId} />);
+    expect(screen.getByRole('button', { name: 'teamAi.switchAgent' })).toHaveTextContent('Other Team');
+    expect(editor).toHaveAttribute('data-project', project.id);
+    expect(editor).toHaveAttribute('data-path', '/moved');
+    expect(editor).toHaveAttribute('data-closing', 'false');
+    fireEvent.click(screen.getByRole('button', { name: 'Close settings' }));
+    open();
+    expect(await screen.findByTestId('workspace-config-panel')).toHaveAttribute('data-project', 'other');
+  });
+
+  it('keeps the last workspace editor mounted and requests a guarded close only if the workspace vanishes', async () => {
+    const page = props();
+    const { rerender } = render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.agentSettings' }));
+    const editor = await screen.findByTestId('workspace-config-panel');
+    mocks.projects = [{ ...project, purpose: undefined }];
+    rerender(<TeamAi {...page} />);
+    expect(screen.getByTestId('workspace-config-panel')).toBe(editor);
+    expect(editor).toHaveAttribute('data-closing', 'false');
+    mocks.projects = [];
+    rerender(<TeamAi {...page} />);
+    expect(editor).toHaveAttribute('data-closing', 'true');
+  });
+
   it('never stacks the settings panel under a Channel page, even when reached by keyboard', async () => {
     render(<TeamAi {...props()} />);
     const bots = await screen.findByRole('region', { name: 'teamAi.connectedChannels' });
@@ -365,6 +625,79 @@ describe('Team AI header and connected Channels', () => {
 });
 
 describe('Team AI workspaces', () => {
+  it('keeps the first workspace confirmation on failure and retries the same project', async () => {
+    mocks.projects = [{ ...project, displayName: 'Support', purpose: undefined }];
+    const page = props();
+    let reject!: (error: Error) => void;
+    mocks.patch.mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Support/ }));
+    const dialog = within(screen.getByRole('alertdialog'));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('teamAi.memoryUpdateOn');
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('teamAi.memoryEvolutionOn');
+    const join = dialog.getByRole('button', { name: 'teamAi.join' });
+    fireEvent.click(join);
+    expect(join).toBeDisabled();
+    await act(async () => reject(new Error('Cannot save workspace')));
+    expect(dialog.getByRole('alert')).toHaveTextContent('Cannot save workspace');
+    expect(page.onSelectProject).not.toHaveBeenCalled();
+    fireEvent.click(dialog.getByRole('button', { name: 'teamAi.retry' }));
+    await waitFor(() => expect(page.onSelectProject).toHaveBeenCalledWith(project.id));
+    expect(mocks.patch.mock.calls).toEqual(Array(2).fill([project.id, { purpose: 'team-ai' }, { agentId: project.agentId, purpose: undefined }]));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+  });
+
+  it('keeps a checklist error separate from joining and clears it when dismissed', async () => {
+    const user = userEvent.setup();
+    mocks.projects = [{ ...project, purpose: undefined }];
+    mocks.openPath.mockRejectedValueOnce(new Error('Cannot open folder'));
+    render(<TeamAi {...props()} />);
+    const pick = async () => {
+      await user.click(screen.getByRole('button', { name: 'teamAi.join' }));
+      await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Support department/ }));
+      return within(screen.getByRole('alertdialog'));
+    };
+    const dialog = await pick();
+    await user.click(dialog.getByRole('button', { name: 'teamAi.reviewChecklist' }));
+    expect(await dialog.findByRole('alert')).toHaveTextContent('Cannot open folder');
+    expect(dialog.getByRole('button', { name: 'teamAi.join' })).toBeEnabled();
+    await user.keyboard('{Escape}');
+    expect((await pick()).queryByRole('alert')).toBeNull();
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+
+  it('keeps a retry when the purpose committed but runtime reconciliation failed', async () => {
+    mocks.projects = [{ ...project, displayName: 'Support', purpose: undefined }];
+    mocks.patch.mockRejectedValueOnce(new Error('sync failed'));
+    const page = props();
+    const view = render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
+    fireEvent.click(screen.getByRole('button', { name: /Support/ }));
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'teamAi.join' }));
+    await screen.findByText('sync failed');
+    mocks.projects = [project];
+    view.rerender(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.retry' }));
+    await waitFor(() => expect(page.onSelectProject).toHaveBeenCalledWith(project.id));
+    expect(mocks.patch).toHaveBeenLastCalledWith(project.id, { purpose: 'team-ai' },
+      { agentId: project.agentId, purpose: 'team-ai' });
+  });
+
+  it('withdraws confirmation when another client archives the candidate', () => {
+    const candidate = { ...project, displayName: 'Support department', purpose: undefined };
+    mocks.projects = [candidate];
+    const page = props();
+    const view = render(<TeamAi {...page} />);
+    fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
+    fireEvent.click(screen.getByRole('button', { name: /Support department/ }));
+    expect(screen.getByRole('alertdialog')).toBeVisible();
+    mocks.projects = [{ ...candidate, archivedAt: '2026-10-24T00:00:00Z' }];
+    view.rerender(<TeamAi {...page} />);
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(mocks.patch).not.toHaveBeenCalled();
+  });
+
   it('joins an existing workspace with a usage patch and preserves its identity', async () => {
     mocks.projects = [
       { ...project, displayName: 'Support department', purpose: undefined },
@@ -379,7 +712,9 @@ describe('Team AI workspaces', () => {
     const dialog = screen.getByRole('dialog', { name: 'teamAi.selectWorkspaceTitle' });
     expect(within(dialog).getAllByRole('button')).toHaveLength(2); // close + sole eligible workspace
     fireEvent.click(within(dialog).getByRole('button', { name: /Support department/ }));
-    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('workspace', { purpose: 'team-ai' }));
+    expect(mocks.patch).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: 'teamAi.join' }));
+    await waitFor(() => expect(mocks.patch).toHaveBeenCalledWith('workspace', { purpose: 'team-ai' }, { agentId: project.agentId, purpose: undefined }));
     expect(page.onSelectProject).toHaveBeenCalledWith('workspace');
   });
 
@@ -425,6 +760,35 @@ describe('Team AI workspaces', () => {
 
 
 describe('Team AI live discovery', () => {
+  it('pauses while sidebar settings cover the panel and refreshes on return', async () => {
+    render(<TeamAi {...props()} />);
+    await screen.findAllByRole('option');
+    const reads = mocks.channels.mock.calls.length;
+    let release!: () => void;
+    act(() => { release = registerCloseLayer(() => true, 200, true); });
+    try {
+      fireEvent.focus(window);
+      expect(mocks.channels).toHaveBeenCalledTimes(reads);
+      expect(mocks.listeners.has('im:group-permission-changed')).toBe(false);
+    } finally {
+      act(() => release());
+    }
+    await waitFor(() => expect(mocks.channels).toHaveBeenCalledTimes(reads + 1));
+  });
+
+  it('returns to the filtered list with feedback when the only pending group is approved', async () => {
+    const waiting = { ...peer, access: 'pending' as const, sessionKey: null, sessionId: null, sessionIds: [] };
+    mocks.channels.mockResolvedValueOnce({ channels: [{ ...channel, peers: [waiting] }] })
+      .mockResolvedValue({ channels: [channel] });
+    render(<TeamAi {...props()} projectId={project.id} filter={{ channelId: channel.channelId, kind: 'pending' }} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'teamAi.access.allow' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('teamAi.access.approved');
+    expect(screen.getByText('teamAi.filters.empty')).toBeInTheDocument();
+    expect(screen.queryByText('teamAi.selectPeer')).toBeNull();
+    expect(screen.getByRole('button', { name: 'teamAi.filters.clear' })).toBeEnabled();
+    expect(mocks.review).toHaveBeenCalledWith(channel.channelId, peer.sourceId, 'approve');
+  });
+
   it('refreshes discovered peers immediately on channel config changes', async () => {
     render(<TeamAi {...props()} />);
     await screen.findByRole('option', { name: /Planning room/ });
@@ -486,7 +850,9 @@ describe('Team AI live discovery', () => {
     fireEvent.click(screen.getByRole('button', { name: 'teamAi.access.allow' }));
     expect(mocks.review).toHaveBeenCalledTimes(1);
     await selectPeer('Li');
+    expect(screen.getByRole('button', { name: 'teamAi.new' })).toBeDisabled();
     complete();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'teamAi.new' })).toBeEnabled());
     await waitFor(() => expect(screen.getByRole('heading', { name: 'Li' })).toBeInTheDocument());
     expect(screen.queryByText('teamAi.access.rejected')).not.toBeInTheDocument();
   });

@@ -93,6 +93,14 @@ describe('session-message-preview', () => {
     expect(deriveTurnSummary([user(literal)])).toEqual({ lastTurnPreview: literal, recentUserQueries: [literal] });
   });
 
+  it('keeps oversized user JSON literal when it resembles an assistant tool result', () => {
+    const content = JSON.stringify([{ type: 'tool_use', tool: { id: 't', name: 'Read', result: 'x'.repeat(270_000) } }]);
+    const user = { ...msg(content), role: 'user' as const };
+    expect(shrinkSessionMessageForClient(user)).toBe(user);
+    expect(shrinkReplayContentForClient(content, user.role)).toBe(content);
+    expect(resolveLastVisibleTurnPreview([user]).preview).toBe(content.slice(0, 60));
+  });
+
   it.each(['rest', 'replay-array', 'replay-string'] as const)('preserves every answer block under tool pressure through %s (#665)', (path) => {
     const finalText = '结论'.repeat(372); // 2,232 UTF-8 bytes; small on its own.
     const blocks = [
@@ -106,7 +114,7 @@ describe('session-message-preview', () => {
     ];
     const serialized = JSON.stringify(blocks);
     const projected = path === 'rest' ? shrinkSessionMessageForClient(msg(serialized)).content
-      : shrinkReplayContentForClient(path === 'replay-array' ? blocks : serialized);
+      : shrinkReplayContentForClient(path === 'replay-array' ? blocks : serialized, 'assistant');
     const output = typeof projected === 'string' ? JSON.parse(projected) : projected;
     expect(output.filter((block: { type: string }) => block.type === 'text')).toEqual(blocks.filter(block => block.type === 'text'));
     expect(JSON.stringify(blocks)).toBe(serialized);
@@ -119,7 +127,7 @@ describe('session-message-preview', () => {
       type: 'tool_use', id: `block-${i}`, tool: { id: `tool-${i}`, name: 'Read', result: 'x'.repeat(1000) },
     }));
     const input = [...tools.slice(0, 900), body, ...tools.slice(900)];
-    const output = shrinkReplayContentForClient(input) as typeof input;
+    const output = shrinkReplayContentForClient(input, 'assistant') as typeof input;
     expect(output.find(block => block.id === 'middle')).toEqual(body);
     expect(output.filter(block => block.type !== 'text').length).toBeLessThan(1800);
     expect(Buffer.byteLength(JSON.stringify(output.filter(block => block.type !== 'text')))).toBeLessThan(CLIENT_HISTORY_AUXILIARY_MAX_BYTES);
@@ -312,12 +320,12 @@ describe('session-message-preview', () => {
   describe('shrinkReplayContentForClient', () => {
     it('passes through small string content by reference', () => {
       const s = 'short reply';
-      expect(shrinkReplayContentForClient(s)).toBe(s);
+      expect(shrinkReplayContentForClient(s, 'assistant')).toBe(s);
     });
 
     it('passes through small ContentBlock[] content by reference', () => {
       const blocks = [{ type: 'text', text: 'hi' }];
-      expect(shrinkReplayContentForClient(blocks)).toBe(blocks);
+      expect(shrinkReplayContentForClient(blocks, 'assistant')).toBe(blocks);
     });
 
     it('shrinks an oversized ContentBlock[] but KEEPS the array shape (renderer needs blocks)', () => {
@@ -326,7 +334,7 @@ describe('session-message-preview', () => {
         type: 'tool_use',
         tool: { id: `call_${i}`, name: 'Bash', result: 'output-'.repeat(2000), isLoading: false },
       }));
-      const out = shrinkReplayContentForClient(blocks);
+      const out = shrinkReplayContentForClient(blocks, 'assistant');
 
       expect(Array.isArray(out)).toBe(true); // shape preserved — NOT a JSON string
       const arr = out as Array<{ type: string; tool?: { id?: string; name?: string } }>;
@@ -344,7 +352,7 @@ describe('session-message-preview', () => {
         type: 'tool_use',
         tool: { id: `call_${i}`, name: 'Bash', result: 'output-'.repeat(2000), isLoading: false },
       }));
-      const out = shrinkReplayContentForClient(blocks);
+      const out = shrinkReplayContentForClient(blocks, 'assistant');
 
       expect(Array.isArray(out)).toBe(true);
       expect(Buffer.byteLength(JSON.stringify(out), 'utf8')).toBeLessThanOrEqual(CLIENT_HISTORY_AUXILIARY_MAX_BYTES);
@@ -355,7 +363,7 @@ describe('session-message-preview', () => {
 
     it('preserves oversized plain replay body', () => {
       const big = `HEAD-${'z'.repeat(CLIENT_HISTORY_AUXILIARY_MAX_BYTES)}-TAIL`;
-      const out = shrinkReplayContentForClient(big);
+      const out = shrinkReplayContentForClient(big, 'assistant');
       expect(typeof out).toBe('string');
       expect(out).toBe(big);
     });
@@ -380,4 +388,12 @@ describe('session-message-preview', () => {
 
     expect(result).toEqual({ found: false });
   });
+});
+
+it('keeps a complete emoji at the preview cutoff for plain text and literal user JSON', () => {
+  for (const start of ['', '[{"type":"text","text":"']) {
+    const prefix = start.padEnd(59, 'a') + '😀';
+    const content = prefix + (start ? 'end"}]' : 'end');
+    expect(resolveLastVisibleTurnPreview([{ role: 'user', content }]).preview).toBe(prefix);
+  }
 });

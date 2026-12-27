@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { PetStyleCard } from './FloatingBallPetSettings';
@@ -21,6 +22,34 @@ afterEach(() => {
 });
 
 describe('desktop pet settings preview', () => {
+    it('keeps selection and deletion independent for imported pets', async () => {
+        const user = userEvent.setup();
+        const onSelect = vi.fn();
+        const onDelete = vi.fn();
+        const props = { pack, onSelect, onDelete, removable: true };
+        const view = render(<PetStyleCard {...props} active={false} />);
+        const select = view.getByRole('button', { name: /Preview Pet/ });
+        const remove = view.getByRole('button', { name: 'floatingBallPet.deletePackAria' });
+
+        expect(select).toHaveAttribute('aria-pressed', 'false');
+        await user.tab();
+        await user.keyboard('{Enter}');
+        expect(onSelect).toHaveBeenCalledTimes(1);
+        expect(onDelete).not.toHaveBeenCalled();
+
+        view.rerender(<PetStyleCard {...props} active />);
+        expect(select).toHaveAttribute('aria-pressed', 'true');
+        await user.tab();
+        expect(remove).toHaveFocus();
+        await user.keyboard('{Enter}');
+        expect(onDelete).toHaveBeenCalledTimes(1);
+        expect(onSelect).toHaveBeenCalledTimes(1);
+
+        view.rerender(<PetStyleCard {...props} active deleting />);
+        expect(select).toBeDisabled();
+        expect(remove).toBeDisabled();
+    });
+
     it('is static by default and loops only while pointer or keyboard interaction is active', () => {
         const view = render(
             <PetStyleCard pack={pack} active={false} onSelect={vi.fn()} />,

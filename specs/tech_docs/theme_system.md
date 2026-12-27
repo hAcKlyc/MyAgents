@@ -125,7 +125,7 @@ html[data-theme-id='myagents-default'][data-color-scheme='dark'] { ... }
 
 ### 5.1 设置页选择入口
 
-“设置 → 通用设置 → 界面外观”卡片末尾的主题 `CustomSelect` 从 `themeRegistry.getAcceptedDefinitions()` 读取已通过校验的主题清单，直接按注册表顺序以单层列表展示。选项右侧两枚色块分别展示该主题 light/dark 的 `--button-primary-bg`（由注册表从样式表解析，不在设置页维护第二份色板）。切换主题时仅调用 `ConfigProvider.updateConfig({ themeId, themeSelectionExplicit: true })`，控件始终回显 `ResolvedTheme.themeId`，因此未知 ID 或无效可选包会展示回退后的默认主题。写盘失败不做乐观切换，通过设置页 toast 提示；`appearanceMode` 由外观控件独立保存。
+“设置 → 通用设置 → 界面外观”分组内的主题 `CustomSelect` 从 `themeRegistry.getAcceptedDefinitions()` 读取已通过校验的主题清单，直接按注册表顺序以单层列表展示。选项右侧两枚色块分别展示该主题 light/dark 的 `--button-primary-bg`（由注册表从样式表解析，不在设置页维护第二份色板）。切换主题时仅调用 `ConfigProvider.updateConfig({ themeId, themeSelectionExplicit: true })`，控件始终回显 `ResolvedTheme.themeId`，因此未知 ID 或无效可选包会展示回退后的默认主题。写盘失败不做乐观切换，通过设置页 toast 提示；`appearanceMode` 由外观控件独立保存。
 
 ### 5.2 主窗口运行时
 

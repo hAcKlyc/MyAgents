@@ -3,9 +3,35 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { expect, it } from 'vitest';
-import { decodeAntigravityPlannerToolCalls, readAntigravityFileResult } from './antigravity-native-result';
+import { decodeAntigravityPlannerToolCalls, hasAntigravityCompaction, readAntigravityFileResult } from './antigravity-native-result';
 
 const sessionId = 'e50e1e25-04fd-42f2-89a1-409f99bdc51f';
+
+it('rejects stale, incomplete, ambiguous and unreadable Antigravity compaction evidence', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'agy-compact-'));
+  const conversations = join(directory, 'conversations');
+  const brain = join(directory, 'brain');
+  mkdirSync(conversations);
+  const writer = new DatabaseSync(join(conversations, `${sessionId}.db`));
+  const confirmed = (after: number) => hasAntigravityCompaction(brain, sessionId, after);
+  try {
+    expect(confirmed(0)).toBe(false);
+    writer.exec(`CREATE TABLE steps(idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER);
+      INSERT INTO steps VALUES (0,14,3),(1,23,3),(2,14,3),(3,23,2)`);
+    expect(confirmed(1)).toBe(false);
+    writer.exec('UPDATE steps SET status = 3 WHERE idx = 3');
+    expect(confirmed(1)).toBe(true);
+    expect(confirmed(3)).toBe(false);
+    expect(confirmed(-1)).toBe(false);
+    writer.exec('INSERT INTO steps VALUES (4,14,3),(5,15,3),(6,23,3)');
+    expect(confirmed(3)).toBe(false);
+    expect(confirmed(1)).toBe(false);
+    expect(hasAntigravityCompaction(brain, 'invalid', 1)).toBe(false);
+  } finally {
+    writer.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 function varint(value: number): number[] {
   const bytes: number[] = [];

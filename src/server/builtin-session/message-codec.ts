@@ -1,18 +1,20 @@
+import { browserResultPreview, isProductBrowserTool, PLAYWRIGHT_RESULT_SENTINEL } from '../../shared/browserTools';
+import { parseStoredAssistantBlocks } from '../../shared/sessionTranscript';
 import type { SessionMessage } from '../types/session';
 import type { ContentBlock, MessageWire } from './types';
 
 /** Product filtering is identical for legacy rows and V2 full-block confirmation. */
-export const PLAYWRIGHT_RESULT_SENTINEL = '[playwright_result_stripped]';
+export { PLAYWRIGHT_RESULT_SENTINEL };
 
 export function stripPlaywrightResults(content: ContentBlock[]): ContentBlock[] {
   return content.map(block => {
     if (
       block.type === 'tool_use' &&
-      block.tool?.name.startsWith('mcp__playwright__') &&
+      block.tool && isProductBrowserTool(block.tool.name) &&
       block.tool.result &&
       block.tool.result !== PLAYWRIGHT_RESULT_SENTINEL
     ) {
-      return { ...block, tool: { ...block.tool, result: PLAYWRIGHT_RESULT_SENTINEL } };
+      return { ...block, tool: { ...block.tool, result: browserResultPreview(block.tool.result) } };
     }
     return block;
   });
@@ -50,21 +52,11 @@ export function messageWireToSessionMessage(msg: MessageWire): SessionMessage {
 }
 
 export function sessionMessageToMessageWire(storedMsg: SessionMessage): MessageWire {
-  let parsedContent: string | ContentBlock[] = storedMsg.content;
-  if (storedMsg.content.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(storedMsg.content);
-      if (Array.isArray(parsed)) {
-        parsedContent = parsed as ContentBlock[];
-      }
-    } catch {
-      // Keep as string if parse fails.
-    }
-  }
+  const blocks = parseStoredAssistantBlocks(storedMsg.role, storedMsg.content);
   return {
     id: storedMsg.id,
     role: storedMsg.role,
-    content: parsedContent,
+    content: (blocks as ContentBlock[] | null) ?? storedMsg.content,
     timestamp: storedMsg.timestamp,
     ...(storedMsg.turnId ? { turnId: storedMsg.turnId } : {}),
     ...(storedMsg.transcriptState ? { transcriptState: storedMsg.transcriptState } : {}),

@@ -273,7 +273,10 @@ describe('persisted Agent workspace identity', () => {
   it('registers an existing absolute directory Project-first and is idempotent', async () => {
     state.projects = [];
 
+    state.config.newAgentIntegratedRuntime = 'dsh';
+    state.config.showDevTools = false;
     const first = await registerWorkspaceAgent(workspace());
+    state.config.newAgentIntegratedRuntime = 'claude-agent-sdk';
     const lastOpened = state.projects[0].lastOpened;
     const second = await registerWorkspaceAgent(workspace());
 
@@ -290,6 +293,9 @@ describe('persisted Agent workspace identity', () => {
     });
     expect(state.projects).toHaveLength(1);
     expect(state.config.agents).toHaveLength(1);
+    expect(state.config.agents?.[0]).toMatchObject({
+      runtime: 'dsh', runtimePreference: { family: 'integrated', id: 'dsh' },
+    });
     expect(state.projects[0].lastOpened).toBe(lastOpened);
   });
 

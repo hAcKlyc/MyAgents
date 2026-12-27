@@ -23,6 +23,20 @@ function setup() {
 }
 
 describe('native blocks and product presentation', () => {
+  it('acknowledges only synchronously published V2 text, including identical successive chunks', () => {
+    const { content, presentation } = setup();
+    expect(presentation.record('chat:message-chunk', 'legacy')).toBeUndefined();
+    const publish = vi.fn();
+    const live = new TranscriptPresentation(content, publish);
+    for (const text of ['same', 'same', '汉字'.repeat(50000)]) {
+      publish.mockClear();
+      expect(live.record('chat:message-chunk', text)).toBe(true);
+      expect(publish.mock.calls.map(([op]) => op.kind === 'text-append' ? op.text : '').join('')).toBe(text);
+    }
+    expect(live.record('chat:message-chunk', '')).toBeUndefined();
+    expect(live.record('chat:thinking-chunk', { delta: 'think' })).toBeUndefined();
+  });
+
   it('retains Provider tool identity in canonical content across display segmentation', async () => {
     const { writer, content, presentation } = setup();
     presentation.record('chat:server-tool-use-start', { id: 'provider-tool', name: 'image_generation', input: {},

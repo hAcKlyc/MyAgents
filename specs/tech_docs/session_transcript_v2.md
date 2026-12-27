@@ -4,7 +4,7 @@
 
 ## 格式与创建
 
-`sessions.json` 中的 `transcriptFormat: 2` 将会话固定到 `sessions-v2/<id>.jsonl`。不含该字段的旧会话沿用 `sessions/<id>.jsonl` / `.json`（V1）原有读写与兼容路径。所有新建与 Fork 目标一律采用 V2，不提供自动迁移、双写或 V2 → V1 降级；遇到未知版本、元数据与文件冲突或文件缺失时仅报告不可安全保存，不猜测另一份历史。
+[SQLite 元数据](session_architecture.md#session-index)中的 `transcriptFormat: 2` 将会话固定到 `sessions-v2/<id>.jsonl`。不含该字段的旧会话沿用 `sessions/<id>.jsonl` / `.json`（V1）原有读写与兼容路径。所有新建与 Fork 目标一律采用 V2，不提供自动迁移、双写或 V2 → V1 降级；遇到未知版本、元数据与文件冲突或文件缺失时仅报告不可安全保存，不猜测另一份历史。
 
 - **创建与绑定**：`createSessionMetadata` 与绑定模块的 `prepare / commit` 锁定会话身份。新会话先建立内存活跃视图，文件与元数据由后台异步落盘，磁盘写故障不撤销已接收的 AI 请求。`updateSessionMetadataForBinding` 以当前执行绑定做 CAS 校验；产品编辑 `updateSessionMetadata` 仍在锁内重读磁盘；Global Sidecar 创建未打开会话时经 `publishSessionForHandoff` 发布并释放 writer。
 - **跨进程一致性**：元数据尚未落盘的窗口期内，Rust 沿活跃或恢复中的 Session Sidecar 保留既定 Runtime 与来源，不回落到 Agent 默认值。跨进程续聊优先看 `SidecarManager` 的逻辑持有者，无持有者时才以磁盘索引判断失效；IM / Heartbeat、Task single-session、Inbox / watch 与评论均遵循同一生命周期门禁。冷读元数据或空历史不创建目录。
@@ -29,6 +29,10 @@
 <a id="生命周期与显式操作"></a>
 ## 生命周期与显式操作
 
+Sidecar 退出时，`drainSessionTranscripts` 在同一截止时间内等待所有活跃 writer，包括等待期间新增的正文和仅有元数据的提交。全部追平后才一起撤销。已损坏但只读的冷历史没有新增保存义务。失败保留 writer 并向调用方报错。此保证限于进程内，不能据此推断宿主退出、自动更新或系统终止都可取消。
+
+排查积压时一起看 `pendingRevisions`、`oldestMs`、`writingThrough` 和 `unconfirmedBytes`。队列清空时可能仍有在途写入，元数据提交可以是零字节，重写基线时未知大小记作 `null`。
+
 冷恢复始终在文件锁下等待真实读盘结果，不用超时捏造空基线；临时 IO 错误保留错误并允许后续重试，仅已验证格式错误才标为不完整来源。显式截断由 writer 在替换视图的同一 revision 发出 `messages-remove`，同步清理内部身份引用。冷恢复仅在旧执行持有者已失效后派生 `interrupted` 状态（未结束工具保留已观察输出并停掉 loading，不关掉仍活跃的后台子任务）。
 
 进程内切换真实绑定前，`setCurrentProductSessionId` 调用 `releaseSessionTranscriptForBinding` 在截止时间内刷盘并停用旧 writer（物理 IO 未结束无法安全停用时保留原 writer 与旧绑定）。
@@ -38,7 +42,7 @@ Fork / Rewind / Retry 的跨 Runtime 通用语义与原生边界见 [`session_ar
 - **Rewind**：先检查来源并通过 `flushForMutation` 等待在途未落盘变更，再执行原生与文件操作；本次提交同样等待真实 IO 并核对游标与绑定（无业务超时截断）。目标实时/原生绑定确定后，普通对话继续使用目标，磁盘发布由后台补齐。
 - **Fork**：经 `publishForkSession` 创建隐藏的 `prepared` 目标、复制用户与工具附件、生成校验完整 V2 baseline，最后解除 `prepared`；来源不完整或附件缺失直接报错；失败仅清理未发布资源，元数据发布后不删目标。
 - **Retry**：复用 Rewind 的截断提交与普通消息写入；V2 writer 在截断时发出删除操作，V1 发布 `chat:messages-retracted`，均先删旧消息再接收重放。
-- **Delete 与进程退出**：Delete 必须先完成持有者/空闲检查并确认原 Node 进程退出后才由 Global Sidecar 删除文件。`SIGINT / SIGTERM` 执行有截止时间的 `drainSessionTranscripts`，强杀恢复已提交前缀。
+- **Delete 与进程退出**：Delete 必须先完成持有者/空闲检查并确认原 Node 进程退出后才由 Global Sidecar 提交[删除与清理记录](session_architecture.md#session-index)，随后清理文件。等待完整删除结果，不提前返回超时并留下仍可能删除数据的后台操作。`SIGINT / SIGTERM` 执行有截止时间的 `drainSessionTranscripts`，强杀恢复已提交前缀。
 
 ## DSH 原生执行与 V2 对账
 
@@ -53,6 +57,8 @@ DSH 同样使用 V2 实时视图与后台 writer（含 `origin: 'collaboration'`
 
 ### 大载荷溢出与 SSE 建连恢复
 
+内置和外部 Runtime 的普通流式正文，只有在本次 `TranscriptPresentation.record` 同步完整发布 V2 文本追加后，才省略对应的旧 `chat:message-chunk`。V1、未确认发布和非流式路径保留原发送行为。相同文本可以连续出现，不按字串去重。连接顺序与上限见[大载荷处理](pit_of_success.md#maybespill)。
+
 - **内容裁剪与溢出引用**：历史 REST、重放与实时快照共用 256 KiB 预算，仅裁剪工具与思考预览，不裁剪用户或助手正文。单条 `chat:init` / `chat:message-replay` / `chat:transcript-operation` JSON 超过 256 KiB 时，由 SSE 队列串行写入 `/refs/:id`（1 小时 TTL，非持久历史）并发送 `sse-payload-ref` 包装事件，仅允许队首异步写入以保 revision 顺序；失败或队列超限直接断连重试，绝不跳过正文继续发增量。终态通知事件不走该包装，由 Rust 直接读取。
 - **客户端解析与建连基线**：`SseConnection` 在业务分发前自动拉取 ref 全文并阻塞同连接后续事件；断连或换代即取消旧拉取，异常按有上限退避持续重试（仅 surface 主动断开才停止）。SSE 建连以 `getStreamReplaySnapshot({ includeHistory: false })` 发送状态、实时行与 `snapshotRevision`：与前端基线一致则直接接增量，存在缺口（即使后端已空闲）则经 REST 分页恢复（`pending → real` 重连需在 App 接受新身份后触发恢复）。
 - **实时订阅与首条消息**：Runtime 获取 writer 时即订阅规范操作，保证冷会话首条输出有序入流；V2 用户正文以 `message-create` 为准，`live-user-echo` 仅同步受理状态并保留本地附件预览。Chat Tab 与桌宠共用 `transcriptDisplay`、`transcriptToolDisplay`、`liveRevisionFence` 与保存状态 toast（故障 5 秒、恢复 3 秒，按 Session/incident 去重，只有真实落盘且缺口消除才算恢复）。
@@ -64,6 +70,8 @@ DSH 同样使用 V2 实时视图与后台 writer（含 `origin: 'collaboration'`
 - 发送失败保留带失败标记的临时气泡与完整重试上下文（不提供 native rewind，问题已回答状态仅从规范用户行派生）；点击重发走普通发送并替换该临时气泡，正式消息才走 `SessionEngine` retry。该临时状态绑定当前 Tab，切换会话清除、`pending → real` 保留。
 
 ### 桌面历史分页与搜索索引
+
+`session-read` 仅从有效正数 `limit` 的 V2 分页响应中移除全量 `transcriptTurns`。原始数据、完整读取、仅指定 `from` 的请求和 V1 均保留原行为。统计和逐轮详情走各自的完整读取入口，不能从当前可见的若干行推断总量。
 
 文件读端按 UTF-8 流分块扫描换行并累计未完记录字节数后交解码器校验；V2 分页接口先按范围筛选消息 ID 再转换载荷，并在同一同步边界读取 writer 元数据与行数据。排查桌面冷打开首屏延迟时，可关联同一 Tab 的 `history_page_requested` → Rust HTTP 转发 → `history_page_encoded` → `history_response_decoded` → `history_rows_visible` 日志。
 

@@ -6,6 +6,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { useState } from 'react';
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "@/i18n";
@@ -23,6 +24,7 @@ const settingsMocks = vi.hoisted(() => ({
   patchProxySettings: vi.fn(),
   refreshConfig: vi.fn(),
   apiPostJson: vi.fn(),
+  apiGetJson: vi.fn(),
   invoke: vi.fn(),
 }));
 
@@ -110,7 +112,7 @@ vi.mock("@/config/configService", async () => {
 
 vi.mock("@/api/apiFetch", () => ({
   apiFetch: vi.fn().mockResolvedValue({ ok: true, json: async () => ({}) }),
-  apiGetJson: vi.fn().mockResolvedValue({ success: true, data: {} }),
+  apiGetJson: settingsMocks.apiGetJson,
   apiPostJson: settingsMocks.apiPostJson,
 }));
 
@@ -167,27 +169,130 @@ describe('Ubuntu settings availability', () => {
       antigravity: { installed: false },
       'claude-code': { installed: false }, codex: { installed: false },
     } : undefined);
+    settingsMocks.apiGetJson.mockResolvedValue({ success: true, data: {} });
     settingsMocks.apiPostJson.mockResolvedValue({ success: true, data: { models: [] } });
     await i18n.changeLanguage('en-US');
   });
 
+  it.each([
+    {
+      current: 'Simplified Chinese',
+      choices: ['System', 'Simplified Chinese', 'English'],
+      next: 'English',
+      patch: { uiLanguage: 'en-US' },
+    },
+    {
+      current: 'System default browser',
+      choices: ['Built-in browser', 'System default browser'],
+      next: 'Built-in browser',
+      patch: { openChatLinksInSystemBrowser: false },
+    },
+  ])('preserves the General selector for $current across dismissal and selection', async ({ current, choices, next, patch }) => {
+    const user = userEvent.setup();
+    settingsMocks.config.uiLanguage = 'zh-CN';
+    settingsMocks.config.openChatLinksInSystemBrowser = true;
+    const { container } = render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const trigger = await screen.findByRole('button', { name: current });
+    await user.click(trigger);
+    // The options are portaled, separate from the trigger and appearance mode buttons.
+    const options = screen.getAllByRole('button').filter(button => !container.contains(button));
+    expect(options.map(item => item.textContent)).toEqual(choices);
+    expect(options.filter(item => item.querySelector('[data-selected-indicator]')).map(item => item.textContent))
+      .toEqual([current]);
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+    expect(settingsMocks.updateConfig).not.toHaveBeenCalled();
+
+    await user.click(trigger);
+    await user.click(screen.getByRole('button', { name: next }));
+    expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith(patch);
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
+  });
+
+  it('orders reading and startup controls, hiding the browser override when it has no effect', async () => {
+    settingsMocks.config.openChatLinksInSystemBrowser = false;
+    const view = () => <ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>;
+    const { rerender } = render(view());
+    const labels = Array.from(document.querySelectorAll('.settings-label'), node => node.textContent);
+    expect(labels.slice(3, 9)).toEqual([
+      'Reading size', 'Open web links in', 'Launch at login', 'Default workspace',
+      'Minimize to tray', 'Always prevent sleep',
+    ]);
+    expect(screen.getByText('Ctrl-click to open in the system browser.')).toBeInTheDocument();
+    settingsMocks.config = { ...settingsMocks.config, openChatLinksInSystemBrowser: true };
+    rerender(view());
+    expect(screen.queryByText('Ctrl-click to open in the system browser.')).not.toBeInTheDocument();
+  });
+
+  it('keeps the tray explanation and saves ordinary switches without success toasts', async () => {
+    const user = userEvent.setup();
+    settingsMocks.config.minimizeToTray = true;
+    settingsMocks.config.forceWakeLock = false;
+    render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const tray = screen.getByRole('button', { name: 'Minimize to tray' });
+    expect(tray).toHaveAccessibleDescription('Keep running in the background when the window closes.');
+    await user.click(tray);
+    await user.click(screen.getByRole('button', { name: 'Always prevent sleep' }));
+    expect(settingsMocks.updateConfig.mock.calls).toEqual([[{ minimizeToTray: false }], [{ forceWakeLock: true }]]);
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('reveals only the latest successful log export and clears stale paths on retry', async () => {
+    const user = userEvent.setup();
+    const path = '/tmp/MyAgents-logs-2026-01-02-2.zip';
+    render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
+    const button = await screen.findByRole('button', { name: 'Export logs' });
+    settingsMocks.apiGetJson.mockResolvedValueOnce({ success: true, path });
+    vi.stubGlobal('__TAURI__', {});
+    try {
+      await user.click(button);
+      expect(settingsMocks.apiGetJson).toHaveBeenCalledWith('/api/logs/export');
+      await user.click(await screen.findByRole('button', { name: 'Show in Folder' }));
+      expect(settingsMocks.invoke).toHaveBeenCalledWith('cmd_open_path_external', { fullPath: path, workspace: null });
+      settingsMocks.apiGetJson.mockRejectedValueOnce(new Error('archive failed'));
+      await user.click(button);
+      expect(await screen.findByText('Export failed. Please try again.')).toBeInTheDocument();
+      expect(screen.queryByText('Show in Folder')).not.toBeInTheDocument();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('uses the Agent workspace selector and the same defaultWorkspacePath as Launcher', async () => {
+    const user = userEvent.setup();
     const project = (id: string, displayName: string, extra: Partial<Project> = {}): Project => ({
       id, name: id, displayName, path: `/agents/${id}`, lastOpened: '2026-10-02T00:00:00Z',
       providerId: null, permissionMode: null, ...extra,
     });
-    stableProjects.push(project('alpha', 'Agent Alpha'), project('beta', 'Agent Beta'),
+    stableProjects.push(project('beta', 'Agent Beta'), project('alpha', 'Agent Alpha'),
+      project('gamma', 'Agent Gamma', { lastOpened: '2026-10-03T00:00:00Z' }),
       project('hidden', 'Hidden Agent', { hidden: true }),
       project('archived', 'Archived Agent', { archivedAt: '2026-10-01T00:00:00Z' }));
     settingsMocks.config.defaultWorkspacePath = '/agents/alpha';
     render(<ToastProvider><Settings mode="settings" initialSection="general" isActive /></ToastProvider>);
     const trigger = await screen.findByRole('button', { name: 'Agent Alpha' });
-    fireEvent.click(trigger);
+    await user.click(trigger);
     expect(screen.getByText('Agent Workspaces')).toBeInTheDocument();
     expect(screen.queryByText('Hidden Agent')).not.toBeInTheDocument();
     expect(screen.queryByText('Archived Agent')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: /Agent Beta/ }));
-    await waitFor(() => expect(settingsMocks.updateConfig).toHaveBeenCalledWith(expect.objectContaining({ defaultWorkspacePath: '/agents/beta' })));
+    const options = screen.getAllByRole('button', { name: /^Agent (Alpha|Beta|Gamma)/ }).filter(item => item !== trigger);
+    expect(options).toHaveLength(3);
+    expect(options[0]).toHaveAccessibleName(/Agent Alpha/);
+    expect(within(options[0]).getByText('Default')).toBeInTheDocument();
+    expect(options[1]).toHaveAccessibleName(/Agent Gamma/);
+    expect(options[2]).toHaveAccessibleName(/Agent Beta/);
+    expect(options.map(item => item.getAttribute('aria-pressed'))).toEqual(['true', 'false', 'false']);
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(settingsMocks.updateConfig).not.toHaveBeenCalled();
+    await user.click(trigger);
+    await user.click(screen.getByRole('button', { name: /Agent Beta/ }));
+    expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith({
+      defaultWorkspacePath: '/agents/beta', defaultWorkspaceProjectId: 'beta',
+    });
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('redirects a saved desktop-pet route and removes unsupported/update controls without changing config', async () => {
@@ -253,9 +358,10 @@ describe('Ubuntu settings availability', () => {
     expect(screen.queryByText(String(i18n.t('general.defaultRuntimeTitle', { ns: 'settings' })))).not.toBeInTheDocument();
   });
 
-  it('keeps the default Runtime in General without requiring Developer mode', async () => {
+  it('shows the new workspace runtime only with Developer mode enabled', async () => {
     settingsMocks.linux = false;
-    render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+    settingsMocks.config.newAgentIntegratedRuntime = 'dsh';
+    const { rerender } = render(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
 
     const navigation = screen.getByRole('navigation');
     const developerLabel = String(i18n.t('sidebar.nav.developer', { ns: 'settings' }));
@@ -270,9 +376,16 @@ describe('Ubuntu settings availability', () => {
     expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
     fireEvent.click(developerTab);
 
-    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
-    fireEvent.click(within(navigation).getByRole('button', { name: String(i18n.t('sidebar.nav.general', { ns: 'settings' })) }));
     expect(screen.getByText(runtimeLabel)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'MyAgents (DeepSeek Harness)' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: String(i18n.t('about.developer.devModeTitle', { ns: 'settings' })) }));
+    expect(settingsMocks.updateConfig).toHaveBeenCalledExactlyOnceWith({ showDevTools: false });
+    settingsMocks.config = { ...settingsMocks.config, showDevTools: false };
+    rerender(<ToastProvider><Settings mode="settings" initialSection="about" isActive /></ToastProvider>);
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
+    expect(settingsMocks.config.newAgentIntegratedRuntime).toBe('dsh');
+    fireEvent.click(within(navigation).getByRole('button', { name: String(i18n.t('sidebar.nav.general', { ns: 'settings' })) }));
+    expect(screen.queryByText(runtimeLabel)).not.toBeInTheDocument();
     expect(screen.getByText(String(i18n.t('general.agentFeaturesTitle', { ns: 'settings' })))).toBeInTheDocument();
     fireEvent.click(developerTab);
     expect(screen.getByText(String(i18n.t('about.developer.devModeTitle', { ns: 'settings' })))).toBeInTheDocument();

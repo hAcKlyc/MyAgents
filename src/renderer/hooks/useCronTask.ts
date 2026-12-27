@@ -1,8 +1,10 @@
 // Hook for managing cron task state within a Tab
 import { useState, useCallback, useRef, useEffect } from 'react';
+import type { ImageAttachment } from '@/components/chat-input/types';
 import type { CronTask, CronTaskConfig, CronDelivery, CronEndConditions, CronRunMode, CronSchedule, ScheduledTaskKind } from '@/types/cronTask';
 import type { RuntimeConfig, RuntimeType } from '../../shared/types/runtime';
 import {
+  type ReadCronDraft,
   createAndStartCronTask,
   stopCronTask,
   getCronTask,
@@ -86,6 +88,9 @@ export interface UseCronTaskOptions {
   sessionId: string;
   /** Resolve the owning Tab to a durable Session before single-session Task creation. */
   materializeOwner: () => Promise<{ sessionId: string; workspacePath: string }>;
+  /** Creation committed. Keep the task as the retry target even when arming failed. */
+  onStartFailure?: (message: string) => void;
+  onCancelFailure?: (taskId: string) => void;
   /** Callback when task completes (stops) */
   onComplete?: (task: CronTask, reason?: string) => void;
   /** Callback when a single execution completes (task may continue running) */
@@ -114,7 +119,6 @@ export function useCronTask(options: UseCronTaskOptions) {
 
   // Track component mount state to prevent setState after unmount
   const mountedRef = useRef(true);
-  const pendingStartRef = useRef<{ canceled: boolean } | null>(null);
 
   // Refs for Tauri event handlers to avoid recreating listeners on handler changes
   // These refs are updated when handlers change, but the listeners always call through refs
@@ -174,16 +178,7 @@ export function useCronTask(options: UseCronTaskOptions) {
 
   // Disable cron mode (cancel before starting)
   const disableCronMode = useCallback(() => {
-    if (pendingStartRef.current) pendingStartRef.current.canceled = true;
     setState(initialState);
-  }, [setState]);
-
-  // Update config while in cron mode (before task starts)
-  const updateConfig = useCallback((config: Partial<CronTaskState['config']>) => {
-    setState(prev => ({
-      ...prev,
-      config: prev.config ? { ...prev.config, ...config } : null,
-    }));
   }, [setState]);
 
   // Update config for a running task (preserves task state)
@@ -212,6 +207,14 @@ export function useCronTask(options: UseCronTaskOptions) {
     ));
   }, [setState, stateRef]);
 
+  // Both standalone and current-session sends use the synchronous draft owner.
+  // An explicit cancellation still wins if the Tab closes before the receipt.
+  const draftState = useCallback((config: NonNullable<CronTaskState['config']>): ReturnType<ReadCronDraft> => {
+    if (stateRef.current.task) return 'detached';
+    if (stateRef.current.config !== config) return 'canceled';
+    return mountedRef.current ? 'active' : 'detached';
+  }, [stateRef]);
+
   // Create and start the cron task
   // Optional prompt parameter allows caller to pass the prompt directly,
   // avoiding React state update timing issues (stale closure problem).
@@ -225,7 +228,7 @@ export function useCronTask(options: UseCronTaskOptions) {
   // instead of silently consuming the user's input. (Codex review
   // Medium #1: previously this returned silently, leaving Chat.tsx to
   // mark `initialMessage` consumed even though no task was created.)
-  const startTask = useCallback(async (promptOverride?: string) => {
+  const startTask = useCallback(async (promptOverride?: string, images?: ImageAttachment[]) => {
     // Reads from `stateRef.current` (synchronously written by `setState`
     // above) — safe even if the caller invoked enableCronMode in the same
     // tick, because every mutation goes through the wrapper.
@@ -246,10 +249,9 @@ export function useCronTask(options: UseCronTaskOptions) {
     }
 
     // Use promptOverride if provided, otherwise fall back to config.prompt
-    // This fixes the timing issue where updateConfig() hasn't updated the ref yet
     const effectivePrompt = promptOverride ?? currentConfig.prompt;
 
-    if (!effectivePrompt) {
+    if (!effectivePrompt && !images?.length) {
       setState(prev => ({
         ...prev,
         error: 'Prompt is required to start the task',
@@ -261,8 +263,7 @@ export function useCronTask(options: UseCronTaskOptions) {
       throw new Error('[useCronTask] Goal drafts must be started through useSessionGoal');
     }
 
-    const attempt = { canceled: false };
-    pendingStartRef.current = attempt;
+    const readDraft = () => draftState(currentConfig);
     setState(prev => ({ ...prev, isStarting: true, error: null }));
 
     try {
@@ -272,7 +273,7 @@ export function useCronTask(options: UseCronTaskOptions) {
 
       // Closing the Tab or canceling Cron mode while pending materialization
       // wins before any durable Task row is created.
-      if (!mountedRef.current || attempt.canceled) return false;
+      if (readDraft() !== 'active') return false;
       if (
         currentConfig.runMode === 'single_session'
         && (!owner.sessionId.trim() || isPendingSessionId(owner.sessionId))
@@ -307,17 +308,15 @@ export function useCronTask(options: UseCronTaskOptions) {
         mcpEnabledServers: currentConfig.mcpEnabledServers,
       };
 
-      const result = await createAndStartCronTask(taskConfig);
-      if (attempt.canceled) {
-        // Explicit user cancellation stops the accepted operation; it does not
-        // erase the Task or reinterpret a startup error as an uncommitted row.
-        await stopCronTask(result.task.id);
-        return false;
-      }
-      if (!mountedRef.current || pendingStartRef.current !== attempt) return false;
+      const result = await createAndStartCronTask({
+        ...taskConfig, images, readDraft, onCancelFailure: optionsRef.current.onCancelFailure,
+      });
       const startedTask = result.task;
       setState(prev => stateWithTaskSnapshot(prev, startedTask, { isStarting: false }));
-      if (result.error) throw new Error(result.error);
+      if (result.error) {
+        optionsRef.current.onStartFailure?.(result.error);
+        return true;
+      }
 
       // Log state after update for debugging
       if (isDebugMode()) {
@@ -327,23 +326,16 @@ export function useCronTask(options: UseCronTaskOptions) {
       console.log('[useCronTask] Task scheduler started successfully:', startedTask.id);
       return true;
     } catch (error) {
+      if (readDraft() !== 'active') return false;
       console.error('[useCronTask] Failed to start task:', error);
-      // Reset only if state still reflects this in-flight start. If
-      // disableCronMode already reset to initialState during the await,
-      // don't overwrite that reset with our error.
-      if (pendingStartRef.current === attempt && !attempt.canceled && stateRef.current.isStarting) {
-        setState(prev => ({
-          ...prev,
-          isStarting: false,
-          error: error instanceof Error ? error.message : 'Failed to start task',
-        }));
-      }
-      // Re-throw so the caller's catch path runs (Codex review Medium #1).
+      setState(prev => ({
+        ...prev,
+        isStarting: false,
+        error: error instanceof Error ? error.message : 'Failed to start task',
+      }));
       throw error;
-    } finally {
-      if (pendingStartRef.current === attempt) pendingStartRef.current = null;
     }
-  }, [workspacePath, sessionId, setState, stateRef]);
+  }, [workspacePath, sessionId, setState, stateRef, draftState]);
 
   // A late read belongs to the captured Task and Session, not whichever UI is current.
   const ownsTaskSnapshot = useCallback((task: CronTask, ownerSessionId: string) => (
@@ -506,9 +498,7 @@ export function useCronTask(options: UseCronTaskOptions) {
     const ownerSessionId = optionsRef.current.sessionId;
     if (!currentTask || currentTask.id !== payload.taskId) return;
 
-    console.error('[useCronTask] Execution error from Rust scheduler:', payload);
-    // Task will continue to next interval, just log the error
-    // Optionally refresh to get updated lastError
+    // Keep the error in Task state. The console is forwarded to diagnostic logs.
     getCronTask(currentTask.id).then(task => {
       if (!ownsTaskSnapshot(currentTask, ownerSessionId)) return;
       setState(prev => stateWithTaskSnapshot(prev, task, {
@@ -730,9 +720,9 @@ export function useCronTask(options: UseCronTaskOptions) {
 
   return {
     state,
+    draftState,
     enableCronMode,
     disableCronMode,
-    updateConfig,
     updateRunningConfig,
     setExecutionState,
     startTask,

@@ -40,7 +40,7 @@ import {
 import { getHomeDir } from '../../utils/platform';
 import { getBundledNodePath } from '../../utils/runtime';
 import { ensureShellPath } from '../../utils/shell';
-import { getSidecarPort } from '../../session-core/sidecar-port';
+import { getSidecarPort } from '../../utils/sidecar-port';
 import { getGeneralProxyEnvironment, getProviderRequestProxyPolicy } from '../../proxy-state';
 import { RuntimeSteerUnavailableError } from '../../runtimes/types';
 import type {
@@ -75,6 +75,8 @@ import {
   type DshProductExtensionSource,
 } from './extension-compiler';
 import { executeDshProductHostTool, resolveDshMcpCredential } from './extension-host';
+import { retireBrowserRuntime, type BrowserCapabilityProjection } from '../../browser-host/capability-client';
+import { isBrowserPreset } from '../../session-core/browser-mcp-policy';
 import { projectDshManagedBrowser, usesManagedBrowser } from './managed-browser';
 import { createDshInitializeParams } from './initialize';
 import { inspectDshRuntimeArtifactIdentity, resolveDshRuntimeInstallation } from './installation';
@@ -617,6 +619,8 @@ function answerValue(
 }
 
 class DshProcess implements RuntimeProcess {
+  browserCapability?: BrowserCapabilityProjection;
+  browserRetryRevision?: string;
   readonly runtimeGeneration: string;
   loadedSkillNames: readonly string[];
   activeOperationId: string | undefined;
@@ -721,6 +725,7 @@ class DshProcess implements RuntimeProcess {
   closeOwnedResources(reason: string): void {
     if (this.resourcesClosed) return;
     this.resourcesClosed = true;
+    if (this.browserCapability) retireBrowserRuntime(this.browserCapability);
     for (const pending of this.pendingInteractions.values()) if (pending.reviewRefId) void releaseLargeValueRef(pending.reviewRefId);
     this.pendingInteractions.clear();
     this.attachments.close();
@@ -980,8 +985,12 @@ export class DshRuntime implements AgentRuntime {
     let processValue: DshProcess | undefined;
     phase('provider-configuration');
     const configuration = await compileConfiguration(options);
+    let browserCapability: BrowserCapabilityProjection | undefined;
+    if (usesManagedBrowser(options.dshExtensions)) retireBrowserRuntime();
     const extensionPlane: DshCompiledExtensionPlane = options.dshExtensions
-      ? compileDshProductExtensionPlane(await projectDshManagedBrowser(options.dshExtensions, options.sessionId))
+      ? compileDshProductExtensionPlane(await projectDshManagedBrowser(
+          options.dshExtensions, options.sessionId, value => { browserCapability = value; },
+        ))
       : Object.freeze({
           snapshot: compileDshExtensionSnapshot(),
           credentialBindings: Object.freeze([]),
@@ -1346,6 +1355,7 @@ export class DshRuntime implements AgentRuntime {
         turnReconciliation.activeTurn,
         pendingInteractions,
       );
+      processValue.browserCapability = browserCapability;
       if (projectedPlan) {
         processValue.planMode = projectedPlan.mode;
         processValue.planRevision = projectedPlan.revision;
@@ -1355,8 +1365,9 @@ export class DshRuntime implements AgentRuntime {
         onEvent({
           kind: 'root_turn_admitted',
           runtimeTurnId: turnReconciliation.activeTurn.productTurnId,
+          clientOperationId: turnReconciliation.activeTurn.clientOperationId,
           ...(turnReconciliation.activeTurn.origin === 'collaboration'
-            ? { origin: 'collaboration' as const, clientOperationId: turnReconciliation.activeTurn.clientOperationId }
+            ? { origin: 'collaboration' as const }
             : { clientUserMessageId: turnReconciliation.activeTurn.clientUserMessageId }),
         });
       }
@@ -1406,6 +1417,7 @@ export class DshRuntime implements AgentRuntime {
       }
       return processValue;
     } catch (error) {
+      if (browserCapability) retireBrowserRuntime(browserCapability);
       if (processValue) processValue.closeOwnedResources('session_admission_failed');
       attachments.close();
       await canonicalWeb.close().catch(() => undefined);
@@ -1451,7 +1463,38 @@ export class DshRuntime implements AgentRuntime {
     // replacement so a queued refresh cannot resurrect an older tool choice.
     await process.serializeExtensionUpdate(async () => {
       const source = process.extensionSource;
-      if (source && usesManagedBrowser(source)) await this.applyDshExtensionSource(process, source, true);
+      if (!source) return;
+      // Only the effective product browser's own receipt can request a
+      // discovery refresh. A pending product replacement takes precedence.
+      const browser = source.mcpServers.find(isBrowserPreset);
+      const effective = process.extensionPlane.snapshot;
+      let discovery = browser && !process.desiredExtensionPlane
+        ? process.extensionDiagnostics.components.find(component =>
+          component.component === 'mcp' && component.id === browser.id && component.effectiveGeneration === effective.revision)?.code
+        : undefined;
+      if (browser && discovery === 'mcp_browser_preparing') {
+        const status = await process.host.request('extension/status', {}, { signal: AbortSignal.timeout(150) })
+          .catch(() => undefined);
+        if (status?.state === 'applied' && status.effectiveRevision === effective.revision) {
+          discovery = status.components.find(entry => entry.key === `mcp:${browser.id}`)?.reason;
+          if (discovery === 'mcp_prepare_failed') {
+            process.extensionDiagnostics = projectDshExtensionStatus(process.extensionPlane, status);
+            this.emitExtensionDiagnostics(process);
+          }
+        }
+      }
+      // Don't spend a second discovery budget on the first input. Allow one
+      // new handshake on the next root boundary. A persistent failure must
+      // not keep rebuilding every extension generation on every user turn.
+      const retry = discovery === 'mcp_prepare_failed' && process.operationUserMessages.size > 0
+        && process.browserRetryRevision !== effective.revision;
+      if (retry || discovery === 'mcp_browser_prepared') {
+        const revision = `myagents-dsh-browser-refresh:${hash(source.revision, effective.digest)}`;
+        await this.applyDshExtensionSource(process, { ...source, revision }, true);
+        if (retry) process.browserRetryRevision = (process.desiredExtensionPlane ?? process.extensionPlane).snapshot.revision;
+        return;
+      }
+      if (usesManagedBrowser(source)) await this.applyDshExtensionSource(process, source, true);
     });
     if (process.desiredExtensionPlane) {
       const reconciled = await this.reconcileDshExtensions(process);
@@ -1775,7 +1818,12 @@ export class DshRuntime implements AgentRuntime {
   ): Promise<RuntimeExtensionDiagnostics> {
     let plane: DshCompiledExtensionPlane;
     try {
-      const projected = await projectDshManagedBrowser(source, process.options.sessionId);
+      if (process.browserCapability && !usesManagedBrowser(source)) {
+        retireBrowserRuntime(process.browserCapability, true);
+        process.browserCapability = undefined;
+      }
+      const projected = await projectDshManagedBrowser(source, process.options.sessionId,
+        value => { process.browserCapability = value; });
       plane = browserRefresh
         ? refreshDshManagedBrowserPlane(process.desiredExtensionPlane ?? process.extensionPlane, projected)
         : compileDshProductExtensionPlane(projected);

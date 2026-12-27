@@ -6,6 +6,7 @@
 
 ## Ground truth
 
+- 排查侧栏时先分清时钟、渠道标签和执行状态。时钟来自任务列表，显示的时间是会话最近活跃时间。活动优先看已同步的 Tab，后台会话可通过 `cmd_sidebar_session_activity` 查询现存 Sidecar。没有活动提示时，仍须按会话和轮次核实执行结果。
 - 每个 Chat Tab 绑定自己的 Session；Global Sidecar 负责设置、Provider verify 与 Admin API，Global 健康不代表某个 Session 健康。
 - 持久 Session 可以没有活跃 Sidecar；每个 Session 最多拥有一个 Sidecar，由 owner token 控制其生命周期。builtin pre-warm 的 Query 可能被采用为正式执行，但不能把它泛化为所有 Runtime 都一直存活。
 - Session Sidecar owner 包括 Tab、桌宠、Task、Goal、Background Completion、Agent。关闭 Tab 后仍有 owner 时，Sidecar 继续存在是正常行为。

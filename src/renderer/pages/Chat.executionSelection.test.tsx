@@ -19,6 +19,7 @@ import type SimpleChatInput from "@/components/SimpleChatInput";
 import type MessageList from "@/components/MessageList";
 import type { SessionMetadata } from "@/api/sessionClient";
 import type { TabContextValue } from "@/context/TabContext";
+import { AsyncQuestionContext, type AsyncQuestionActions } from "@/context/AsyncQuestionContext";
 import type { InitialMessage } from "@/types/tab";
 import type { RuntimeSource, RuntimeType } from "../../shared/types/runtime";
 
@@ -28,6 +29,9 @@ const mocks = vi.hoisted(() => ({
   renderPermission: vi.fn(),
   input: null as ComponentProps<typeof SimpleChatInput> | null,
   messageList: null as ComponentProps<typeof MessageList> | null,
+  quote: null as null | ((text: string) => void),
+  elaborate: null as null | ((text: string) => void),
+  questions: null as AsyncQuestionActions | null,
   publishMetadata: null as TabContextValue["setSessionMeta"] | null,
   send: vi.fn<TabContextValue["sendMessage"]>(async () => true),
   get: vi.fn(),
@@ -190,7 +194,18 @@ vi.mock("@/components/ChatBootOverlay", () => ({
 }));
 vi.mock("@/components/chat/QueryNavigator", () => ({ default: () => null }));
 vi.mock("@/components/ChatSearchPanel", () => ({ default: () => null }));
-vi.mock("@/components/SelectionCommentMenu", () => ({ default: () => null }));
+vi.mock("@/components/search/history", async importOriginal => ({
+  ...await importOriginal<typeof import("@/components/search/history")>(),
+  verifyQuotes: vi.fn(async () => undefined),
+}));
+vi.mock("@/components/SelectionCommentMenu", () => ({
+  default: function SelectionMenu({ onElaborate, onQuote }: { onElaborate: (text: string) => void; onQuote: (text: string) => void }) {
+    mocks.quote = onQuote;
+    mocks.elaborate = onElaborate;
+    mocks.questions = useContext(AsyncQuestionContext);
+    return <span data-testid="selection-listener" />;
+  },
+}));
 vi.mock("@/components/TerminalReasonBanner", () => ({ default: () => null }));
 vi.mock("@/components/RuntimeDiagnosticsBanner", () => ({
   default: () => null,
@@ -381,6 +396,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.input = null;
   mocks.messageList = null;
+  mocks.quote = null;
+  mocks.elaborate = null;
+  mocks.questions = null;
   mocks.realPicker = false;
   mocks.cron.confirm = null;
   Object.assign(mocks.cron.state, { isEnabled: false, config: null });
@@ -1457,6 +1475,65 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.input?.workspaceMcpEnabled).toEqual(saved);
   });
 
+  it.each([true, false])("never pushes a default browser while restoring a conflicting snapshot (delayed: %s)", async delayed => {
+    const selectedIds = ["playwright", "myagents-browser"];
+    mocks.config.config.mcpEnabledServers = ["playwright"];
+    mocks.config.projects[0].mcpEnabledServers = ["playwright"];
+    const metadata = { ...ownedMetadata(), mcpEnabledServers: selectedIds };
+    render(<Harness active={false} metadata={delayed ? null : metadata} sidecarConfigDisposition="push" />);
+    if (delayed) await act(async () => mocks.publishMetadata?.(metadata));
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(selectedIds));
+    const payloads = mocks.post.mock.calls.filter(([path]) => path === "/api/mcp/set").map(([, body]) => body);
+    expect(payloads).toEqual([{ selectedIds, servers: [] }]);
+  });
+
+  it("keeps a historical browser pair local to the Session when enabling Files", async () => {
+    const files = { id: "files", name: "Files", type: "stdio" as const, isBuiltin: false };
+    const { getAllMcpServers, getEnabledMcpServerIds } = await import("@/config/configService");
+    vi.mocked(getAllMcpServers).mockResolvedValueOnce([files, { ...files, id: "playwright" }]);
+    vi.mocked(getEnabledMcpServerIds).mockResolvedValueOnce(["files", "playwright"]);
+    mocks.config.projects[0].agentId = "agent";
+    mocks.config.projects[0].mcpEnabledServers = ["playwright"];
+    mocks.config.config.mcpEnabledServers = ["playwright", "files"];
+    const metadata = {
+      ...ownedMetadata(), runtime: "builtin" as const, runtimeSource: undefined,
+      providerId: apiProvider.id, providerExecutionIdentity: undefined, mcpEnabledServers: ["playwright", "myagents-browser"],
+    };
+    mocks.patchSession.mockImplementation(async (_id, patch) => ({ ...metadata, ...patch }));
+    render(<Harness runtime="builtin" source={null} metadata={metadata} sidecarConfigDisposition="push" />);
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(metadata.mcpEnabledServers));
+    await act(async () => { await mocks.input?.onWorkspaceMcpToggle?.("files", true); });
+    const selectedIds = [...metadata.mcpEnabledServers, "files"];
+    expect(mocks.patchSession).toHaveBeenCalledWith(metadata.id, { mcpEnabledServers: selectedIds }, { type: "tab", id: "tab-selection" });
+    expect(mocks.patchAgentProjectConfig).toHaveBeenCalledWith("agent", {}, "workspace", {
+      mcpServerToggle: { serverId: "files", enabled: true },
+    });
+    expect(mocks.post).toHaveBeenCalledWith("/api/mcp/set", { selectedIds, servers: [files] });
+  });
+
+  it.each(["myagents-browser", "playwright"])("pauses both browsers before launch when only %s is globally enabled", async id => {
+    const selectedIds = ["playwright", "files", "myagents-browser"];
+    mocks.config.config.mcpEnabledServers = [id, "files"];
+    mocks.config.config.mcpServers = [{ id: "files", name: "Files", type: "stdio", isBuiltin: false }];
+    render(<Harness active={false} initialMessage={{ ...launchMessage(), mcpEnabledServers: selectedIds }} />);
+    await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
+    expect(mocks.input?.workspaceMcpEnabled).toEqual(selectedIds);
+    expect(mocks.post).toHaveBeenCalledWith("/api/mcp/set", {
+      selectedIds, servers: [expect.objectContaining({ id: "files" })],
+    });
+  });
+
+  it("retains paused browser choices when adopting a Sidecar's filtered list", async () => {
+    const metadata = { ...ownedMetadata(), mcpEnabledServers: ["myagents-browser", "playwright"] };
+    const get = mocks.get.getMockImplementation()!;
+    mocks.get.mockImplementation(async (path: string) => path === "/api/session/config"
+      ? { ...await get(path), mcpServerIds: ["adopted-mcp"] } : get(path));
+    mocks.realPicker = true;
+    render(<Harness metadata={metadata} sidecarConfigDisposition="adopt" />);
+    await waitFor(() => expect(mocks.input?.workspaceMcpEnabled).toEqual(["adopted-mcp", ...metadata.mcpEnabledServers]));
+    expect(screen.getByText(i18n.t("settings:toolbox.browserSelection.conflict"))).toBeInTheDocument();
+  });
+
   it("uses execution identity over stale duplicate launch fields without requiring catalog membership", async () => {
     const futureModel = "gpt-future-model";
     render(
@@ -1519,7 +1596,8 @@ describe("Chat execution selection (#685)", () => {
     const create = vi.spyOn(client, "createAndStartCronTask");
     const cron = { taskKind: "cron" as const, schedule: { kind: "every" as const, minutes: 10 }, intervalMinutes: 10,
       runMode: "new_session" as const, endConditions: { aiCanExit: true }, notifyEnabled: false };
-    const initialMessage = { ...launchMessage(), cron };
+    const images = [{ id: "photo", file: new File([], "one.png"), preview: "data:image/png;base64,AAAA" }];
+    const initialMessage = { ...launchMessage(), cron, images };
     const task = { ...cron, id: "committed", sessionId: "session-selection", workspacePath: "/workspace",
       prompt: initialMessage.text, status: "stopped" as const, executionCount: 0, createdAt: "2026-12-19T00:00:00Z" };
     if (committed) create.mockResolvedValue({ task, error: "scheduler failure" });
@@ -1529,7 +1607,7 @@ describe("Chat execution selection (#685)", () => {
       await vi.mocked(useCronTask).withImplementation(real.useCronTask, async () => {
         const view = render(<Harness initialMessage={initialMessage} onInitialMessageConsumed={consumed} />);
         await waitFor(() => expect(consumed).toHaveBeenCalledOnce());
-        expect(create).toHaveBeenCalledOnce();
+        expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ images }));
         if (committed) expect(mocks.input?.cronTask).toMatchObject({ status: "stopped" });
         else expect(mocks.input?.cronTask).toBeNull();
         await act(async () => { await mocks.input?.onSend("follow-up"); });
@@ -1601,9 +1679,52 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.goal.start).toHaveBeenCalledWith(expect.objectContaining({ taskKind }), initialMessage.text);
       await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     } else {
-      expect(mocks.cron.startTask).toHaveBeenCalledWith(initialMessage.text);
+      expect(mocks.cron.startTask).toHaveBeenCalledWith(initialMessage.text, undefined);
       expect(mocks.send).not.toHaveBeenCalled();
     }
+  });
+
+  it.each(["goal", "cron"] as const)("keeps a staged %s for the composer when elaborating on a selection", async taskKind => {
+    Object.assign(mocks.cron.state, { isEnabled: true, config: { taskKind } });
+    render(<Harness metadata={ownedMetadata()} />);
+    await act(async () => { mocks.elaborate!("selected passage"); });
+    expect(mocks.send.mock.calls[0]?.[0]).toContain("> selected passage");
+    expect(mocks.cron.startTask).not.toHaveBeenCalled();
+    expect(mocks.goal.start).not.toHaveBeenCalled();
+    await act(async () => { await mocks.input!.onSend("my draft"); });
+    if (taskKind === "goal") {
+      expect(mocks.goal.start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ taskKind }), "my draft");
+    } else {
+      expect(mocks.cron.startTask).toHaveBeenCalledExactlyOnceWith("my draft", undefined);
+    }
+  });
+
+  it("does not consume a pending question when retrying an ordinary failed row", async () => {
+    const reply = { questionId: "draft", questionIndex: 0 };
+    render(<Harness metadata={ownedMetadata()} historyMessages={[{
+      id: "failed", role: "user", timestamp: new Date(), deliveryStatus: "failed", content: "earlier",
+    }]} />);
+    act(() => mocks.questions!.onCompose(reply, "Choose"));
+    await act(async () => { mocks.messageList?.onRetry?.("failed"); });
+    expect(mocks.send.mock.calls[0]?.[0]).toBe("earlier");
+    expect(mocks.send.mock.calls[0]?.[9]).toBeUndefined();
+    await act(async () => { await mocks.input!.onSend("choice"); });
+    expect(mocks.send.mock.calls[1]?.[9]).toEqual(reply);
+  });
+
+  it("keeps the pending question separate from selection and card actions", async () => {
+    const reply = { questionId: "draft", questionIndex: 0 };
+    const other = { questionId: "other", questionIndex: 0 };
+    render(<Harness metadata={ownedMetadata()} />);
+    act(() => mocks.questions!.onCompose(reply, "Choose"));
+    await act(async () => { mocks.elaborate!("passage"); });
+    expect(mocks.send.mock.calls[0]?.[0]).toMatch(/^> passage/);
+    expect(mocks.send.mock.calls[0]?.[9]).toBeUndefined();
+    await act(async () => { await mocks.questions!.onReply(other, "card"); });
+    expect(mocks.send.mock.calls[1]?.[9]).toEqual(other);
+    await act(async () => { await mocks.input!.onSend("choice"); });
+    expect(mocks.send.mock.calls[2]?.[0]).toBe("Choose\n\nchoice");
+    expect(mocks.send.mock.calls[2]?.[9]).toEqual(reply);
   });
 
   it.each(["goal", "cron"] as const)("preserves a canceled %s draft and resends only the failed row", async taskKind => {
@@ -1706,6 +1827,48 @@ describe("Chat execution selection (#685)", () => {
     expect(mocks.send).toHaveBeenCalledOnce();
   });
 
+  it("mounts one selection listener for the active Chat and removes it on deactivation", () => {
+    const tabs = (active: string) => <>{["a", "b", "c"].map(id => (
+      <div key={id} data-testid={id}><Harness sessionId={id} active={active === id} /></div>
+    ))}</>;
+    const view = render(tabs("a"));
+    expect(screen.getByTestId("a")).toContainElement(screen.getByTestId("selection-listener"));
+    view.rerender(tabs("b"));
+    expect(screen.getByTestId("b")).toContainElement(screen.getByTestId("selection-listener"));
+    view.rerender(tabs("none"));
+    expect(screen.queryByTestId("selection-listener")).toBeNull();
+  });
+
+  it("keeps history quotes and remote mentions when appending selected text to a draft", async () => {
+    mocks.realPicker = true;
+    mocks.send.mockResolvedValueOnce(false);
+    const initialMessage = {
+      ...launchMessage(),
+      text: "feedback @Agent-id:remote",
+      sessionQuotes: [{ kind: "session" as const, sessionId: "history", title: "Earlier chat" }],
+      agentMentions: [{
+        agent: { selector: "remote", name: "Reviewer", isLocal: false, deviceId: "host",
+          deviceName: "host", platform: null, description: "Reviewer", source: null },
+        authGeneration: 1, principalId: "user", networkId: "net",
+      }],
+    };
+    vi.stubGlobal("__TAURI__", {});
+    try {
+      render(<Harness metadata={ownedMetadata()} initialMessage={initialMessage} />);
+      const input = await screen.findByDisplayValue(initialMessage.text);
+      act(() => mocks.quote!("selected"));
+      expect(screen.getByText("Earlier chat")).toBeVisible();
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(2));
+      const sent = mocks.send.mock.calls[1];
+      expect(sent[0]).toContain(initialMessage.text + "\n> selected");
+      expect(sent[10]).toEqual(initialMessage.agentMentions);
+      expect(sent[15]).toEqual(initialMessage.sessionQuotes);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("recovers the original launcher draft without overwriting later edits", async () => {
     mocks.realPicker = true;
     const { loadAppConfig } = await import("@/config/configService");
@@ -1749,7 +1912,7 @@ describe("Chat execution selection (#685)", () => {
       expect(mocks.send).toHaveBeenCalledOnce();
       expect(mocks.send.mock.calls[0]?.[12]).toBeUndefined();
     } else {
-      expect(mocks.cron.startTask).toHaveBeenCalledExactlyOnceWith("same");
+      expect(mocks.cron.startTask).toHaveBeenCalledExactlyOnceWith("same", undefined);
       expect(mocks.send).not.toHaveBeenCalled();
     }
   });
@@ -2262,6 +2425,34 @@ describe("Chat execution selection (#685)", () => {
     expect(retryRestore).toHaveBeenCalledOnce();
   });
 
+  it("checks live tab capacity before persisting a branch and allows a later retry", async () => {
+    const checkForkTabCapacity = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+    const onForkSession = vi.fn(async () => true);
+    render(
+      <Harness
+        checkForkTabCapacity={checkForkTabCapacity}
+        onForkSession={onForkSession}
+        historyMessages={[
+          { id: "user-turn", role: "user", content: "question", timestamp: new Date(0) },
+          { id: "assistant-turn", role: "assistant", content: "reply", timestamp: new Date(1) },
+        ]}
+      />,
+    );
+    const confirm = () => {
+      act(() => { mocks.messageList?.onFork?.("assistant-turn"); });
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.fork.confirm") }));
+    };
+    confirm();
+    expect(mocks.post.mock.calls.filter(([url]) => url === "/sessions/fork")).toHaveLength(0);
+    expect(checkForkTabCapacity).toHaveBeenCalledOnce();
+    expect(onForkSession).not.toHaveBeenCalled();
+
+    mocks.post.mockResolvedValueOnce({ success: true, newSessionId: "branch", agentDir: "/test" });
+    confirm();
+    await waitFor(() => expect(onForkSession).toHaveBeenCalledWith("branch", "/test", "Fork"));
+    expect(mocks.post.mock.calls.filter(([url]) => url === "/sessions/fork")).toHaveLength(1);
+  });
+
   it("keeps recovery reachable and preserves the turn error while history writes are blocked", () => {
     const historyMessages: TabContextValue["historyMessages"] = [
       { id: "user-turn", role: "user", content: "question", timestamp: new Date(0) },
@@ -2382,6 +2573,141 @@ describe("Chat execution selection (#685)", () => {
     await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
     expect(mocks.send.mock.calls[0]?.[0]).toBe("Question");
     expect(mocks.send.mock.calls[0]?.[12]).toBe("failed-turn");
+  });
+
+  function pastePendingImage(composer: HTMLTextAreaElement) {
+    let finish!: () => void;
+    const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementationOnce(function (this: FileReader) {
+      finish = () => {
+        Object.defineProperty(this, "result", { value: "data:image/png;base64,YWJj" });
+        this.dispatchEvent(new ProgressEvent("load"));
+      };
+    });
+    try {
+      fireEvent.paste(composer, { clipboardData: { items: [
+        { kind: "file", getAsFile: () => new File(["data"], "pending.png", { type: "image/png" }) },
+      ] } });
+    } finally {
+      read.mockRestore();
+    }
+    return finish;
+  }
+
+  it.each(["untouched", "edited", "image", "importing", "rejected", "committed"] as const)(
+    "checks the live composer before rolling back a native rewind (%s)", async scenario => {
+      mocks.realPicker = true;
+      const historyMessages: TabContextValue["historyMessages"] = [
+        { id: "turn", role: "user", content: "old message", timestamp: new Date(0) },
+        { id: "reply", role: "assistant", content: "reply", timestamp: new Date(1) },
+      ];
+      const retryCurrentSessionRestore = vi.fn(async () => ({ restored: true, targetMessagePresent: false }));
+      const view = render(<Harness metadata={ownedMetadata()} historyMessages={historyMessages}
+        retryCurrentSessionRestore={retryCurrentSessionRestore} />);
+      const composer = view.container.querySelector("textarea")!;
+      fireEvent.change(composer, { target: { value: "before rewind" } });
+      let finish!: () => void;
+      mocks.post.mockImplementationOnce(<T,>() => new Promise<T>((resolve, reject) => {
+        finish = () => {
+          if (scenario === "committed") reject(new Error("disconnected"));
+          else if (scenario === "rejected") resolve({ success: false } as T);
+          else reject({ status: 409, errorCode: "anchor_unavailable" });
+        };
+      }));
+      act(() => { mocks.messageList!.onRewind!("turn"); });
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.dialogs.codexRewind.confirm") }));
+      expect(composer).toHaveValue("old message");
+      if (scenario === "edited" || scenario === "rejected") {
+        fireEvent.change(composer, { target: { value: "later" } });
+      }
+      if (scenario === "image") {
+        fireEvent.paste(composer, { clipboardData: { items: [
+          { kind: "file", getAsFile: () => new File(["data"], "new.png", { type: "image/png" }) },
+        ] } });
+        await screen.findByRole("button", { name: "new.png" });
+      }
+      const finishPaste = scenario === "importing" ? pastePendingImage(composer) : null;
+      await act(async () => finish());
+      if (finishPaste) {
+        act(finishPaste);
+        expect(screen.getByRole("button", { name: "pending.png" })).toBeVisible();
+      }
+      if (scenario === "image") expect(screen.getByRole("button", { name: "new.png" })).toBeVisible();
+      if (scenario === "committed") expect(retryCurrentSessionRestore).toHaveBeenCalledWith("turn");
+      expect(composer).toHaveValue(scenario === "untouched" ? "before rewind"
+        : scenario === "edited" || scenario === "rejected" ? "later" : "old message");
+    },
+  );
+
+  it.each(["reading", "committing"])("defers cancellation while a pasted image is %s", async stage => {
+    mocks.realPicker = true;
+    const pending = Promise.withResolvers<string>();
+    const queuedMessages = [{ queueId: "first", timestamp: 0, text: "first draft" }];
+    const view = render(<Harness metadata={ownedMetadata()} queuedMessages={queuedMessages}
+      cancelQueuedMessage={() => pending.promise} />);
+    const composer = view.container.querySelector("textarea")!;
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.queue.cancelQueued") }));
+    const finishPaste = pastePendingImage(composer);
+    await act(async () => {
+      if (stage === "committing") finishPaste();
+      pending.resolve("first draft");
+    });
+    if (stage === "reading") act(finishPaste);
+    expect(screen.getByRole("button", { name: "pending.png" })).toBeVisible();
+    expect(composer).toHaveValue("");
+    fireEvent.click(screen.getByTitle(i18n.t("chat:input.deleteImage")));
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") }));
+    expect(composer).toHaveValue("first draft");
+  });
+
+  it("keeps the later text and image until the canceled draft is explicitly restored", async () => {
+    mocks.realPicker = true;
+    let resolve!: (text: string) => void;
+    const cancelQueuedMessage = vi.fn(() => new Promise<string>(done => { resolve = done; }));
+    const queuedMessages: TabContextValue["queuedMessages"] = [
+      { queueId: "first", timestamp: 0, text: "first draft",
+        sessionQuotes: [{ kind: "session", sessionId: "earlier", title: "Earlier chat" }] },
+      { queueId: "second", timestamp: 1, text: "second draft" },
+    ];
+    const view = render(<Harness metadata={ownedMetadata()} queuedMessages={queuedMessages} cancelQueuedMessage={cancelQueuedMessage} />);
+    const composer = view.container.querySelector("textarea")!;
+    const [first, second] = screen.getAllByRole("button", { name: i18n.t("chat:shell.queue.cancelQueued") });
+    fireEvent.click(first);
+    fireEvent.click(second);
+    fireEvent.change(composer, { target: { value: "later draft" } });
+    fireEvent.paste(composer, { clipboardData: { items: [
+      { kind: "file", getAsFile: () => new File(["data"], "later.png", { type: "image/png" }) },
+    ] } });
+    await screen.findByRole("button", { name: "later.png" });
+    await act(async () => resolve("first draft"));
+    fireEvent.click(second);
+    expect(cancelQueuedMessage).toHaveBeenCalledExactlyOnceWith("first");
+    const restore = screen.getByRole("button", { name: i18n.t("chat:discussionRecovery.restore") });
+    fireEvent.click(restore);
+    expect(composer).toHaveValue("later draft");
+    expect(screen.queryByText("Earlier chat")).toBeNull();
+    fireEvent.change(composer, { target: { value: "" } });
+    fireEvent.click(restore);
+    expect(screen.getByRole("button", { name: "later.png" })).toBeVisible();
+    fireEvent.click(screen.getByTitle(i18n.t("chat:input.deleteImage")));
+    fireEvent.click(restore);
+    expect(composer).toHaveValue("first draft");
+    expect(screen.getByText("Earlier chat")).toBeVisible();
+    expect(restore).not.toBeInTheDocument();
+  });
+
+  it("defers cancellation for an empty question reply and discards the restore on session change", async () => {
+    mocks.realPicker = true;
+    const queuedMessages = [{ queueId: "first", timestamp: 0, text: "first draft" }];
+    const view = render(<Harness metadata={ownedMetadata()} queuedMessages={queuedMessages}
+      cancelQueuedMessage={async () => "first draft"} />);
+    act(() => mocks.questions!.onCompose({ questionId: "q", questionIndex: 0 }, "Choose"));
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.queue.cancelQueued") }));
+    const restore = await screen.findByRole("button", { name: i18n.t("chat:discussionRecovery.restore") });
+    expect(screen.getByTitle("Choose")).toBeVisible();
+    expect(view.container.querySelector("textarea")).toHaveValue("");
+    view.rerender(<Harness sessionId="next" />);
+    expect(restore).not.toBeInTheDocument();
+    expect(view.container.querySelector("textarea")).toHaveValue("");
   });
 
   it("restores an attachment when cancellation succeeds with empty text", async () => {

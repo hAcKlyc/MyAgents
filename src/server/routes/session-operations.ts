@@ -17,7 +17,7 @@ async function parseJsonObject(request: Request): Promise<Record<string, unknown
 }
 
 function operationResponse(result: CapabilityOperationResult): Response {
-  const { status, retryHistoryScope: _scope, ...body } = result;
+  const { status, retryHistoryScope: _scope, retryBrowserRoot: _root, ...body } = result;
   return jsonResponse(body, result.success ? 200 : status ?? 200);
 }
 

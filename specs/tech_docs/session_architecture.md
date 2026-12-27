@@ -109,6 +109,12 @@ Tag 绑定 Product Session ID（pending 转正式会话时保留，新建与 For
 
 `lastTurnPreview`（最近可见输入或成功助手终态）与 `recentUserQueries`（最近 5 条可见用户提问）由 V1 / V2 `SessionStore` 统一维护，回退、重试、Fork 与历史变更同步重算，供主对话侧栏与兄弟会话背景板共用（旧行可用 `lastMessagePreview` 补足）。工作区迁移后，变更事件同时通知旧记录路径与 `projectId` 当前路径。
 
+### 侧栏会话活动
+
+`projectSidebarActivity` 按产品 Session ID 合并活动。已同步且未挂起的 Tab 以本地状态为准，待确认优先，已确认空闲可排除过期的后台结果。没有 Tab、Tab 挂起或 SSE 尚未同步时，可用后台快照补足。未读、渠道绑定和[定时计划](task_center.md#桌面列表的职责)各有来源，只有被折叠或隐藏的会话才需把提示汇总到工作区。
+
+`useSidebarActivity` 在侧栏展开或浮层打开且页面可见时刷新，监听后台完成、任务关联与执行状态变化，查询完成后约两秒再查。Rust `cmd_sidebar_session_activity` 只查询有持久 owner 的现存 Sidecar，读取 `/api/session-state`，不扫描历史或启动进程。返回前复核会话、进程代次和持有关系，只报告运行或等待用户操作的会话。只有运行中的会话与正在停止的 Task 持有关系匹配时才显示收尾中。查询缺失不能作为轮次结束的证据。
+
 ## 4. Runtime 与轮次生命周期
 
 ### 4.1 统一入口与角色隔离
@@ -158,7 +164,7 @@ Rewind、Fork 与 Retry 统一由 `SessionEngine` 入口编排：adapter 负责�
 
 - **输入关联与恢复锚点分离**：SDK 输入队列 UUID（`sdkInputUuid`）仅作提交关联，不是恢复锚点；Replay、assistant-start、result handoff、`tool_result`、子 Agent、本地命令与 `isQueuedCommand` 均不得写入 `sdkUuid` 锚点。恢复锚点只能来自真实原生 user / assistant 内容事件或经 SDK 历史核验的普通 root user 记录。文件 checkpoint 同样仅使用经核验的 root user UUID。
 - **截断边界规则**：Builtin Rewind 以保留前缀末条原生内容的精确 chain UUID 为边界（可跳过显式标记 `messageKind: 'diagnostic'` 且无原生锚点的纯产品诊断；第一条真实内容缺锚点时在文件操作前直接报错，不向前猜测；原生前缀为空或全为诊断时才分配新 SDK 执行身份）。
-- **可恢复性判定**：仅靠 UUID 出现在产品历史、原始 JSONL 或 `getSessionMessages()` 中，不能证明它位于当前可恢复分支——Query 启动是唯一验证点。启动拒绝时保留显式边界并报错（不清除锚点、不恢复更长历史、不自动重放；遇 `No message found with message.uuid` 展示恢复提示，用户可通过从更早合法消息重新 Rewind / Retry 覆盖坏锚点）。显式边界随 `sdkResumeSessionAt` 提交，新一轮成功后先正常结束该 Query 让 CLI 发布新 selected head，再解除边界并发布产品终态（配置重启仅可在此之后）。
+- **可恢复性判定**：仅靠 UUID 出现在产品历史、原始 JSONL 或 `getSessionMessages()` 中，不能证明它位于当前可恢复分支——由原生 Query 决定。Builtin 回溯和重试在修改文件、终止原 Query 和截断历史之前，用空输入、不落盘的临时 Fork 验证同一来源与精确 UUID。预检失败或超时返回 `rewind_unavailable`，界面保留原对话及草稿并提示。预检后若原生记录再变化，或旧版本已提交坏锚点，实际启动拒绝时保留显式边界并报错（不清除锚点、不恢复更长历史、不自动重放；遇 `No message found with message.uuid` 展示恢复提示，用户可通过从更早合法消息重新 Rewind / Retry 覆盖坏锚点）。显式边界随 `sdkResumeSessionAt` 提交，新一轮成功后先正常结束该 Query 让 CLI 发布新 selected head，再解除边界并发布产品终态（配置重启仅可在此之后）。
 - **显式边界失效**。SDK 启动抛错或零轮失败明确指向本次发出的 Rewind / Fork UUID 时，停止在本次加载期间重试这个位置。先终止输入准备，再统一结算未派发的消息。已经展示的用户输入保留一份，尚未展示的桌面排队输入在当前 Tab 保留为可重试消息。空预热失败没有权限改变上一轮终态。回溯到其他位置后可继续，冷启动由 SDK 重新验证原边界。
 - **文件回退与 `reloadAnchor`**：文件恢复经现有 Query `rewindFiles` 完成（独立 Fork 只重映射对话 UUID，不继承源会话文件检查点，分支内新消息支持新检查点）。旧记录加载时推导的 `reloadAnchor` 优先级低于显式边界；若 SDK 在零模型轮次明确拒绝该临时推导锚点，清掉临时锚点后以 bare resume 重试（宽松兼容策略，严禁用于显式 `sdkResumeSessionAt` 或 Fork 边界）。
 
@@ -221,7 +227,7 @@ Goal 只管理 `objective`、状态、结束条件、权限策略、当前轮次
 <a id="task-结果事件"></a>
 ### 5.5 Task 结果事件
 
-`task.result` 是本地 Inbox 类型化事件（不走 `replyBack` 或跨设备网络），IM 目标按固定 `ConversationRef` 寻址，主对话经主对话协调器寻址。`admitTaskNotification` 复用 `enqueueInboxMessage` 与精确 `dispatchAcceptance`，被目标 Session 真正接纳后即向 `TaskStore` 回报 `handed-off`（若执行 Session 即目标则不自我转述，纯状态仅追加记录；`automation/task_notification` 不触发二次桌面通知）。完整的通知策略、合并规则、投递状态机与重试机制见 [`task_center.md#task-通知策略与投递记录`](task_center.md#task-通知策略与投递记录)。
+`task.result` 是本地 Inbox 类型化事件（不走 `replyBack` 或跨设备网络），IM 目标按固定 `ConversationRef` 寻址，主对话经主对话协调器寻址。`admitTaskNotification` 复用 `enqueueInboxMessage` 与精确 `dispatchAcceptance`，被目标 Session 真正接纳后即向 `TaskStore` 回报 `handed-off`（执行 Session 即目标时不自我转述，IM 执行结果由渠道直接投递，纯状态仅追加记录；`automation/task_notification` 不触发二次桌面通知）。完整的通知策略、合并规则、投递状态机与重试机制见 [`task_center.md#task-通知策略与投递记录`](task_center.md#task-通知策略与投递记录)。
 
 ### 5.6 Registered Agent 来源
 
@@ -232,9 +238,41 @@ Space Issue Delivery 复用 Inbox 接收，使用专用 `<myagents-space-issue>`
 
 ### 6.1 MyAgents 历史与原生存储
 
-`SessionStore` 通过 `sessions.json` 固定每条会话的格式与元数据：旧会话沿用 `sessions/`（V1），新建与 Fork 固定使用 `sessions-v2/`（V2），无自动迁移、双写或降级回退。V2 的实时视图、后台写入、截断与 DSH 日志对账详见 [`session_transcript_v2.md`](session_transcript_v2.md)。
+<a id="session-index"></a>
+#### Session 元数据与升降级兼容
+
+[Rust 启动入口](../../src-tauri/src/session_index.rs)在单实例检查后、创建会话读写者前激活 `~/.myagents/sessions.sqlite/`。只有宿主可以创建库。首次正常升级检查原宿主 PID 和带原生启动标识的 Sidecar，等待退出并取得原 `sessions.lock`。仍有进程或校验失败时显示重试与退出。启动检查在后台线程与日志等初始化并行。创建 WebView、启动 Sidecar、恢复任务与渠道绑定前必须等检查完成，避免用暂未补入的会话做缺失判断。
+
+1. 以原始字节保存旧索引。BOM 只在解析时去除。逐条导入同卷临时目录，核对 ID、目录、格式、冲突文件、字段原文和 SQLite 完整性。同名大小写冲突、重复字段和不能无损往返的数字会中止切换。旧预览截断留下的孤立 UTF-16 代理项仅在 Rust 显示投影中替换，库与备份保留原文。迁移不补写旧进程未提交的内容。
+2. 提交并清空候选 WAL，关闭连接并同步目录。复核原件及进程后，以不覆盖目标的目录改名发布。保留原路径 `sessions.json`，另行原子发布独立的 `sessions.json.pre-sqlite` 作为激活标记和首次原件，全新安装时为 `[]`。库内 `original.json` 用于核对中断的发布，`identity` 对应库内 `store_id`。业务只打开已激活的 `index.db`。丢库、损坏、身份或版本不符均不能建空库或回读归档。
+3. [共享表结构](../../src-tauri/src/session_index.sql)保存产品 ID、整行 JSON 与提交版本。单条、批查和变更读取走索引。工作区筛选按稳定 ID 取候选，目录与权限仍由调用者复核。[Node 存储入口](../../src/server/session-index.ts)使用内置 SQLite，Rust 通过 rusqlite 读写。使用 WAL、FULL 和 fullfsync。普通写入在短事务内读取最新行，实际改动推进一次 `catalog.seq`。删除和换 ID 同时更新 `last_delete`。正文与索引分别加锁。Node 只在获取事务前异步等待写锁。
+4. 删除元数据与登记 `pending_removals` 一起提交。Node 在原会话文件锁内清理指定格式正文及该操作拥有的附件，成功才释放文件名。提交失败不会删正文。清理中断时 Global 启动后重试，先重新读取登记记录，未完成前拒绝同名新建。换 ID 仍按原迁移协议核对两端文件身份，不能套用普通删除。
+5. 切换后备份和恢复必须先停写。完整保留数据目录、库与 WAL、正文及附件的同一时点副本，在副本上验证身份、完整性、正文格式、待恢复意图和删除结果。无可证实的最新副本时保留现场，向用户说明能确认的时点。禁止用迁移前归档覆盖生效库。详见[更新排障](auto_update.md#session-upgrade)。
+
+**与 0.6.3 交替使用**
+
+- [兼容逻辑](../../src-tauri/src/session_index/compatibility.rs)只在宿主运行。日常会话只写 SQLite。全新空库由已有的元数据监听线程在首个可见会话出现后尝试生成首份快照。缺少旧索引的已激活库从当前有效行补建，保留其他文件和归档。
+- 正常退出和 Windows 安装更新前，关闭新进程入口并确认相关写入进程已退出。`catalog.seq` 有变化或成功处理过旧版改动时，持旧版锁，从 SQLite 一致视图按原文导出。复核文件身份，临时文件同步后同卷原子替换，再登记已发布版本。中断或停写未确认时，旧版只能依赖最近一次成功的快照。未处理的旧文件不能被覆盖。
+- 再次启动先核对文件身份、大小和高精度时间。没有旧写入迹象且特征未变时跳过旧索引内容。特征变化或不可靠时，在确认停写、取得旧版锁后核对 SHA-256，等内容只更新文件特征。内容变化时按 ID 查重，只对候选新增项核对元数据、目录、正文和待恢复操作。新行与提交版本一起落库。无冲突时同事务登记已处理输入，冲突或缺失正文时保留原件供重试，不影响其余有效新增项。
+- [兼容表](../../src-tauri/src/session_compatibility.sql)为 v1 追加。`deleted_sessions` 由删除触发器同事务登记被移除或换号的旧 ID，只保存 ID，清理正文后仍保留。只有旧索引补导会排除这些 ID。早期开发库可从原始归档核对已移除的 ID，缺少可信基线且发生过删除时保留不明来源的差集。
+- 两版必须先退出再切换。已有 ID 的标题、权限、运行绑定和删除状态不通过旧文件覆盖。两版共用正文和附件，旧版续聊可能改变正文，预览、统计和原生续接状态不保证同步。旧版删除正文后，SQLite 仍可能留有索引，不能据此还原消息。该兼容范围不覆盖其他业务数据或任意版本的双向同步。
+
+可用 `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run` 构建测试程序，再运行 `node scripts/check-session-compatibility.mjs <测试程序路径>`。脚本从本地 v0.6.3 标签读取旧版代码，使用临时主目录和独立进程往返验证。
+
+**正文锁与旧锁恢复**
+
+- V1 和 V2 都通过 [会话正文锁](../../src/server/session-transcript/lock.ts) 串行访问同一会话。每个会话在 `session-locks/guards/<id>.db` 上用独立 SQLite 连接执行 `BEGIN IMMEDIATE`，不写业务数据。关闭连接或进程被强制终止时，操作系统释放文件锁。保留空文件，运行中删除或替换会导致不同写入者锁住不同文件。正文锁内可以提交短索引事务，多会话操作按稳定 ID 顺序获取锁。
+- Rust 在启动时通过 `sessions-upgrade.guard` 串行化旧锁恢复和首次迁移。核实旧写入者已退出后，只对旧版 `sessions.lock` 和 `session-locks/<id>.jsonl.lock` 检查 Node 持有者。PID 已退出，或可读取的进程信息确认该 PID 已被无 Sidecar 标识的进程复用时，复核完整持有者标识再回收。仅有时间差、进程身份不明或仍有 Sidecar 时保留保护。Node 读取正文前仍等待遗留目录锁释放。超时返回 `FileBusyError`，不以空历史覆盖原文。
+
+`SessionStore` 通过会话元数据固定正文格式。旧会话沿用 `sessions/`（V1），新建与 Fork 固定使用 `sessions-v2/`（V2），无自动迁移、双写或降级回退。V2 的实时视图、后台写入、截断与 DSH 日志对账详见 [`session_transcript_v2.md`](session_transcript_v2.md)。
 
 产品历史与 Runtime 原生存储各司其职：前者服务 UI 展示、搜索、列表与跨 Runtime 产品恢复，后者服务 SDK/CLI 续接、上下文连续性与分支能力，两者通过显式身份与回退边界对齐，互不替代。
+
+### 6.2 恢复布局与打开分支
+
+桌面恢复布局时按原顺序把候选 Chat 的会话 ID 与主目录交给 `cmd_can_restore_sessions`。Rust 一次读取索引，按会话和规范化路径逐项匹配。同一 ID 的不同目录须分别判断。读取失败与确认不存在分开处理。这个结果只供本次恢复筛选，实际绑定仍由 `SidecarManager` 决定。
+
+从 Chat 创建分支前先查当前 Tab 容量。异步创建完成后还要复查，若此时名额被占用，保留已发布的分支并提示从历史打开。不要为清理 Tab 回滚已保存的 Session。
 
 <a id="63-rest-snapshot-与-sse"></a>
 ### 6.3 REST 快照与 SSE
@@ -248,6 +286,8 @@ Rust 按 `(sidecar key, generation)` 代理控制请求与 SSE；每次进程替
 前端活跃态仅由 REST 快照与 `chat:status` 驱动：`chat:message-complete / stopped / error` 只结束单轮展示，不直接置空整个 Session 状态（`builtin` 有排队或强制发送交接时保持 running），后端 `idle / error` 或切换 Session 才清空活跃态。滚动与首帧呈现问题见 [`chat_scroll_presentation_lifecycle.md`](chat_scroll_presentation_lifecycle.md)。
 
 ### 6.4 完成通知
+
+用户关闭对话标签页时，先提交文件编辑，再由 Rust 检查实际活动并按需接管。检查或接管失败时保留标签页、SSE 和 Tab owner，提示用户稍后重试。只有接管成功且原标签页确实关闭，才提示 AI 会在后台继续。空闲会话直接关闭，清理时仅释放该标签页的持有权。
 
 普通 Session 系统通知由 Rust `notification.rs` 统一管理：Tab SSE 代理与无 Tab 的 `BackgroundCompletion` 仅向当前进程代次申请一次性资格，再由通知模块综合来源、窗口焦点、偏好、角标与跳转链接决定是否发出（无持久重放队列）。Task、Goal、IM、Memory 与 Heartbeat 使用各自领域通知；主对话 Heartbeat 的静默终态持久化在历史中，但对话气泡、搜索、预览与未读统一跳过它。
 

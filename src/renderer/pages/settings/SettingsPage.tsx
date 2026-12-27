@@ -1,8 +1,11 @@
+import './GroupedSettings.css';
 import { useBlockBulkClose } from '@/tab-workspace/bulkClose';
 import { isAgentRuntimeSelectorAvailable } from '../../../shared/types/runtime';
 import { isProjectActiveForUser } from '@/config/types';
 import WorkspaceSelector, { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
-import AgentFunctionSettings from './sections/AgentFunctionSettings';
+import AgentFunctionSettings, { NewAgentRuntimeSetting } from './sections/AgentFunctionSettings';
+import { GeneralToggle } from './components/GeneralToggle';
+import { NotificationSettings } from './sections/NotificationSettings';
 import { DshCollaborationSettings } from './DshCollaborationSettings';
 import { isLinuxDesktop } from '@/utils/desktopPlatform';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -11,9 +14,12 @@ import {
   ChevronDownIcon,
   CopyIcon,
   DownloadIcon,
+  FolderOpenIcon,
+  HistoryIcon,
   ImageIcon,
   KeyIcon,
   LinkIcon,
+  LogOutIcon,
   LoaderIcon,
   PlusIcon,
   RefreshIcon,
@@ -21,6 +27,7 @@ import {
   StopIcon,
   TrashIcon,
   UnlinkIcon,
+  UndoIcon,
   CloseIcon,
   AlertIcon,
   GlobeIcon,
@@ -64,6 +71,7 @@ import WorkspaceConfigPanel from '@/components/WorkspaceConfigPanel';
 import AgentIdentityConflicts from '@/components/AgentSettings/AgentIdentityConflicts';
 import ModelManagementPanel from '@/components/ModelManagementPanel';
 import GrokSubscriptionProvider from '@/components/GrokSubscriptionProvider';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import SubscriptionProviderCardContent from '@/components/SubscriptionProviderCardContent';
 import { discoverGrokModels } from '@/config/services/grokSubscriptionService';
 import UsageStatsPanel from '@/components/UsageStatsPanel';
@@ -152,7 +160,10 @@ import {
 import { normalizeProxyScope } from '../../../shared/proxyScope';
 import type { ProxyScopeSettings } from '../../../shared/config-types';
 import { describeProxyScopeSummary } from './proxyScopePresentation';
-import { formatSubscriptionVerifyError } from '../../../shared/subscription';
+import {
+  formatSubscriptionVerifyError,
+  type ProviderVerifyErrorCategory,
+} from '../../../shared/subscription';
 import type { UiLanguage } from '../../../shared/i18n';
 import type { ChannelType } from '../../../shared/types/agent';
 import { reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
@@ -167,7 +178,8 @@ import {
 import {
   MYAGENTS_GITHUB_URL,
   MYAGENTS_SOURCE_CODE_URL,
-  PLAYWRIGHT_DEVICE_PRESETS,
+  VALID_SECTIONS,
+  type SettingsSection,
 } from './settingsSections';
 import {
   applyVisionToolSettings,
@@ -188,9 +200,12 @@ import {
 import { AppearanceModeControl } from './components/AppearanceModeControl';
 import { MarkdownReadingSizeControl } from './components/MarkdownReadingSizeControl';
 import { ThemePresetSelect } from './components/ThemePresetSelect';
+import { PlaywrightOptions } from './components/PlaywrightOptions';
+import { validatePlaywrightOptions } from '../../../shared/playwrightOptions';
 import { useResolvedTheme } from '@/theme';
 import {
   MANAGED_BROWSER_MCP_ID,
+  STANDARD_PLAYWRIGHT_MCP_ID,
   hasUserEditableMcpSettings,
   isBrowserResourceReady,
   selectLatestBrowserResourceStatus,
@@ -210,6 +225,7 @@ import type {
 import CustomProviderDialog from './components/CustomProviderDialog';
 import { useSettingsNavigation } from './hooks/useSettingsNavigation';
 import { SettingsSidebar } from './components/SettingsSidebar';
+import { ConnectedAgentWorkspaces } from './components/ConnectedAgentWorkspaces';
 import { SkillsAgentsSection } from './sections/SkillsAgentsSection';
 import { ToolboxSection } from './sections/ToolboxSection';
 import { ExternalCliSettingsSection } from './sections/ExternalCliSettingsSection';
@@ -538,6 +554,26 @@ function SettingsPage({
     floatingBallDevGate: linuxDesktop ? false : config.floatingBallDevGate,
     onSectionChange: targetProviderId || initialSelect ? undefined : onSectionChange,
   });
+  const visitedSettingsSectionsRef = useRef<Set<SettingsSection>>(
+    new Set([activeSection]),
+  );
+  const lastSettingsNavigationNonceRef = useRef(navigationNonce);
+  useEffect(() => {
+    if (mode !== 'settings') return;
+    if (navigationNonce !== lastSettingsNavigationNonceRef.current) {
+      lastSettingsNavigationNonceRef.current = navigationNonce;
+      const landingSection =
+        initialSection && VALID_SECTIONS.includes(initialSection as SettingsSection)
+          ? (initialSection as SettingsSection)
+          : activeSection;
+      visitedSettingsSectionsRef.current = new Set([landingSection]);
+      return;
+    }
+    if (!visitedSettingsSectionsRef.current.has(activeSection)) {
+      visitedSettingsSectionsRef.current.add(activeSection);
+      track('settings_section_view', { section: activeSection });
+    }
+  }, [activeSection, initialSection, mode, navigationNonce]);
   useEffect(() => {
     if (mode !== 'capabilities') return;
     if (
@@ -551,6 +587,7 @@ function SettingsPage({
   }, [activeSection, mode, setActiveSection]);
   // Agent overlay state for viewing agent config from Settings card list
   const [overlayAgent, setOverlayAgent] = useState<{
+    projectId: string;
     workspacePath: string;
     initialAddChannelPlatform?: ChannelType;
   } | null>(null);
@@ -641,6 +678,7 @@ function SettingsPage({
           );
         await refreshConfig();
         setOverlayAgent({
+          projectId: project.id,
           workspacePath: project.path,
           initialAddChannelPlatform: platform,
         });
@@ -659,7 +697,7 @@ function SettingsPage({
 
   const handleInitialAddChannelPlatformConsumed = useCallback(() => {
     setOverlayAgent((current) =>
-      current ? { workspacePath: current.workspacePath } : current,
+      current ? { projectId: current.projectId, workspacePath: current.workspacePath } : current,
     );
   }, []);
 
@@ -854,9 +892,39 @@ function SettingsPage({
   // Tauri: Downloads on first launch and caches locally, CDN in browser
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string | null>(null);
   const [qrCodeLoading, setQrCodeLoading] = useState(false);
-  const [logExporting, setLogExporting] = useState(false);
+  const [logExport, setLogExport] = useState<'idle' | 'exporting' | 'failed' | { path: string }>('idle');
   const [showBugReport, setShowBugReport] = useState(false);
   const helperAgentDefaults = useHelperAgentModelDefaults();
+
+  function reportSaveError() {
+    toast.error(tSettings('general.saveFailedRetry'));
+  }
+
+  async function saveGeneralSetting(patch: Partial<AppConfig>) {
+    try {
+      await updateConfig(patch);
+    } catch {
+      reportSaveError();
+    }
+  }
+
+  async function exportLogs() {
+    setLogExport('exporting');
+    try {
+      const result = await apiGetJson<{ success: boolean; path?: string }>('/api/logs/export');
+      setLogExport(result.success && result.path ? { path: result.path } : 'failed');
+    } catch {
+      setLogExport('failed');
+    }
+  }
+
+  async function revealLogArchive(path: string) {
+    try {
+      await invoke('cmd_open_path_external', { fullPath: path, workspace: null });
+    } catch {
+      toast.error(tSettings('general.logsRevealFailed', { path }));
+    }
+  }
 
   // Load QR code when entering about section
   useEffect(() => {
@@ -944,6 +1012,7 @@ function SettingsPage({
   const [subscriptionStatus, setSubscriptionStatus] =
     useState<SubscriptionStatus | null>(null);
   const [subscriptionVerifying, setSubscriptionVerifying] = useState(false);
+  const [subscriptionLogout, setSubscriptionLogout] = useState<'confirm' | 'pending' | null>(null);
   const [subscriptionLoginDialogOpen, setSubscriptionLoginDialogOpen] =
     useState(false);
   const [subscriptionLoginState, setSubscriptionLoginState] =
@@ -1351,7 +1420,6 @@ function SettingsPage({
     headless: boolean;
     browser: string;
     device: string;
-    customDevice: string;
     userDataDir: string;
     extraArgs: string[];
     newArg: string;
@@ -1569,7 +1637,11 @@ function SettingsPage({
       setMcpEnabledIds((prev) =>
         applyMcpServerAvailabilityToggle(prev, server.id, false, false),
       );
-      toast.success(tSettings('toolbox.toasts.mcpDisabled'));
+      if (server.id === STANDARD_PLAYWRIGHT_MCP_ID) {
+        toast.info(tSettings('toolbox.toasts.playwrightOff'));
+      } else {
+        toast.success(tSettings('toolbox.toasts.mcpDisabled'));
+      }
       return;
     }
 
@@ -1839,22 +1911,21 @@ function SettingsPage({
       let headless = false;
       let browser = '';
       let device = '';
-      let customDevice = '';
       const extraArgs: string[] = [];
 
-      for (const arg of profile.remainingArgs) {
+      const args = profile.remainingArgs;
+      for (let i = 0; i < args.length; i++) {
+        const arg = args[i];
         if (arg === '--headless') {
           headless = true;
-        } else if (arg.startsWith('--browser=')) {
+        } else if (arg === '--browser' && args[i + 1] && !args[i + 1].startsWith('--')) {
+          browser = args[++i];
+        } else if (arg === '--device' && args[i + 1] && !args[i + 1].startsWith('--')) {
+          device = args[++i];
+        } else if (arg.startsWith('--browser=') && arg !== '--browser=') {
           browser = arg.slice('--browser='.length);
-        } else if (arg.startsWith('--device=')) {
-          const value = arg.slice('--device='.length);
-          if (PLAYWRIGHT_DEVICE_PRESETS.includes(value)) {
-            device = value;
-          } else {
-            device = '__custom__';
-            customDevice = value;
-          }
+        } else if (arg.startsWith('--device=') && arg !== '--device=') {
+          device = arg.slice('--device='.length);
         } else {
           extraArgs.push(arg);
         }
@@ -1865,7 +1936,6 @@ function SettingsPage({
         headless,
         browser,
         device,
-        customDevice,
         userDataDir: profile.userDataDir,
         extraArgs,
         newArg: '',
@@ -1957,8 +2027,16 @@ function SettingsPage({
     });
   };
 
+  const playwrightArgs = playwrightSettings ? [
+    ...(playwrightSettings.headless ? ['--headless'] : []),
+    ...(playwrightSettings.browser ? [`--browser=${playwrightSettings.browser}`] : []),
+    ...(playwrightSettings.device ? [`--device=${playwrightSettings.device}`] : []),
+    ...playwrightSettings.extraArgs,
+  ] : [];
+  const playwrightOptionError = validatePlaywrightOptions(playwrightArgs);
+
   const handleSavePlaywright = async () => {
-    if (!playwrightSettings) return;
+    if (!playwrightSettings || playwrightOptionError) return;
     try {
       const args: string[] = [];
       if (playwrightSettings.mode === 'persistent') {
@@ -1979,15 +2057,7 @@ function SettingsPage({
           ...standardPlaywrightProfileArgs(playwrightSettings.mode, ''),
         );
       }
-      if (playwrightSettings.headless) args.push('--headless');
-      if (playwrightSettings.browser)
-        args.push(`--browser=${playwrightSettings.browser}`);
-      const device =
-        playwrightSettings.device === '__custom__'
-          ? playwrightSettings.customDevice.trim()
-          : playwrightSettings.device;
-      if (device) args.push(`--device=${device}`);
-      args.push(...playwrightSettings.extraArgs);
+      args.push(...playwrightArgs);
 
       await saveMcpServerArgs('playwright', args);
       const servers = await getAllMcpServers();
@@ -2487,6 +2557,14 @@ function SettingsPage({
   providerVerifyStatusRef.current = providerVerifyStatus;
   const saveProviderVerifyStatusRef = useRef(saveProviderVerifyStatus);
   saveProviderVerifyStatusRef.current = saveProviderVerifyStatus;
+  // A local write failure must never reclassify a completed provider request.
+  const cacheVerification = useCallback(async (...args: Parameters<typeof saveProviderVerifyStatus>) => {
+    try {
+      await saveProviderVerifyStatusRef.current(...args);
+    } catch {
+      toastRef.current.error(tSettingsRef.current('general.saveFailedRetry'));
+    }
+  }, []);
 
   // Check subscription status on mount (with retry for sidecar startup)
   // Uses cached verification result if valid and not expired (30 days)
@@ -2561,10 +2639,28 @@ function SettingsPage({
           '/api/subscription/verify',
           {},
         );
+        if (!isMounted) return;
         const newStatus = result.success ? 'valid' : 'invalid';
+        const subCategory: ProviderVerifyErrorCategory | null = result.success
+          ? null
+          : (result.errorCategory
+            ?? (result.failureKind === 'auth_required' || result.failureKind === 'entitlement_required'
+              ? 'auth_failed'
+              : result.failureKind === 'rate_limited'
+                ? 'rate_limited'
+                : result.failureKind === 'network'
+                  ? 'network'
+                  : 'unknown'));
+        track('provider_verify_result', {
+          provider_id: SUBSCRIPTION_PROVIDER_ID,
+          api_protocol: 'oauth',
+          ok: result.success,
+          error_category: subCategory,
+          trigger: forceVerify ? 'manual_verify' : 'auto_save',
+        });
 
         if (result.success) {
-          await saveProviderVerifyStatusRef.current(
+          await cacheVerification(
             SUBSCRIPTION_PROVIDER_ID,
             'valid',
             currentEmail,
@@ -2589,6 +2685,14 @@ function SettingsPage({
         }
       } catch (err) {
         console.error('[Settings] Subscription verify failed:', err);
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        track('provider_verify_result', {
+          provider_id: SUBSCRIPTION_PROVIDER_ID,
+          api_protocol: 'oauth',
+          ok: false,
+          error_category: msg.includes('timeout') || msg.includes('abort') ? 'timeout' : 'network',
+          trigger: forceVerify ? 'manual_verify' : 'auto_save',
+        });
         // Failed subscription verifies are intentionally not cached; the next view or retry
         // should ask the SDK again because local OAuth state may have changed out of band.
 
@@ -2628,7 +2732,7 @@ function SettingsPage({
             console.log(
               `[Settings] Subscription check retry ${retryCount}/${maxRetries}...`,
             );
-            setTimeout(checkSubscription, retryDelay);
+            timer = setTimeout(checkSubscription, retryDelay);
           } else {
             console.error('[Settings] Failed to check subscription:', err);
             setSubscriptionStatus({ available: false });
@@ -2637,12 +2741,29 @@ function SettingsPage({
     };
 
     // Initial delay to let sidecar start
-    const timer = setTimeout(checkSubscription, 500);
+    let timer = setTimeout(checkSubscription, 500);
     return () => {
       isMounted = false;
       clearTimeout(timer);
     };
-  }, [mode]); // Only the Settings Tab owns provider verification; refs handle latest values
+  }, [mode, cacheVerification]); // Only the Settings Tab owns provider verification; refs handle latest values
+
+  const logoutClaude = async () => {
+    if (subscriptionLogout !== 'confirm') return;
+    setSubscriptionLogout('pending');
+    const result = await apiPostJson<{ success: boolean; cacheCleared: boolean }>(
+      '/api/subscription/logout', {},
+    ).catch(() => null);
+    setSubscriptionLogout(null);
+    if (!result?.success) {
+      toast.error(tSettings('providers.subscription.logoutFailed'));
+      return;
+    }
+    setSubscriptionStatus({ available: false });
+    setSubscriptionLoginState(EMPTY_SUBSCRIPTION_LOGIN_STATE);
+    if (!result.cacheCleared) toast.error(tSettings('providers.subscription.logoutCacheFailed'));
+    await refreshConfig();
+  };
 
   // Force re-verify subscription (called from UI button)
   const handleReVerifySubscription = useCallback(async () => {
@@ -2667,7 +2788,7 @@ function SettingsPage({
       const newStatus = result.success ? 'valid' : 'invalid';
 
       if (result.success) {
-        await saveProviderVerifyStatus(
+        await cacheVerification(
           SUBSCRIPTION_PROVIDER_ID,
           'valid',
           currentEmail,
@@ -2716,10 +2837,11 @@ function SettingsPage({
     } finally {
       setSubscriptionVerifying(false);
     }
-  }, [subscriptionStatus, saveProviderVerifyStatus, tSettings, toast]);
+  }, [subscriptionStatus, cacheVerification, tSettings, toast]);
 
   const refreshSubscriptionStatusAfterLogin =
     useCallback(async (): Promise<SubscriptionRefreshResult> => {
+      setSubscriptionVerifying(true);
       try {
         const status = await apiGetJson<SubscriptionStatus>(
           '/api/subscription/status',
@@ -2736,7 +2858,6 @@ function SettingsPage({
         }
 
         const currentEmail = status.info?.email;
-        setSubscriptionVerifying(true);
         setSubscriptionStatus((prev) =>
           prev
             ? { ...prev, verifyStatus: 'loading', verifyError: undefined }
@@ -2748,7 +2869,7 @@ function SettingsPage({
         );
         const nextStatus = result.success ? 'valid' : 'invalid';
         if (result.success) {
-          await saveProviderVerifyStatus(
+          await cacheVerification(
             SUBSCRIPTION_PROVIDER_ID,
             'valid',
             currentEmail,
@@ -2797,7 +2918,7 @@ function SettingsPage({
       } finally {
         setSubscriptionVerifying(false);
       }
-    }, [saveProviderVerifyStatus, tSettings]);
+    }, [cacheVerification, tSettings]);
   refreshSubscriptionStatusAfterLoginRef.current =
     refreshSubscriptionStatusAfterLogin;
 
@@ -2814,11 +2935,18 @@ function SettingsPage({
 
   // Verify API key for a provider
   const verifyProvider = useCallback(
-    async (provider: Provider, apiKey: string) => {
+    async (
+      provider: Provider,
+      apiKey: string,
+      trigger: 'auto_save' | 'manual_verify' | 'custom_create' | 'expiry_recheck' = 'manual_verify',
+    ) => {
       if (!apiKey || !provider.config.baseUrl) {
         console.warn('[verifyProvider] Missing apiKey or baseUrl');
         return;
       }
+      const analyticsProviderId = provider.isBuiltin ? provider.id : 'custom';
+      const analyticsProtocol: 'anthropic' | 'openai' =
+        provider.apiProtocol === 'openai' ? 'openai' : 'anthropic';
 
       // Bump generation counter — any in-flight verify for this provider becomes stale.
       // Note: handleSaveApiKey ALSO bumps this counter on every keystroke (#306) so a verify
@@ -2836,7 +2964,6 @@ function SettingsPage({
       );
       console.log('[verifyProvider] baseUrl:', provider.config.baseUrl);
       console.log('[verifyProvider] model:', provider.primaryModel);
-      console.log('[verifyProvider] apiKey:', apiKey.slice(0, 10) + '...');
 
       setVerifyLoading((prev) => ({ ...prev, [provider.id]: true }));
       setVerifyError((prev) => {
@@ -2863,7 +2990,15 @@ function SettingsPage({
         }
 
         if (!networkResult.ok) {
-          await saveProviderVerifyStatus(provider.id, 'invalid');
+          track('provider_verify_result', {
+            provider_id: analyticsProviderId,
+            api_protocol: analyticsProtocol,
+            ok: false,
+            error_category: networkResult.kind === 'timeout' ? 'timeout' : 'network',
+            trigger,
+          });
+          await cacheVerification(provider.id, 'invalid');
+          if (verifyGenRef.current[provider.id] !== gen) return;
           const detailParts = [
             `stage=${networkResult.stage}`,
             `kind=${networkResult.kind}`,
@@ -2891,6 +3026,7 @@ function SettingsPage({
           error?: string;
           detail?: string;
           retryable?: boolean;
+          errorCategory?: ProviderVerifyErrorCategory;
         }>('/api/provider/verify', {
           providerId: provider.id,
           baseUrl: provider.config.baseUrl,
@@ -2918,10 +3054,25 @@ function SettingsPage({
         console.log('[verifyProvider] ========================');
 
         if (result.success) {
-          await saveProviderVerifyStatus(provider.id, 'valid');
+          track('provider_verify_result', {
+            provider_id: analyticsProviderId,
+            api_protocol: analyticsProtocol,
+            ok: true,
+            error_category: null,
+            trigger,
+          });
+          await cacheVerification(provider.id, 'valid');
         } else {
+          track('provider_verify_result', {
+            provider_id: analyticsProviderId,
+            api_protocol: analyticsProtocol,
+            ok: false,
+            error_category: result.errorCategory ?? 'unknown',
+            trigger,
+          });
           if (shouldInvalidateProviderAfterVerification(result)) {
-            await saveProviderVerifyStatus(provider.id, 'invalid');
+            await cacheVerification(provider.id, 'invalid');
+            if (verifyGenRef.current[provider.id] !== gen) return;
           }
           const errorMsg = result.error || tSettings('providers.verify.failed');
           setVerifyError((prev) => ({
@@ -2935,7 +3086,21 @@ function SettingsPage({
         if (verifyGenRef.current[provider.id] !== gen) return;
 
         console.error('[verifyProvider] Exception:', err);
-        await saveProviderVerifyStatus(provider.id, 'invalid');
+        const errLower = err instanceof Error ? err.message.toLowerCase() : '';
+        track('provider_verify_result', {
+          provider_id: analyticsProviderId,
+          api_protocol: analyticsProtocol,
+          ok: false,
+          error_category:
+            errLower.includes('timeout') || errLower.includes('abort')
+              ? 'timeout'
+              : errLower.includes('network') || errLower.includes('fetch') || errLower.includes('connect')
+                ? 'network'
+                : 'unknown',
+          trigger,
+        });
+        await cacheVerification(provider.id, 'invalid');
+        if (verifyGenRef.current[provider.id] !== gen) return;
         const errorMsg =
           err instanceof Error
             ? err.message
@@ -2952,7 +3117,7 @@ function SettingsPage({
         }
       }
     },
-    [saveProviderVerifyStatus, tSettings],
+    [cacheVerification, tSettings],
   );
 
   // Auto-verify when API key changes (with debounce)
@@ -2993,7 +3158,7 @@ function SettingsPage({
 
       // Debounce verification for the grow-the-key case
       verifyTimeoutRef.current[provider.id] = setTimeout(() => {
-        verifyProvider(provider, key);
+        verifyProvider(provider, key, 'auto_save');
       }, 500);
     },
     [saveApiKey, verifyProvider, errorDetailOpenId],
@@ -3038,7 +3203,7 @@ function SettingsPage({
       // Trigger verification directly (no debounce — unlike handleSaveApiKey which
       // debounces for keystroke input, creation is a one-shot operation)
       if (customForm.apiKey) {
-        verifyProvider(newProvider, customForm.apiKey);
+        verifyProvider(newProvider, customForm.apiKey, 'custom_create');
       }
       toast.success(tSettings('providers.toast.providerAdded'));
     } catch (error) {
@@ -3794,14 +3959,14 @@ function SettingsPage({
             console.log(
               `[Settings] Provider ${provider.id} verification expired, re-verifying...`,
             );
-            verifyProviderRef.current(provider, apiKey);
+            verifyProviderRef.current(provider, apiKey, 'expiry_recheck');
           }
         }
       });
     }, 1000); // 1s delay to avoid race conditions
 
     return () => clearTimeout(timer);
-  }, [mode]); // Only the Settings Tab owns provider verification; refs handle latest values
+  }, [mode, cacheVerification]); // Only the Settings Tab owns provider verification; refs handle latest values
 
   // Error detail popover ref (state is declared near verifyError)
   const errorDetailPopoverRef = useRef<HTMLDivElement>(null);
@@ -3831,6 +3996,8 @@ function SettingsPage({
       subscriptionLoginBusy ||
       subscriptionLoginState.status === 'starting' ||
       subscriptionLoginState.status === 'waiting';
+    const busy = isLoginActive || subscriptionVerifying || subscriptionStatus?.verifyStatus === 'loading'
+      || subscriptionLogout !== null;
     const isLoggedIn =
       subscriptionStatus?.available &&
       subscriptionStatus.verifyStatus === 'valid';
@@ -3892,8 +4059,20 @@ function SettingsPage({
             {subscriptionStatus?.available && (
               <button
                 type="button"
+                onClick={() => setSubscriptionLogout('confirm')}
+                disabled={busy || subscriptionLoginDialogOpen}
+                title={tSettings('providers.subscription.logoutTitle')}
+                className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1.5 text-sm text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:opacity-50"
+              >
+                <LogOutIcon className="h-3.5 w-3.5" />
+                {tSettings('providers.subscription.logout')}
+              </button>
+            )}
+            {subscriptionStatus?.available && (
+              <button
+                type="button"
                 onClick={handleReVerifySubscription}
-                disabled={subscriptionVerifying || isLoginActive}
+                disabled={busy}
                 className="rounded-lg p-1.5 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:cursor-wait disabled:opacity-50"
                 title={tSettings('providers.reverify')}
               >
@@ -3905,7 +4084,7 @@ function SettingsPage({
             {needsLogin && (
               <button
                 type="button"
-                disabled={isLoginActive || subscriptionVerifying}
+                disabled={busy}
                 onClick={() => void startSubscriptionLogin()}
                 className="flex shrink-0 items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-sm font-medium text-[var(--button-primary-text)] transition-colors hover:bg-[var(--button-primary-bg-hover)] disabled:cursor-wait disabled:opacity-60"
               >
@@ -4710,7 +4889,7 @@ function SettingsPage({
         {verifyStatus !== 'valid' && (
           <button
             type="button"
-            onClick={() => verifyProvider(provider, apiKeys[provider.id])}
+            onClick={() => verifyProvider(provider, apiKeys[provider.id], 'manual_verify')}
             disabled={isLoading}
             className="flex h-10 w-10 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)] disabled:opacity-50"
             title={tSettings('providers.reverify')}
@@ -4801,7 +4980,7 @@ function SettingsPage({
       )}
 
       {/* Right content area — h-full ensures height is explicit for WebKit scroll */}
-      <div className="h-full flex-1 overflow-y-auto overscroll-contain">
+      <div className="h-full min-w-0 flex-1 overflow-y-auto overscroll-contain">
         {mode === 'capabilities' && (
           <>
             <header
@@ -4876,19 +5055,30 @@ function SettingsPage({
 
         {/* Bot Platform Registry (formerly Agent / IM Bot) */}
         {activeSection === 'agent' && (
-          <div className="mx-auto max-w-4xl px-8 py-8">
+          <div className="settings-page settings-page-wide">
+            <h1 className="settings-page-title">
+              {tSettings('sidebar.nav.channels')}
+            </h1>
             <AgentIdentityConflicts />
             <BotPlatformRegistry
               projects={projects}
               defaultWorkspacePath={config.defaultWorkspacePath}
               onAddToWorkspace={handleAddBotToWorkspace}
             />
+            <ConnectedAgentWorkspaces
+              projects={projects}
+              agents={config.agents ?? []}
+              defaultWorkspacePath={config.defaultWorkspacePath}
+              onOpenWorkspace={(project) =>
+                setOverlayAgent({ projectId: project.id, workspacePath: project.path })
+              }
+            />
           </div>
         )}
 
         {/* Usage Stats section */}
         {activeSection === 'usage-stats' && (
-          <div className="mx-auto max-w-4xl px-8 py-8">
+          <div className="settings-page settings-page-wide">
             <UsageStatsPanel />
           </div>
         )}
@@ -4898,18 +5088,23 @@ function SettingsPage({
 
         {activeSection === 'external-cli' && <ExternalCliSettingsSection />}
 
+        {/* Keep the helper draft local to this Settings tab across section switches. */}
+        {mode === 'settings' && (showAiInstallButton || isAgentRuntimeSelectorAvailable()) && (
+          <div hidden={activeSection !== 'providers'} className="mx-auto max-w-4xl px-8 pt-8">
+            <SettingsHelperInbox
+              visible={activeSection === 'providers'}
+              providers={providers}
+              apiKeys={apiKeys}
+              providerVerifyStatus={providerVerifyStatus}
+              appVersion={appVersion}
+              {...helperAgentDefaults}
+            />
+          </div>
+        )}
+
         {/* Providers section uses wider layout */}
         {activeSection === 'providers' && (
           <div className="mx-auto max-w-4xl px-8 py-8">
-            {(showAiInstallButton || isAgentRuntimeSelectorAvailable()) && (
-              <SettingsHelperInbox
-                providers={providers}
-                apiKeys={apiKeys}
-                providerVerifyStatus={providerVerifyStatus}
-                appVersion={appVersion}
-                {...helperAgentDefaults}
-              />
-            )}
             <div className="mb-8 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-[var(--ink)]">
                 {tSettings('providers.title')}
@@ -5092,643 +5287,477 @@ function SettingsPage({
           />
         )}
 
-        {/* Other sections use narrower layout */}
-        <div
-          className={`mx-auto max-w-xl px-8 py-8 ${['skills', 'agents', 'plugins', 'providers', 'mcp', 'desktop-pet', 'external-cli'].includes(activeSection) ? 'hidden' : ''}`}
-        >
+        <div className="settings-page" data-section={activeSection}>
           {activeSection === 'shortcuts' && (
-            <div className="space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold text-[var(--ink)]">
-                  {tSettings('shortcuts.title')}
-                </h2>
-                <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                  {tSettings('shortcuts.description')}
-                </p>
-              </div>
+            <>
+              <h2 className="settings-page-title">{tSettings('shortcuts.title')}</h2>
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('shortcuts.messagingAndSummon')}</h3>
+                <div className="settings-surface">
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label" title={tSettings('shortcuts.messageSend.description')}>
+                        {tSettings('shortcuts.messageSend.title')}
+                      </p>
+                      <p className="settings-hint">
+                        {(config.chatSendShortcut ?? 'enter') === 'modEnter'
+                          ? tSettings('shortcuts.messageSend.modEnterSummary')
+                          : tSettings('shortcuts.messageSend.enterSummary')}
+                      </p>
+                    </div>
+                    <div className="settings-segment" role="group" aria-label={tSettings('shortcuts.messageSend.shortcutTitle')}>
+                      {(['enter', 'modEnter'] as const).map(value => (
+                        <button
+                          key={value}
+                          type="button"
+                          aria-pressed={(config.chatSendShortcut ?? 'enter') === value}
+                          onClick={() => void updateConfig({ chatSendShortcut: value })}
+                        >
+                          {value === 'enter' ? 'Enter' : `${isMac ? '⌘' : 'Ctrl'} + Enter`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
 
-              {/* 消息发送 — applies to every "AI conversation" composer:
-                                主对话框 / AI 小助理 / 问题反馈 (shared via utils/chatSendKey). */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('shortcuts.messageSend.title')}
-                </h3>
-                <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                  {tSettings('shortcuts.messageSend.description')}
-                </p>
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('shortcuts.messageSend.shortcutTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {(config.chatSendShortcut ?? 'enter') === 'modEnter'
-                        ? tSettings('shortcuts.messageSend.modEnterSummary', {
-                            mod: isMac ? '⌘' : 'Ctrl',
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label" title={tSettings('shortcuts.summon.description')}>
+                        {tSettings('shortcuts.summon.title')}
+                      </p>
+                      {!isTauriEnvironment() && (
+                        <p className="settings-hint">{tSettings('shortcuts.desktopOnly')}</p>
+                      )}
+                    </div>
+                    <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+                      <ShortcutRecorder
+                        value={summonAccelerator}
+                        onChange={(accel) =>
+                          void applySummonShortcut({
+                            enabled: summonEnabled,
+                            accelerator: accel,
                           })
-                        : tSettings('shortcuts.messageSend.enterSummary')}
-                    </p>
-                  </div>
-                  <div className="flex gap-0.5 rounded-full bg-[var(--paper-inset)] p-0.5">
-                    {(
-                      [
-                        { value: 'enter', label: 'Enter' },
-                        {
-                          value: 'modEnter',
-                          label: `${isMac ? '⌘' : 'Ctrl'} + Enter`,
-                        },
-                      ] as const
-                    ).map((opt) => (
-                      <button
-                        key={opt.value}
-                        onClick={() =>
-                          void updateConfig({ chatSendShortcut: opt.value })
                         }
-                        className={`rounded-full px-3 py-1 text-xs font-medium transition-all ${
-                          (config.chatSendShortcut ?? 'enter') === opt.value
-                            ? 'bg-[var(--paper-elevated)] text-[var(--ink)] shadow-sm'
-                            : 'text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]'
-                        }`}
+                        disabled={!isTauriEnvironment() || !summonEnabled}
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void applySummonShortcut({
+                            enabled: summonEnabled,
+                            accelerator: DEFAULT_SUMMON_ACCELERATOR,
+                          })
+                        }
+                        disabled={
+                          !isTauriEnvironment() ||
+                          !summonEnabled ||
+                          summonAccelerator === DEFAULT_SUMMON_ACCELERATOR
+                        }
+                        className="compact-action disabled:cursor-not-allowed disabled:opacity-40"
+                        aria-label={tSettings('shortcuts.summon.resetTitle')}
+                        title={tSettings('shortcuts.summon.resetTitle')}
                       >
-                        {opt.label}
+                        <UndoIcon size={16} />
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        aria-label={tSettings('shortcuts.summon.enableTitle')}
+                        title={tSettings('shortcuts.summon.enableDescription')}
+                        aria-pressed={summonEnabled}
+                        onClick={() =>
+                          void applySummonShortcut({
+                            enabled: !summonEnabled,
+                            accelerator: summonAccelerator,
+                          })
+                        }
+                        disabled={!isTauriEnvironment()}
+                        className="settings-toggle"
+                      >
+                        <span />
+                      </button>
+                    </div>
                   </div>
                 </div>
-              </div>
+              </section>
 
-              {/* Global Summon Shortcut (PRD 0.2.16) — relocated here from
-                                通用设置 in 0.2.29 so all keyboard shortcuts live together. */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('shortcuts.summon.title')}
-                </h3>
-                <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                  {tSettings('shortcuts.summon.description')}
-                </p>
-
-                {/* Enable toggle */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('shortcuts.summon.enableTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {isTauriEnvironment()
-                        ? tSettings('shortcuts.summon.enableDescription')
-                        : tSettings('shortcuts.desktopOnly')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() =>
-                      void applySummonShortcut({
-                        enabled: !summonEnabled,
-                        accelerator: summonAccelerator,
-                      })
-                    }
-                    disabled={!isTauriEnvironment()}
-                    className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
-                      !isTauriEnvironment()
-                        ? 'opacity-50 cursor-not-allowed'
-                        : 'cursor-pointer'
-                    } ${
-                      summonEnabled
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        summonEnabled ? 'translate-x-5' : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* Shortcut recorder + reset */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('shortcuts.summon.currentTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('shortcuts.summon.currentDescription')}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <ShortcutRecorder
-                      value={summonAccelerator}
-                      onChange={(accel) =>
-                        void applySummonShortcut({
-                          enabled: summonEnabled,
-                          accelerator: accel,
-                        })
-                      }
-                      disabled={!isTauriEnvironment() || !summonEnabled}
-                    />
-                    <button
-                      type="button"
-                      onClick={() =>
-                        void applySummonShortcut({
-                          enabled: summonEnabled,
-                          accelerator: DEFAULT_SUMMON_ACCELERATOR,
-                        })
-                      }
-                      disabled={
-                        !isTauriEnvironment() ||
-                        !summonEnabled ||
-                        summonAccelerator === DEFAULT_SUMMON_ACCELERATOR
-                      }
-                      className={`text-xs text-[var(--ink-muted)] hover:text-[var(--ink)] transition-colors ${
-                        !isTauriEnvironment() ||
-                        !summonEnabled ||
-                        summonAccelerator === DEFAULT_SUMMON_ACCELERATOR
-                          ? 'opacity-40 cursor-not-allowed'
-                          : 'cursor-pointer'
-                      }`}
-                      title={tSettings('shortcuts.summon.resetTitle')}
-                    >
-                      {tSettings('shortcuts.summon.resetDefault')}
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* 应用快捷键 reference — read-only, sourced from the same
-                                APP_SHORTCUTS table App.tsx dispatches from (no drift). */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
+              <section className="settings-group">
+                <h3 className="settings-group-title" title={tSettings('shortcuts.app.description')}>
                   {tSettings('shortcuts.app.title')}
                 </h3>
-                <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                  {tSettings('shortcuts.app.description')}
-                </p>
-                <div className="mt-4 space-y-2.5">
-                  {VISIBLE_APP_SHORTCUTS.map((s) => (
-                    <div
-                      key={s.id}
-                      className="flex items-center justify-between gap-4"
-                    >
-                      <p className="text-sm text-[var(--ink-secondary)]">
-                        {tSettings(`shortcuts.app.items.${s.id}`)}
+                <div className="settings-surface">
+                  {VISIBLE_APP_SHORTCUTS.map((shortcut) => (
+                    <div key={shortcut.id} className="settings-row">
+                      <p className="settings-copy text-sm text-[var(--ink)]">
+                        {tSettings(`shortcuts.app.items.${shortcut.id}`)}
                       </p>
-                      <kbd className="shrink-0 rounded-md border border-[var(--line)] bg-[var(--paper-inset)] px-2 py-0.5 font-mono text-xs text-[var(--ink-muted)]">
-                        {s.keys?.(isMac)}
-                      </kbd>
+                      <span className="settings-shortcut" role="img" aria-label={shortcut.keys?.(isMac)}>
+                        {shortcut.keys?.(isMac).split(/ (?:\+ )?/).map((key) =>
+                          key === '/' ? <span key={key} className="settings-hint">/</span> : <kbd key={key}>{key}</kbd>
+                        )}
+                      </span>
                     </div>
                   ))}
                 </div>
-              </div>
-            </div>
+              </section>
+            </>
           )}
 
           {activeSection === 'general' && (
-            <div className="space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold text-[var(--ink)]">
-                  {tSettings('general.title')}
-                </h2>
-                <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                  {tSettings('general.description')}
-                </p>
-              </div>
+            <>
+              <h2 className="settings-page-title">{tSettings('general.title')}</h2>
 
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('general.appearanceTitle')}
-                </h3>
-
-                <div className="mt-4 flex items-center justify-between gap-4">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.languageTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.languageDescription')}
-                    </p>
-                  </div>
-                  <CustomSelect
-                    value={config.uiLanguage ?? 'system'}
-                    options={languageOptions}
-                    onChange={async (value) => {
-                      await updateConfig({ uiLanguage: value as UiLanguage });
-                      toast.success(tSettings('general.languageChanged'));
-                    }}
-                    triggerIcon={<GlobeIcon className="h-3.5 w-3.5" />}
-                    className="w-[220px]"
-                  />
-                </div>
-
-                <AppearanceModeControl
-                  value={config.appearanceMode}
-                  onChange={(mode) => {
-                    void updateConfig({ appearanceMode: mode });
-                  }}
-                />
-
-                <div className="mt-4 flex items-center justify-between gap-4 border-t border-[var(--line)] pt-4">
-                  <div className="min-w-0 flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.themeTitle')}
-                    </p>
-                    <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.themeDescription')}
-                    </p>
-                  </div>
-                  <ThemePresetSelect
-                    value={resolvedTheme.themeId}
-                    onPersistTheme={(themeId) =>
-                      updateConfig({
-                        themeId,
-                        themeSelectionExplicit: true,
-                      })
-                    }
-                    onPersistError={(error) => {
-                      const message =
-                        error instanceof Error ? error.message : String(error);
-                      toast.error(
-                        tSettings('general.themeSaveFailed', { message }),
-                      );
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('general.appearanceTitle')}</h3>
+                <div className="settings-surface">
+                  <AppearanceModeControl
+                    value={config.appearanceMode}
+                    onChange={(mode) => {
+                      void updateConfig({ appearanceMode: mode }).catch(reportSaveError);
                     }}
                   />
-                </div>
 
-                <MarkdownReadingSizeControl
-                  value={normalizeMarkdownReadingSize(config.markdownReadingSize)}
-                  onChange={(size) => {
-                    void updateConfig({ markdownReadingSize: size })
-                      .then(() => {
-                        if (isTauriEnvironment()) {
-                          void emit('app:config-changed', undefined)
-                            .catch(error => console.warn('[settings] Failed to sync reading size:', error));
-                        }
-                      })
-                      .catch(() => toast.error(tSettings('general.saveFailedRetry')));
-                  }}
-                />
-              </div>
-
-              {/* Startup Settings */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('general.startupTitle')}
-                </h3>
-
-                {/* Auto Start */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.autostartTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.autostartDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={async () => {
-                      const success = await setAutostart(!autostartEnabled);
-                      if (success) {
-                        toast.success(
-                          autostartEnabled
-                            ? tSettings('general.autostartDisabled')
-                            : tSettings('general.autostartEnabled'),
-                        );
-                      } else {
-                        toast.error(tSettings('general.saveFailedRetry'));
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('general.themeTitle')}</p>
+                    </div>
+                    <ThemePresetSelect
+                      value={resolvedTheme.themeId}
+                      onPersistTheme={(themeId) =>
+                        updateConfig({
+                          themeId,
+                          themeSelectionExplicit: true,
+                        })
                       }
-                    }}
-                    disabled={autostartLoading}
-                    className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${
-                      autostartLoading
-                        ? 'opacity-50 cursor-not-allowed'
-                        : 'cursor-pointer'
-                    } ${
-                      autostartEnabled
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        autostartEnabled ? 'translate-x-5' : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* Minimize to Tray */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.minimizeToTrayTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.minimizeToTrayDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      updateConfig({ minimizeToTray: !config.minimizeToTray });
-                      toast.success(
-                        config.minimizeToTray
-                          ? tSettings('general.minimizeToTrayDisabled')
-                          : tSettings('general.minimizeToTrayEnabled'),
-                      );
-                    }}
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.minimizeToTray
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        config.minimizeToTray
-                          ? 'translate-x-5'
-                          : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* 始终阻止电脑睡眠 (PRD 0.2.35).
-                                    副标题文案锁定 (D5):必须诚实告诉用户合盖照睡 + 更耗电,
-                                    用户原话「在外面 AI 始终响应」直觉对应"合盖塞包"但 mac
-                                    合盖即睡是固件强制,不说=误导。
-                                    ConfigProvider.updateConfig 特化分支会路由到
-                                    cmd_set_force_wake_lock,本组件保持和 minimizeToTray 同构。 */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.forceWakeTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.forceWakeDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      const next = !config.forceWakeLock;
-                      updateConfig({ forceWakeLock: next });
-                      toast.success(
-                        next
-                          ? tSettings('general.forceWakeEnabled')
-                          : tSettings('general.forceWakeDisabled'),
-                      );
-                    }}
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.forceWakeLock
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        config.forceWakeLock ? 'translate-x-5' : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                {/* Default Workspace */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.defaultWorkspaceTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.defaultWorkspaceDescription')}
-                    </p>
-                  </div>
-                  <div className="w-72 max-w-[45%] shrink-0">
-                    <WorkspaceSelector
-                      projects={startupWorkspaceProjects}
-                      selectedProject={resolveDefaultWorkspaceProject(startupWorkspaceProjects, config.defaultWorkspacePath)}
-                      defaultWorkspacePath={config.defaultWorkspacePath}
-                      variant="panel"
-                      onSelect={async (project) => {
-                        try {
-                          await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
-                          toast.success(tSettings('general.defaultWorkspaceSaved'));
-                        } catch (error) {
-                          console.error('[Settings] Failed to set default workspace:', error);
-                          toast.warning(tSettings('toasts.setDefaultFailed', { ns: 'launcher' }));
-                        }
+                      onPersistError={(error) => {
+                        const message =
+                          error instanceof Error ? error.message : String(error);
+                        toast.error(
+                          tSettings('general.themeSaveFailed', { message }),
+                        );
                       }}
                     />
                   </div>
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('general.languageTitle')}</p>
+                      <p className="settings-hint">{tSettings('general.languageDescription')}</p>
+                    </div>
+                    <CustomSelect
+                      value={config.uiLanguage ?? 'system'}
+                      options={languageOptions}
+                      onChange={value => saveGeneralSetting({ uiLanguage: value as UiLanguage })}
+                      triggerIcon={<GlobeIcon className="h-3.5 w-3.5" />}
+                      size="toolbar"
+                      className="settings-control w-56"
+                    />
+                  </div>
+
+                  <MarkdownReadingSizeControl
+                    value={normalizeMarkdownReadingSize(config.markdownReadingSize)}
+                    onChange={(size) => {
+                      void updateConfig({ markdownReadingSize: size })
+                        .then(() => {
+                          if (isTauriEnvironment()) {
+                            void emit('app:config-changed', undefined)
+                              .catch(error => console.warn('[settings] Failed to sync reading size:', error));
+                          }
+                        })
+                        .catch(reportSaveError);
+                    }}
+                  />
+
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('general.chatLinksTitle')}</p>
+                      {!config.openChatLinksInSystemBrowser && (
+                        <p className="settings-hint">
+                          {tSettings('general.chatLinksHint', { key: isMac ? '⌘' : 'Ctrl' })}
+                        </p>
+                      )}
+                    </div>
+                    <CustomSelect
+                      value={config.openChatLinksInSystemBrowser === true ? 'system' : 'builtin'}
+                      options={[
+                        { value: 'builtin', label: tSettings('general.chatLinksBuiltin') },
+                        { value: 'system', label: tSettings('general.chatLinksSystem') },
+                      ]}
+                      onChange={value => saveGeneralSetting({ openChatLinksInSystemBrowser: value === 'system' })}
+                      size="toolbar"
+                      className="settings-control w-56"
+                    />
+                  </div>
                 </div>
-              </div>
+              </section>
 
-              <AgentFunctionSettings config={config} updateConfig={updateConfig} />
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('general.startupTitle')}</h3>
+                <div className="settings-surface">
+                  <GeneralToggle
+                    label={tSettings('general.autostartTitle')}
+                    checked={autostartEnabled}
+                    disabled={autostartLoading}
+                    onChange={setAutostart}
+                  />
 
-              {/* Notification Settings */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('general.notificationTitle')}
-                </h3>
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('general.defaultWorkspaceTitle')}</p>
+                      <p className="settings-hint">{tSettings('general.defaultWorkspaceDescription')}</p>
+                    </div>
+                    <div className="settings-control w-72">
+                      <WorkspaceSelector
+                        projects={startupWorkspaceProjects}
+                        selectedProject={resolveDefaultWorkspaceProject(startupWorkspaceProjects, config.defaultWorkspacePath)}
+                        defaultWorkspacePath={config.defaultWorkspacePath}
+                        variant="panel"
+                        restoreTriggerFocus
+                        onSelect={async (project) => {
+                          try {
+                            await updateConfig({ defaultWorkspacePath: project.path, defaultWorkspaceProjectId: project.id });
+                          } catch (error) {
+                            console.error('[Settings] Failed to set default workspace:', error);
+                            toast.warning(tSettings('toasts.setDefaultFailed', { ns: 'launcher' }));
+                          }
+                        }}
+                      />
+                    </div>
+                  </div>
 
-                {/* Task Notifications */}
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('general.notificationEnableTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.notificationEnableDescription')}
-                    </p>
+                  <GeneralToggle
+                    label={tSettings('general.minimizeToTrayTitle')}
+                    hint={tSettings('general.minimizeToTrayDescription')}
+                    checked={config.minimizeToTray ?? false}
+                    onChange={minimizeToTray => updateConfig({ minimizeToTray })}
+                  />
+
+                  <GeneralToggle
+                    label={tSettings('general.forceWakeTitle')}
+                    hint={tSettings('general.forceWakeDescription')}
+                    checked={config.forceWakeLock ?? false}
+                    onChange={forceWakeLock => updateConfig({ forceWakeLock })}
+                  />
+                </div>
+              </section>
+
+              <AgentFunctionSettings config={config} updateConfig={saveGeneralSetting} />
+
+              <NotificationSettings active={isActive !== false} config={config} updateConfig={updateConfig} />
+
+              <div className="settings-surface">
+                <div className="settings-row">
+                  <div className="settings-copy">
+                    <h3 className="settings-label">{tSettings('general.logsTitle')}</h3>
+                    {typeof logExport === 'object' ? (
+                      <div className="settings-hint settings-inline-feedback">
+                        {isTauriEnvironment() ? (
+                          <>
+                            <span role="status">
+                              <CheckIcon className="h-3.5 w-3.5 text-[var(--success)]" />
+                              {tSettings('general.logsExported')}
+                            </span>
+                            <button type="button" onClick={() => void revealLogArchive(logExport.path)}>
+                              {tSettings('general.logsReveal')}<FolderOpenIcon className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        ) : (
+                          <span role="status">{tSettings('general.logsExportedPath', { path: logExport.path })}</span>
+                        )}
+                      </div>
+                    ) : logExport === 'failed' ? (
+                      <div className="settings-hint" role="alert">
+                        <span className="text-[var(--error)]">{tSettings('general.logsExportFailedRetry')}</span>
+                      </div>
+                    ) : (
+                      <p className="settings-hint">{tSettings('general.logsDescription')}</p>
+                    )}
                   </div>
                   <button
-                    onClick={() => {
-                      const enabling = !config.osNotifications;
-                      updateConfig({ osNotifications: enabling });
-                      if (enabling && isTauriEnvironment()) {
-                        void invoke(
-                          'cmd_request_notification_permission',
-                        ).catch((error: unknown) => {
-                          console.warn(
-                            '[Notification] Permission request failed:',
-                            error,
-                          );
-                        });
-                      }
-                      toast.success(
-                        config.osNotifications
-                          ? tSettings('general.notificationDisabled')
-                          : tSettings('general.notificationEnabled'),
-                      );
-                    }}
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.osNotifications
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
+                    type="button"
+                    onClick={exportLogs}
+                    disabled={logExport === 'exporting'}
+                    className="settings-action shrink-0"
                   >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        config.osNotifications
-                          ? 'translate-x-5'
-                          : 'translate-x-0'
-                      }`}
-                    />
+                    {logExport === 'exporting' ? (
+                      <>
+                        <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
+                        {tSettings('general.logsExporting')}
+                      </>
+                    ) : (
+                      <>
+                        <DownloadIcon className="h-3.5 w-3.5" />
+                        {tSettings('general.logsExport')}
+                      </>
+                    )}
                   </button>
                 </div>
-
-                {/* Notification Sound — only meaningful when master notification toggle is on,
-                                     so hide it entirely when osNotifications is off (avoids the
-                                     "I toggled this and nothing happens" UX trap). */}
-                {config.osNotifications && (
-                  <>
-                    <div className="mt-4 flex items-center justify-between">
-                      <div className="flex-1 pr-4">
-                        <p className="text-sm font-medium text-[var(--ink)]">
-                          {tSettings('general.notificationSoundTitle')}
-                        </p>
-                        <p className="text-xs text-[var(--ink-muted)]">
-                          {tSettings('general.notificationSoundDescription')}
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => {
-                          updateConfig({
-                            notificationSound: !config.notificationSound,
-                          });
-                          toast.success(
-                            config.notificationSound
-                              ? tSettings('general.notificationSoundDisabled')
-                              : tSettings('general.notificationSoundEnabled'),
-                          );
-                        }}
-                        className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          config.notificationSound
-                            ? 'bg-[var(--accent)]'
-                            : 'bg-[var(--line-strong)]'
-                        }`}
-                      >
-                        <span
-                          className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                            config.notificationSound
-                              ? 'translate-x-5'
-                              : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-
-                    <div className="mt-4 flex items-center justify-between">
-                      <div className="flex-1 pr-4">
-                        <p className="text-sm font-medium text-[var(--ink)]">
-                          {tSettings('general.notificationBadgeTitle')}
-                        </p>
-                        <p className="text-xs text-[var(--ink-muted)]">
-                          {tSettings('general.notificationBadgeDescription')}
-                        </p>
-                      </div>
-                      <button
-                        onClick={() => {
-                          const enabled = config.notificationBadge ?? false;
-                          updateConfig({ notificationBadge: !enabled });
-                          toast.success(
-                            enabled
-                              ? tSettings('general.notificationBadgeDisabled')
-                              : tSettings('general.notificationBadgeEnabled'),
-                          );
-                        }}
-                        className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                          (config.notificationBadge ?? false)
-                            ? 'bg-[var(--accent)]'
-                            : 'bg-[var(--line-strong)]'
-                        }`}
-                      >
-                        <span
-                          className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                            (config.notificationBadge ?? false)
-                              ? 'translate-x-5'
-                              : 'translate-x-0'
-                          }`}
-                        />
-                      </button>
-                    </div>
-                  </>
-                )}
               </div>
-            </div>
+            </>
           )}
 
           {activeSection === 'proxy' && (
-            <div className="space-y-6">
-              <div>
-                <h2 className="text-lg font-semibold text-[var(--ink)]">
-                  {tSettings('proxy.title')}
-                </h2>
-                <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                  {tSettings('proxy.description')}
-                </p>
-              </div>
-
-              {/* Network Proxy Settings */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                {/* Enable toggle */}
-                <div className="flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('proxy.enableTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('proxy.enableDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => {
-                      // patchProxySettings merges against disk-latest config, so
-                      // toggling enabled preserves protocol/host/port (and seeds
-                      // them from defaults on first enable). #230.
-                      patchProxySettings({
-                        enabled: !config.proxySettings?.enabled,
-                      });
-                    }}
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.proxySettings?.enabled
-                        ? 'bg-[var(--accent)]'
-                        : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span
-                      className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                        config.proxySettings?.enabled
-                          ? 'translate-x-5'
-                          : 'translate-x-0'
-                      }`}
-                    />
-                  </button>
-                </div>
-
-                <div className="mt-4 border-t border-[var(--line)] pt-4">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium text-[var(--ink)]">
-                        {tSettings('proxy.scopeTitle')}
-                      </p>
-                      <p
-                        className="mt-1 truncate text-xs text-[var(--ink-muted)]"
-                        title={proxyScopeSummary}
-                      >
-                        {proxyScopeSummary}
+            <>
+              <h2 className="settings-page-title">{tSettings('proxy.title')}</h2>
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('proxy.serverGroup')}</h3>
+                <div className="settings-surface">
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('proxy.enableTitle')}</p>
+                      <p className="settings-hint">
+                        {config.proxySettings?.enabled ? tSettings('proxy.appliedHint') : tSettings('proxy.enableDescription')}
                       </p>
                     </div>
+                    <button
+                      type="button"
+                      className="settings-toggle"
+                      aria-label={tSettings('proxy.enableTitle')}
+                      aria-pressed={config.proxySettings?.enabled === true}
+                      onClick={() => {
+                        // Only patch enabled so concurrent host and port changes survive (#230).
+                        patchProxySettings({ enabled: !config.proxySettings?.enabled });
+                      }}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  {config.proxySettings?.enabled && (
+                    <div className="settings-row">
+                      <div className="w-full space-y-3 pb-1">
+                        <div className="settings-proxy-fields">
+                          {/* Protocol */}
+                          <div className="min-w-0">
+                            <label>
+                              {tSettings('proxy.protocol')}
+                            </label>
+                            <CustomSelect
+                              value={
+                                config.proxySettings?.protocol ||
+                                PROXY_DEFAULTS.protocol
+                              }
+                              options={[
+                                { value: 'http', label: 'HTTP' },
+                                { value: 'https', label: 'HTTPS' },
+                                { value: 'socks5', label: 'SOCKS5' },
+                              ]}
+                              onChange={(val) => {
+                                patchProxySettings({
+                                  protocol: val as ProxyProtocol,
+                                });
+                              }}
+                              size="toolbar"
+                            />
+                          </div>
+
+                          {/* Host */}
+                          <div className="min-w-0">
+                            <label>
+                              {tSettings('proxy.server')}
+                            </label>
+                            <input
+                              type="text"
+                              aria-label={tSettings('proxy.server')}
+                              value={proxyHostDraft}
+                              onChange={(e) => setProxyHostDraft(e.target.value)}
+                              onBlur={commitProxyHost}
+                              onKeyDown={(e) => {
+                                if (isImeComposingEvent(e)) return;
+                                if (e.key === 'Enter') e.currentTarget.blur();
+                              }}
+                              placeholder={PROXY_DEFAULTS.host}
+                              className="w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[var(--focus-border)] focus:outline-none"
+                            />
+                          </div>
+
+                          {/* Port */}
+                          <div className="min-w-0">
+                            <label>
+                              {tSettings('proxy.port')}
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              aria-label={tSettings('proxy.port')}
+                              value={proxyPortDraft}
+                              onChange={(e) => {
+                                // Digit-only: drop everything else so it behaves
+                                // like a number field without the native spinner.
+                                setProxyPortDraft(
+                                  e.target.value.replace(/[^0-9]/g, ''),
+                                );
+                              }}
+                              onBlur={commitProxyPort}
+                              onKeyDown={(e) => {
+                                if (isImeComposingEvent(e)) return;
+                                if (e.key === 'Enter') e.currentTarget.blur();
+                              }}
+                              placeholder={String(PROXY_DEFAULTS.port)}
+                              className="w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[var(--focus-border)] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                        {/* Preview */}
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                          <span className="text-xs text-[var(--ink-muted)]">
+                            {tSettings('proxy.address')}
+                          </span>
+                          <code className="break-all font-mono text-xs text-[var(--ink-secondary)]">
+                            {config.proxySettings?.protocol ||
+                              PROXY_DEFAULTS.protocol}
+                            ://{proxyHostDraft || PROXY_DEFAULTS.host}:
+                            {proxyPortDraft || PROXY_DEFAULTS.port}
+                          </code>
+                          {proxyProbeState.status !== 'idle' && (
+                            <div
+                              className={`flex min-w-0 items-start gap-1.5 text-xs ${
+                                proxyProbeState.status === 'error'
+                                  ? 'w-full rounded-lg bg-[var(--error-bg)] px-3 py-2 text-[var(--error)]'
+                                  : proxyProbeState.status === 'ok'
+                                    ? 'text-[var(--success)]'
+                                    : 'text-[var(--ink-muted)]'
+                              }`}
+                              title={
+                                'detail' in proxyProbeState
+                                  ? proxyProbeState.detail
+                                  : undefined
+                              }
+                            >
+                              {proxyProbeState.status === 'checking' ? (
+                                <LoaderIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
+                              ) : proxyProbeState.status === 'ok' ? (
+                                <CheckIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              ) : (
+                                <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              )}
+                              <span className="min-w-0 break-words">
+                                {proxyProbeState.status === 'checking'
+                                  ? tSettings('proxy.checking')
+                                  : proxyProbeState.message}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('proxy.scopeTitle')}</h3>
+                <div className="settings-surface">
+                  <div className="settings-row">
+                    <p className="settings-copy text-sm text-[var(--ink-secondary)]" title={proxyScopeSummary}>
+                      {proxyScopeSummary}
+                    </p>
                     <div className="flex shrink-0 items-center gap-2">
-                      <div className="inline-flex overflow-hidden rounded-lg border border-[var(--line)]">
+                      <div className="settings-segment" role="group" aria-label={tSettings('proxy.scopeTitle')}>
                         <button
                           type="button"
                           disabled={!config.proxySettings?.enabled}
                           onClick={() =>
                             patchProxySettings({ scope: { mode: 'all' } })
                           }
-                          className={`px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                            proxyScope.mode === 'all'
-                              ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                              : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
-                          }`}
+                          aria-pressed={proxyScope.mode === 'all'}
                         >
                           {tSettings('proxy.scopeAll')}
                         </button>
@@ -5736,11 +5765,7 @@ function SettingsPage({
                           type="button"
                           disabled={!config.proxySettings?.enabled}
                           onClick={() => setShowProxyScopeDialog(true)}
-                          className={`border-l border-[var(--line)] px-3 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                            proxyScope.mode === 'custom'
-                              ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                              : 'text-[var(--ink-muted)] hover:bg-[var(--hover-bg)] hover:text-[var(--ink)]'
-                          }`}
+                          aria-pressed={proxyScope.mode === 'custom'}
                         >
                           {tSettings('proxy.scopeCustom')}
                         </button>
@@ -5757,969 +5782,551 @@ function SettingsPage({
                     </div>
                   </div>
                 </div>
-
-                {/* Proxy settings form (shown when enabled) */}
-                {config.proxySettings?.enabled && (
-                  <div className="mt-4 space-y-3 border-t border-[var(--line)] pt-4">
-                    {/* Protocol */}
-                    <div className="flex items-center gap-3">
-                      <label className="w-16 text-xs text-[var(--ink-muted)]">
-                        {tSettings('proxy.protocol')}
-                      </label>
-                      <CustomSelect
-                        value={
-                          config.proxySettings?.protocol ||
-                          PROXY_DEFAULTS.protocol
-                        }
-                        options={[
-                          { value: 'http', label: 'HTTP' },
-                          { value: 'https', label: 'HTTPS' },
-                          { value: 'socks5', label: 'SOCKS5' },
-                        ]}
-                        onChange={(val) => {
-                          patchProxySettings({
-                            protocol: val as ProxyProtocol,
-                          });
-                        }}
-                        className="flex-1"
-                      />
-                    </div>
-
-                    {/* Host */}
-                    <div className="flex items-center gap-3">
-                      <label className="w-16 text-xs text-[var(--ink-muted)]">
-                        {tSettings('proxy.server')}
-                      </label>
-                      <input
-                        type="text"
-                        value={proxyHostDraft}
-                        onChange={(e) => setProxyHostDraft(e.target.value)}
-                        onBlur={commitProxyHost}
-                        onKeyDown={(e) => {
-                          if (isImeComposingEvent(e)) return;
-                          if (e.key === 'Enter') e.currentTarget.blur();
-                        }}
-                        placeholder={PROXY_DEFAULTS.host}
-                        className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-faint)] focus:border-[var(--focus-border)] focus:outline-none"
-                      />
-                    </div>
-
-                    {/* Port */}
-                    <div className="flex items-center gap-3">
-                      <label className="w-16 text-xs text-[var(--ink-muted)]">
-                        {tSettings('proxy.port')}
-                      </label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        value={proxyPortDraft}
-                        onChange={(e) => {
-                          // Digit-only: drop everything else so it behaves
-                          // like a number field without the native spinner.
-                          setProxyPortDraft(
-                            e.target.value.replace(/[^0-9]/g, ''),
-                          );
-                        }}
-                        onBlur={commitProxyPort}
-                        onKeyDown={(e) => {
-                          if (isImeComposingEvent(e)) return;
-                          if (e.key === 'Enter') e.currentTarget.blur();
-                        }}
-                        placeholder={String(PROXY_DEFAULTS.port)}
-                        className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-xs text-[var(--ink)] placeholder:text-[var(--ink-faint)] focus:border-[var(--focus-border)] focus:outline-none"
-                      />
-                    </div>
-
-                    {/* Preview */}
-                    <div className="mt-2 rounded-lg bg-[var(--paper-inset)] px-3 py-2">
-                      <span className="text-xs text-[var(--ink-muted)]">
-                        {tSettings('proxy.address')}
-                      </span>
-                      <code className="text-xs font-mono text-[var(--ink)]">
-                        {config.proxySettings?.protocol ||
-                          PROXY_DEFAULTS.protocol}
-                        ://{proxyHostDraft || PROXY_DEFAULTS.host}:
-                        {proxyPortDraft || PROXY_DEFAULTS.port}
-                      </code>
-                    </div>
-
-                    {proxyProbeState.status !== 'idle' && (
-                      <div
-                        className={`flex items-start gap-1.5 rounded-lg px-3 py-2 text-xs ${
-                          proxyProbeState.status === 'error'
-                            ? 'bg-[var(--error-bg)] text-[var(--error)]'
-                            : proxyProbeState.status === 'ok'
-                              ? 'bg-[var(--success-bg)] text-[var(--success)]'
-                              : 'bg-[var(--info-bg)] text-[var(--info)]'
-                        }`}
-                        title={
-                          'detail' in proxyProbeState
-                            ? proxyProbeState.detail
-                            : undefined
-                        }
-                      >
-                        {proxyProbeState.status === 'checking' ? (
-                          <LoaderIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin" />
-                        ) : proxyProbeState.status === 'ok' ? (
-                          <CheckIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        ) : (
-                          <AlertIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                        )}
-                        <span className="min-w-0 break-words">
-                          {proxyProbeState.status === 'checking'
-                            ? tSettings('proxy.checking')
-                            : proxyProbeState.message}
-                        </span>
-                      </div>
-                    )}
-
-                    <p className="text-xs text-[var(--ink-faint)]">
-                      {tSettings('proxy.appliedHint')}
-                    </p>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
-
-          {activeSection === 'general' && (
-            <div className="mt-6 space-y-6">
-              {/* Log Export */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-base font-medium text-[var(--ink)]">
-                      {tSettings('general.logsTitle')}
-                    </h3>
-                    <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                      {tSettings('general.logsDescription')}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setLogExporting(true);
-                      try {
-                        const result = await apiGetJson<{
-                          success: boolean;
-                          path?: string;
-                          error?: string;
-                        }>('/api/logs/export');
-                        if (result.success && result.path) {
-                          toast.success(
-                            tSettings('general.logsExported', {
-                              path: result.path,
-                            }),
-                          );
-                        } else {
-                          toast.error(
-                            result.error ||
-                              tSettings('general.logsExportFailed'),
-                          );
-                        }
-                      } catch {
-                        toast.error(tSettings('general.logsExportFailedRetry'));
-                      } finally {
-                        setLogExporting(false);
-                      }
-                    }}
-                    disabled={logExporting}
-                    className="flex items-center gap-1.5 rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-elevated)] disabled:opacity-50"
-                  >
-                    {logExporting ? (
-                      <>
-                        <LoaderIcon className="h-3.5 w-3.5 animate-spin" />
-                        {tSettings('general.logsExporting')}
-                      </>
-                    ) : (
-                      <>
-                        <DownloadIcon className="h-3.5 w-3.5" />
-                        {tSettings('general.logsExport')}
-                      </>
-                    )}
-                  </button>
-                </div>
-              </div>
-            </div>
+              </section>
+            </>
           )}
 
           {activeSection === 'about' && (
-            <div className="space-y-6">
-              {/* Brand Header */}
-              <div className="rounded-2xl border border-[var(--line)] bg-gradient-to-br from-[var(--paper-inset)] to-[var(--paper)] px-8 pb-8 pt-10">
-                <div className="flex flex-col items-center text-center">
-                  <h1
-                    className="theme-product-wordmark theme-launcher-hero-title cursor-default select-none"
-                    onClick={handleLogoTap}
-                  >
-                    <MyAgentsLogotype
-                      className="launcher-hero-logotype"
-                      title="MyAgents"
-                    />
-                  </h1>
-                  <div className="mt-1 flex items-center gap-2">
-                    <p className="text-sm font-medium text-[var(--ink-muted)]">
-                      Version {appVersion || '...'}
-                    </p>
-                    {!linuxDesktop && !propUpdateReady && !updateDownloading && (
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          if (!onCheckForUpdate) {
-                            toast.error(tSettings('about.desktopOnly'));
-                            return;
-                          }
-                          const result = await onCheckForUpdate();
-                          if (result === 'up-to-date') {
-                            toast.info(tSettings('about.upToDate'));
-                          } else if (result === 'downloading') {
-                            toast.info(tSettings('about.foundDownloading'));
-                          } else if (result === 'error') {
-                            toast.error(tSettings('about.checkFailed'));
-                          }
-                        }}
-                        disabled={updateChecking}
-                        className="rounded-lg bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-elevated)] disabled:opacity-50"
-                      >
-                        {updateChecking ? (
-                          <span className="flex items-center gap-1">
-                            <LoaderIcon className="h-3 w-3 animate-spin" />
-                            {tSettings('about.checking')}
-                          </span>
-                        ) : (
-                          tSettings('about.checkUpdates')
-                        )}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      aria-haspopup="dialog"
-                      onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
-                      className="rounded-lg bg-[var(--paper-inset)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--paper-elevated)]"
+            <>
+              <h2 className="settings-page-title">{tSettings('sidebar.nav.about')}</h2>
+              <div className="settings-surface overflow-hidden">
+                <div className="settings-about-cover">
+                  <div className="min-w-0">
+                    <h1
+                      className="theme-product-wordmark theme-launcher-hero-title cursor-default select-none"
+                      onClick={handleLogoTap}
                     >
-                      {tSettings('about.releaseNotes')}
-                    </button>
+                      <MyAgentsLogotype
+                        className="block w-[clamp(152px,33cqi,232px)] max-w-full"
+                        title="MyAgents"
+                      />
+                    </h1>
+                    <p className="text-sm tracking-wide text-[var(--ink-secondary)]">{tSettings('about.slogan')}</p>
                   </div>
-                  <p className="mt-3 text-base text-[var(--ink-secondary)]">
-                    {tSettings('about.slogan')}
-                  </p>
-                  {linuxDesktop && (
-                    <p className="mt-3 text-sm text-[var(--ink-muted)]">
-                      {tSettings('about.manualLinuxUpdate')}
-                    </p>
-                  )}
-                  {!linuxDesktop && updateDownloading && propUpdateVersion && (
-                    <div className="mt-3 space-y-2">
-                      <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
-                        <LoaderIcon className="h-4 w-4 animate-spin text-[var(--accent)]" />
-                        <span>
-                          {updateVerifying ? tApp('releaseNotes.preparing') : tSettings('about.downloadingVersion', {
+                </div>
+                <div className="px-5 @[540px]:px-7">
+                  <div className="py-3.5">
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+                      <p className="flex items-center gap-2 text-sm text-[var(--ink-muted)]">
+                        {tSettings('about.currentVersion')}
+                        <span className="settings-label tabular-nums">{appVersion || '...'}</span>
+                      </p>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <button
+                          type="button"
+                          aria-haspopup="dialog"
+                          onClick={event => onOpenReleaseNotes?.(event.currentTarget)}
+                          className="inline-flex min-h-8 items-center gap-1.5 rounded-md text-sm text-[var(--ink-secondary)] hover:text-[var(--ink)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)]"
+                        >
+                          <HistoryIcon size={16} className="hidden @[360px]:block" />
+                          {tSettings('about.releaseNotes')}
+                        </button>
+                        {!linuxDesktop && !propUpdateReady && !updateDownloading && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (!onCheckForUpdate) {
+                                toast.error(tSettings('about.desktopOnly'));
+                                return;
+                              }
+                              const result = await onCheckForUpdate();
+                              if (result === 'up-to-date') {
+                                toast.info(tSettings('about.upToDate'));
+                              } else if (result === 'downloading') {
+                                toast.info(tSettings('about.foundDownloading'));
+                              } else if (result === 'error') {
+                                toast.error(tSettings('about.checkFailed'));
+                              }
+                            }}
+                            disabled={updateChecking}
+                            className="settings-action"
+                          >
+                            {updateChecking ? (
+                              <span className="flex items-center gap-1">
+                                <LoaderIcon className="h-3 w-3 animate-spin" />
+                                {tSettings('about.checking')}
+                              </span>
+                            ) : (
+                              <>
+                                <RefreshIcon size={15} className="hidden @[360px]:block" />
+                                {tSettings('about.checkUpdates')}
+                              </>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {linuxDesktop && (
+                      <p className="mt-2 text-xs text-[var(--ink-muted)]">
+                        {tSettings('about.manualLinuxUpdate')}
+                      </p>
+                    )}
+                    {!linuxDesktop && updateDownloading && propUpdateVersion && (
+                      <div className="mt-3 space-y-2">
+                        <div className="flex items-center gap-2 text-sm text-[var(--ink-secondary)]">
+                          <LoaderIcon className="h-4 w-4 animate-spin text-[var(--accent)]" />
+                          <span>
+                            {updateVerifying ? tApp('releaseNotes.preparing') : tSettings('about.downloadingVersion', {
+                              version: propUpdateVersion,
+                              progress:
+                                downloadProgress != null
+                                  ? `... ${downloadProgress}%`
+                                  : '...',
+                            })}
+                          </span>
+                        </div>
+                        {downloadProgress != null && (
+                          <div className="h-1.5 overflow-hidden rounded-full bg-[var(--paper-inset)]">
+                            <div
+                              className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
+                              style={{ width: `${downloadProgress}%` }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {/* As in CustomTitleBar, hide restart while the pending update is being replaced. */}
+                    {!linuxDesktop && propUpdateReady && propUpdateVersion && !updatePreparing && (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-sm text-[var(--success)]">
+                          {tSettings('about.updateReady', {
                             version: propUpdateVersion,
-                            progress:
-                              downloadProgress != null
-                                ? `... ${downloadProgress}%`
-                                : '...',
                           })}
                         </span>
+                        <button
+                          type="button"
+                          onClick={
+                            updateInstalling ? undefined : onRestartAndUpdate
+                          }
+                          disabled={updateInstalling}
+                          className="rounded-lg bg-[var(--success)] px-3 py-1.5 text-xs font-medium text-[var(--on-success)] transition-colors hover:opacity-90 disabled:opacity-80 disabled:cursor-wait"
+                        >
+                          {updateInstalling
+                            ? tSettings('about.installing')
+                            : tSettings('about.restartInstall')}
+                        </button>
                       </div>
-                      {downloadProgress != null && (
-                        <div className="h-1.5 w-48 overflow-hidden rounded-full bg-[var(--paper-inset)]">
-                          <div
-                            className="h-full rounded-full bg-[var(--accent)] transition-all duration-300"
-                            style={{ width: `${downloadProgress}%` }}
-                          />
+                    )}
+                  </div>
+                  <article className="border-t border-[var(--line)] pt-5 pb-6">
+                    <h3 className="font-serif text-lg italic text-[var(--ink)]">{tSettings('about.developerLabel')}</h3>
+                    <div className="mt-3 space-y-3 text-sm leading-[1.75] text-[var(--ink-secondary)]">
+                      <p>{tSettings('about.developerParagraph1')}</p>
+                      <p>{tSettings('about.developerParagraph2')}</p>
+                      <p>{tSettings('about.developerParagraph3')}</p>
+                      <p className="pt-1 text-center text-base font-medium italic tracking-wide text-[var(--ink)]">
+                        {tSettings('about.developerQuote')}
+                      </p>
+                    </div>
+                  </article>
+                </div>
+              </div>
+
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('about.labTitle')}</h3>
+                <div className="settings-surface">
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.teamAiPanelTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.teamAiPanelDescription')}</p>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-label={tSettings('about.teamAiPanelTitle')}
+                      aria-checked={config.teamAiPanelEnabled === true}
+                      onClick={() => updateConfig({ teamAiPanelEnabled: config.teamAiPanelEnabled !== true })}
+                      className="settings-toggle"
+                    >
+                      <span />
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('about.helpGroup')}</h3>
+                <div className="settings-surface">
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.helperTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.helperDescription')}</p>
+                    </div>
+                    <button type="button" onClick={() => setShowBugReport(true)} className="settings-action">
+                      {tSettings('about.feedback')}
+                    </button>
+                  </div>
+                  {(qrCodeLoading || qrCodeDataUrl) && (
+                    <div className="settings-row">
+                      <div className="settings-copy">
+                        <p className="settings-label">{tSettings('about.communityTitle')}</p>
+                        <p className="settings-hint">{tSettings('about.communityDescription')}</p>
+                      </div>
+                      {qrCodeLoading ? (
+                        <div className="h-36 w-36 flex items-center justify-center">
+                          <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
                         </div>
+                      ) : (
+                        <img
+                          src={qrCodeDataUrl!}
+                          alt={tSettings('about.communityQrAlt')}
+                          className="h-36 w-36 rounded-lg"
+                        />
                       )}
                     </div>
                   )}
-                  {/* Hidden during silent replacement (updatePreparing) for the
-                                        same reason CustomTitleBar hides its button: pending bytes
-                                        are mid-replacement, click would hit inconsistent state. */}
-                  {!linuxDesktop && propUpdateReady && propUpdateVersion && !updatePreparing && (
-                    <div className="mt-3 flex items-center gap-2">
-                      <span className="text-sm text-[var(--success)]">
-                        {tSettings('about.updateReady', {
-                          version: propUpdateVersion,
-                        })}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={
-                          updateInstalling ? undefined : onRestartAndUpdate
-                        }
-                        disabled={updateInstalling}
-                        className="rounded-lg bg-[var(--success)] px-3 py-1.5 text-xs font-medium text-[var(--on-success)] transition-colors hover:opacity-90 disabled:opacity-80 disabled:cursor-wait"
-                      >
-                        {updateInstalling
-                          ? tSettings('about.installing')
-                          : tSettings('about.restartInstall')}
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* Product Description — Developer Letter */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] px-7 py-6">
-                <p className="text-xs font-medium uppercase tracking-widest text-[var(--ink-muted)]/50">
-                  {tSettings('about.developerLabel')}
-                </p>
-                <div className="mt-4 space-y-5 text-sm leading-[1.9] text-[var(--ink-secondary)]">
-                  <p>{tSettings('about.developerParagraph1')}</p>
-                  <p>{tSettings('about.developerParagraph2')}</p>
-                  <p>{tSettings('about.developerParagraph3')}</p>
-                  <p className="text-center text-base font-medium italic tracking-wide text-[var(--ink)]">
-                    {tSettings('about.developerQuote')}
-                  </p>
-                </div>
-              </div>
-
-              {/* 实验室 */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('about.labTitle')}
-                </h3>
-
-                <div className="mt-4 flex items-center justify-between">
-                  <div className="flex-1 pr-4">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('about.teamAiPanelTitle')}
-                    </p>
-                    <p className="text-xs text-[var(--ink-muted)]">
-                      {tSettings('about.teamAiPanelDescription')}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-label={tSettings('about.teamAiPanelTitle')}
-                    aria-checked={config.teamAiPanelEnabled === true}
-                    onClick={() => updateConfig({ teamAiPanelEnabled: config.teamAiPanelEnabled !== true })}
-                    className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                      config.teamAiPanelEnabled === true ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'
-                    }`}
-                  >
-                    <span className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                      config.teamAiPanelEnabled === true ? 'translate-x-5' : 'translate-x-0'
-                    }`} />
-                  </button>
-                </div>
-              </div>
-
-              {/* AI Feedback */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="text-base font-medium text-[var(--ink)]">
-                      {tSettings('about.helperTitle')}
-                    </h3>
-                    <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                      {tSettings('about.helperDescription')}
-                    </p>
-                  </div>
-                  <button
-                    onClick={() => setShowBugReport(true)}
-                    className="rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:bg-[var(--paper-elevated)]"
-                  >
-                    {tSettings('about.feedback')}
-                  </button>
-                </div>
-              </div>
-
-              {/* User Community QR Code - Show loading state, then image when ready */}
-              {(qrCodeLoading || qrCodeDataUrl) && (
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                  <div className="flex flex-col items-center text-center">
-                    <p className="text-sm font-medium text-[var(--ink)]">
-                      {tSettings('about.communityTitle')}
-                    </p>
-                    <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                      {tSettings('about.communityDescription')}
-                    </p>
-                    {qrCodeLoading ? (
-                      <div className="mt-4 h-36 w-36 flex items-center justify-center">
-                        <LoaderIcon className="h-8 w-8 animate-spin text-[var(--ink-muted)]" />
+                  <div className="settings-row">
+                    <div className="grid w-full gap-4 py-2 text-sm [overflow-wrap:anywhere] @[480px]:grid-cols-2">
+                      <div>
+                        <p className="text-xs font-medium text-[var(--ink-muted)]">
+                          Developer
+                        </p>
+                        <p className="mt-1 text-[var(--ink)]">Ethan L</p>
                       </div>
-                    ) : (
-                      <img
-                        src={qrCodeDataUrl!}
-                        alt={tSettings('about.communityQrAlt')}
-                        className="mt-4 h-36 w-36 rounded-lg"
-                      />
-                    )}
+                      <div>
+                        <p className="text-xs font-medium text-[var(--ink-muted)]">
+                          Website
+                        </p>
+                        <ExternalLink
+                          href="https://myagents.io"
+                          className="mt-1 block text-[var(--accent)] hover:underline"
+                        >
+                          myagents.io
+                        </ExternalLink>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-[var(--ink-muted)]">
+                          Contact
+                        </p>
+                        <ExternalLink
+                          href="mailto:myagents.io@gmail.com"
+                          className="mt-1 block text-[var(--accent)] hover:underline"
+                        >
+                          myagents.io@gmail.com
+                        </ExternalLink>
+                      </div>
+                      <div>
+                        <p className="text-xs font-medium text-[var(--ink-muted)]">
+                          GitHub
+                        </p>
+                        <ExternalLink
+                          href={MYAGENTS_GITHUB_URL}
+                          className="mt-1 block text-[var(--accent)] hover:underline"
+                        >
+                          github.com/hAcKlyc/MyAgents
+                        </ExternalLink>
+                      </div>
+                    </div>
                   </div>
                 </div>
-              )}
+              </section>
 
-              {/* Contact & Links */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <div className="grid grid-cols-2 gap-4 text-sm">
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wider text-[var(--ink-muted)]">
-                      Developer
-                    </p>
-                    <p className="mt-1 text-[var(--ink)]">Ethan L</p>
-                  </div>
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wider text-[var(--ink-muted)]">
-                      Website
-                    </p>
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('about.licensingTitle')}</h3>
+                <div className="settings-surface p-5">
+                  <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
+                    {tSettings('about.licensingDescription')}
+                  </p>
+                  <div className="mt-3 flex flex-wrap gap-2 text-sm">
                     <ExternalLink
-                      href="https://myagents.io"
-                      className="mt-1 block text-[var(--accent)] hover:underline"
+                      href={sourceLicenseUrl}
+                      className="settings-action"
                     >
-                      myagents.io
+                      {tSettings('about.communityLicense')}
                     </ExternalLink>
-                  </div>
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wider text-[var(--ink-muted)]">
-                      Contact
-                    </p>
                     <ExternalLink
-                      href="mailto:myagents.io@gmail.com"
-                      className="mt-1 block text-[var(--accent)] hover:underline"
+                      href={MYAGENTS_SOURCE_CODE_URL}
+                      className="settings-action"
                     >
-                      myagents.io@gmail.com
+                      {tSettings('about.sourceCode')}
                     </ExternalLink>
-                  </div>
-                  <div>
-                    <p className="text-xs font-medium uppercase tracking-wider text-[var(--ink-muted)]">
-                      GitHub
-                    </p>
                     <ExternalLink
-                      href={MYAGENTS_GITHUB_URL}
-                      className="mt-1 block text-[var(--accent)] hover:underline"
+                      href={sourceNoticesUrl}
+                      className="settings-action"
                     >
-                      github.com/hAcKlyc/MyAgents
+                      {tSettings('about.thirdPartyNotices')}
                     </ExternalLink>
                   </div>
                 </div>
-              </div>
+              </section>
 
-              {/* Open-source licensing */}
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                <h3 className="text-base font-medium text-[var(--ink)]">
-                  {tSettings('about.licensingTitle')}
-                </h3>
-                <p className="mt-1 text-xs leading-relaxed text-[var(--ink-muted)]">
-                  {tSettings('about.licensingDescription')}
-                </p>
-                <div className="mt-4 flex flex-wrap gap-2 text-sm">
-                  <ExternalLink
-                    href={sourceLicenseUrl}
-                    className="rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-[var(--ink)] transition-colors hover:bg-[var(--hover-bg)]"
-                  >
-                    {tSettings('about.communityLicense')}
-                  </ExternalLink>
-                  <ExternalLink
-                    href={MYAGENTS_SOURCE_CODE_URL}
-                    className="rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-[var(--ink)] transition-colors hover:bg-[var(--hover-bg)]"
-                  >
-                    {tSettings('about.sourceCode')}
-                  </ExternalLink>
-                  <ExternalLink
-                    href={sourceNoticesUrl}
-                    className="rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-[var(--ink)] transition-colors hover:bg-[var(--hover-bg)]"
-                  >
-                    {tSettings('about.thirdPartyNotices')}
-                  </ExternalLink>
-                </div>
-              </div>
-
-              {/* Copyright */}
               <p className="text-center text-xs text-[var(--ink-muted)]">
                 {tSettings('about.licensingCopyright')}
               </p>
-            </div>
+            </>
           )}
 
           {/* Developer page - unlocked by tapping the About logo 5 times */}
           {activeSection === 'developer' && devSectionVisible && (
-            <div>
-                  <h2 className="mb-4 text-base font-medium text-[var(--ink-muted)]">
-                    {tSettings('about.developerSection')}
-                  </h2>
-                  <div className="space-y-4">
-                    {/* Developer Mode Toggle */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.developer.devModeTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings('about.developer.devModeDescription')}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() =>
-                            updateConfig({ showDevTools: !config.showDevTools })
-                          }
-                          className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            config.showDevTools
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--line-strong)]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                              config.showDevTools
-                                ? 'translate-x-5'
-                                : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
+            <>
+              <h2 className="settings-page-title">{tSettings('about.developerSection')}</h2>
+              <div className="settings-surface">
+                <div className="settings-row">
+                  <div className="settings-copy">
+                    <p className="settings-label">{tSettings('about.developer.devModeTitle')}</p>
+                    <p className="settings-hint">{tSettings('about.developer.devModeDescription')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="settings-toggle"
+                    aria-label={tSettings('about.developer.devModeTitle')}
+                    aria-pressed={config.showDevTools}
+                    onClick={() => updateConfig({ showDevTools: !config.showDevTools })}
+                  >
+                    <span />
+                  </button>
+                </div>
+                {config.showDevTools && (
+                  <NewAgentRuntimeSetting config={config} updateConfig={saveGeneralSetting} />
+                )}
+                <div className="settings-row">
+                  <div className="settings-copy">
+                    <p className="settings-label">{tSettings('about.developer.cronTaskTitle')}</p>
+                    <p className="settings-hint">{tSettings('about.developer.cronTaskDescription')}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="settings-action"
+                    onClick={() => setShowCronDebugPanel(true)}
+                  >
+                    {tSettings('about.developer.openPanel')}
+                  </button>
+                </div>
+              </div>
+
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('about.developer.featuresGroup')}</h3>
+                <div className="settings-surface">
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.developer.chatHistoryEntryTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.developer.chatHistoryEntryDescription')}</p>
                     </div>
-
-                    <DshCollaborationSettings
-                      value={config.dshCollaboration}
-                      providers={providers}
-                      updateConfig={updateConfig}
-                    />
-
-                    {/* Legacy Chat History Entry */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 pr-4">
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.developer.chatHistoryEntryTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings(
-                              'about.developer.chatHistoryEntryDescription',
-                            )}
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateConfig({
-                              showChatHistoryEntry:
-                                config.showChatHistoryEntry !== true,
-                            })
-                          }
-                          aria-label={tSettings(
-                            'about.developer.chatHistoryEntryTitle',
-                          )}
-                          aria-pressed={config.showChatHistoryEntry === true}
-                          className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            config.showChatHistoryEntry === true
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--line-strong)]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                              config.showChatHistoryEntry === true
-                                ? 'translate-x-5'
-                                : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
+                    <button
+                      type="button"
+                      className="settings-toggle"
+                      onClick={() => updateConfig({ showChatHistoryEntry: config.showChatHistoryEntry !== true })}
+                      aria-label={tSettings('about.developer.chatHistoryEntryTitle')}
+                      aria-pressed={config.showChatHistoryEntry === true}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.developer.splitViewTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.developer.splitViewDescription')}</p>
                     </div>
-
-                    {/* Desktop Pet Gate */}
-                    {!linuxDesktop && (<div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 pr-4">
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.desktopPetTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings('about.desktopPetDescription')}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() => void toggleFloatingBallGate()}
-                          disabled={floatingBallGateBusy}
-                          aria-pressed={config.floatingBallDevGate !== false}
-                          className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors disabled:cursor-wait disabled:opacity-70 ${
-                            config.floatingBallDevGate !== false
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--line-strong)]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                              config.floatingBallDevGate !== false
-                                ? 'translate-x-5'
-                                : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    </div>)}
-
-                    {/* Managed Codex Provider Gate */}
-                    {!linuxDesktop && (<div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 pr-4">
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.developer.codexProviderTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings(
-                              'about.developer.codexProviderDescription',
-                            )}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() => {
-                            const nextEnabled =
-                              !managedCodexProviderGateEnabled;
-                            console.info(
-                              `[managed-codex] developer gate toggle requested runtime=codex runtimeSource=managed-provider enabled=${nextEnabled}`,
-                            );
-                            updateConfig({
-                              managedCodexProviderDevGate: nextEnabled,
-                            });
-                          }}
-                          aria-pressed={managedCodexProviderGateEnabled}
-                          className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            managedCodexProviderGateEnabled
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--line-strong)]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                              managedCodexProviderGateEnabled
-                                ? 'translate-x-5'
-                                : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
-                    </div>)}
-
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5 flex items-center justify-between">
-                      <div className="flex-1 pr-4">
-                        <p className="text-sm font-medium text-[var(--ink)]">
-                          {tSettings('about.developer.agentNetworkMultiNetworkTitle')}
-                        </p>
-                        <p className="text-xs text-[var(--ink-muted)]">
-                          {tSettings('about.developer.agentNetworkMultiNetworkDescription')}
-                        </p>
+                    <button
+                      type="button"
+                      className="settings-toggle"
+                      onClick={() => updateConfig({ experimentalSplitView: !(config.experimentalSplitView ?? true) })}
+                      aria-label={tSettings('about.developer.splitViewTitle')}
+                      aria-pressed={config.experimentalSplitView ?? true}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  {!linuxDesktop && (
+                    <div className="settings-row">
+                      <div className="settings-copy">
+                        <p className="settings-label">{tSettings('about.desktopPetTitle')}</p>
+                        <p className="settings-hint">{tSettings('about.desktopPetDescription')}</p>
                       </div>
                       <button
                         type="button"
-                        onClick={() => updateConfig({agentNetworkSelfhostDevGate: config.agentNetworkSelfhostDevGate !== true})}
-                        aria-label={tSettings('about.developer.agentNetworkMultiNetworkTitle')}
-                        aria-pressed={config.agentNetworkSelfhostDevGate === true}
-                        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors ${config.agentNetworkSelfhostDevGate === true ? 'bg-[var(--accent)]' : 'bg-[var(--line-strong)]'}`}
+                        className="settings-toggle"
+                        onClick={() => void toggleFloatingBallGate()}
+                        disabled={floatingBallGateBusy}
+                        aria-label={tSettings('about.desktopPetTitle')}
+                        aria-pressed={config.floatingBallDevGate !== false}
                       >
-                        <span className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${config.agentNetworkSelfhostDevGate === true ? 'translate-x-5' : 'translate-x-0'}`} />
+                        <span />
                       </button>
                     </div>
-
-                    {/* Collaboration Space developer gate */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5 flex items-center justify-between">
-                      <div className="flex-1 pr-4">
-                        <p className="text-sm font-medium text-[var(--ink)]">
-                          {tSettings('about.teamSpaceTitle')}
-                        </p>
-                        <p className="text-xs text-[var(--ink-muted)]">
-                          {tSettings('about.teamSpaceDescription')}
-                        </p>
-                        {(spaceBuildCapability.isLoading ||
-                          !spaceBuildCapability.available) && (
-                          <p className="mt-1 text-xs text-[var(--ink-subtle)]">
-                            {spaceBuildCapability.isLoading
-                              ? tSettings('about.teamSpaceLoading')
-                              : tSettings(
-                                  spaceBuildCapability.reason
-                                    ? 'about.teamSpaceUnavailableWithReason'
-                                    : 'about.teamSpaceUnavailable',
-                                  { reason: spaceBuildCapability.reason },
-                                )}
-                          </p>
-                        )}
+                  )}
+                  {!linuxDesktop && (
+                    <div className="settings-row">
+                      <div className="settings-copy">
+                        <p className="settings-label">{tSettings('about.developer.codexProviderTitle')}</p>
+                        <p className="settings-hint">{tSettings('about.developer.codexProviderDescription')}</p>
                       </div>
                       <button
                         type="button"
+                        className="settings-toggle"
                         onClick={() => {
-                          if (
-                            spaceBuildCapability.isLoading ||
-                            !spaceBuildCapability.available
-                          )
-                            return;
-                          updateConfig({
-                            teamSpaceDevGate: config.teamSpaceDevGate === false,
-                          });
+                          const nextEnabled = !managedCodexProviderGateEnabled;
+                          console.info(
+                            `[managed-codex] developer gate toggle requested runtime=codex runtimeSource=managed-provider enabled=${nextEnabled}`,
+                          );
+                          updateConfig({ managedCodexProviderDevGate: nextEnabled });
                         }}
-                        disabled={
-                          spaceBuildCapability.isLoading ||
-                          !spaceBuildCapability.available
-                        }
-                        aria-label={tSettings('about.teamSpaceTitle')}
-                        aria-pressed={
-                          config.teamSpaceDevGate !== false &&
-                          spaceBuildCapability.available
-                        }
-                        className={`relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
-                          config.teamSpaceDevGate !== false &&
-                          spaceBuildCapability.available
-                            ? 'bg-[var(--accent)]'
-                            : 'bg-[var(--line-strong)]'
-                        }`}
+                        aria-label={tSettings('about.developer.codexProviderTitle')}
+                        aria-pressed={managedCodexProviderGateEnabled}
                       >
-                        <span
-                          className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                            config.teamSpaceDevGate !== false &&
-                            spaceBuildCapability.available
-                              ? 'translate-x-5'
-                              : 'translate-x-0'
-                          }`}
-                        />
+                        <span />
                       </button>
                     </div>
-
-                    {spaceBuildCapability.available &&
-                      availableSpaceEnvironments.has('dev') && (
-                        <SpaceEnvironmentSwitch
-                          activeEnvironment={activeSpaceEnvironment}
-                          origin={spaceBuildCapability.baseUrl ?? ''}
-                          onChange={updateSpaceEnvironment}
-                        />
+                  )}
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.developer.agentNetworkMultiNetworkTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.developer.agentNetworkMultiNetworkDescription')}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="settings-toggle"
+                      onClick={() => updateConfig({ agentNetworkSelfhostDevGate: config.agentNetworkSelfhostDevGate !== true })}
+                      aria-label={tSettings('about.developer.agentNetworkMultiNetworkTitle')}
+                      aria-pressed={config.agentNetworkSelfhostDevGate === true}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.teamSpaceTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.teamSpaceDescription')}</p>
+                      {(spaceBuildCapability.isLoading || !spaceBuildCapability.available) && (
+                        <p className="settings-hint">
+                          {spaceBuildCapability.isLoading
+                            ? tSettings('about.teamSpaceLoading')
+                            : tSettings(
+                                spaceBuildCapability.reason
+                                  ? 'about.teamSpaceUnavailableWithReason'
+                                  : 'about.teamSpaceUnavailable',
+                                { reason: spaceBuildCapability.reason },
+                              )}
+                        </p>
                       )}
-
-                    {/* Split View Toggle */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.developer.splitViewTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings('about.developer.splitViewDescription')}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() =>
-                            updateConfig({
-                              experimentalSplitView: !(
-                                config.experimentalSplitView ?? true
-                              ),
-                            })
-                          }
-                          className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            (config.experimentalSplitView ?? true)
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--line-strong)]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                              (config.experimentalSplitView ?? true)
-                                ? 'translate-x-5'
-                                : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
                     </div>
+                    <button
+                      type="button"
+                      className="settings-toggle"
+                      onClick={() => {
+                        if (spaceBuildCapability.isLoading || !spaceBuildCapability.available) return;
+                        updateConfig({ teamSpaceDevGate: config.teamSpaceDevGate === false });
+                      }}
+                      disabled={spaceBuildCapability.isLoading || !spaceBuildCapability.available}
+                      aria-label={tSettings('about.teamSpaceTitle')}
+                      aria-pressed={config.teamSpaceDevGate !== false && spaceBuildCapability.available}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  {spaceBuildCapability.available && availableSpaceEnvironments.has('dev') && (
+                    <SpaceEnvironmentSwitch
+                      activeEnvironment={activeSpaceEnvironment}
+                      origin={spaceBuildCapability.baseUrl ?? ''}
+                      onChange={updateSpaceEnvironment}
+                    />
+                  )}
+                </div>
+              </section>
 
-                    {/* #264 — Background-agent permission policy */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div className="flex-1 pr-4">
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings(
-                              'about.developer.backgroundAgentPermissionTitle',
-                            )}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings(
-                              'about.developer.backgroundAgentPermissionPrefix',
-                            )}{' '}
-                            <span className="font-mono">run_in_background</span>{' '}
-                            {tSettings(
-                              'about.developer.backgroundAgentPermissionSuffix',
-                            )}
-                          </p>
-                        </div>
-                        <CustomSelect
-                          value={
-                            config.backgroundAgentPermissionMode ?? 'inherit'
-                          }
-                          options={[
-                            {
-                              value: 'inherit',
-                              label: tSettings(
-                                'about.developer.backgroundAgentPermissionInherit',
-                              ),
-                            },
-                            {
-                              value: 'fullAgency',
-                              label: tSettings(
-                                'about.developer.backgroundAgentPermissionFullAgency',
-                              ),
-                            },
-                          ]}
-                          onChange={(val) => {
-                            updateConfig({
-                              backgroundAgentPermissionMode: val as
-                                | 'inherit'
-                                | 'fullAgency',
-                            });
-                          }}
-                          className="w-32 shrink-0"
-                        />
-                      </div>
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('about.developer.dataGroup')}</h3>
+                <div className="settings-surface">
+                  {/* #264 — Background-agent permission policy */}
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.developer.backgroundAgentPermissionTitle')}</p>
+                      <p className="settings-hint">
+                        {tSettings('about.developer.backgroundAgentPermissionPrefix')}{' '}
+                        <span className="font-mono">run_in_background</span>{' '}
+                        {tSettings('about.developer.backgroundAgentPermissionSuffix')}
+                      </p>
                     </div>
-
-                    {/* LiteLLM Model Data Refresh Toggle */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.developer.liteLlmRefreshTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings(
-                              'about.developer.liteLlmRefreshDescription',
-                            )}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() =>
-                            updateConfig({
-                              liteLLMModelDataRefresh: !(
-                                config.liteLLMModelDataRefresh ?? true
-                              ),
-                            })
-                          }
-                          className={`relative h-6 w-11 shrink-0 cursor-pointer rounded-full transition-colors ${
-                            (config.liteLLMModelDataRefresh ?? true)
-                              ? 'bg-[var(--accent)]'
-                              : 'bg-[var(--line-strong)]'
-                          }`}
-                        >
-                          <span
-                            className={`absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-[var(--toggle-thumb)] shadow transition-transform ${
-                              (config.liteLLMModelDataRefresh ?? true)
-                                ? 'translate-x-5'
-                                : 'translate-x-0'
-                            }`}
-                          />
-                        </button>
-                      </div>
+                    <CustomSelect
+                      value={config.backgroundAgentPermissionMode ?? 'inherit'}
+                      options={[
+                        { value: 'inherit', label: tSettings('about.developer.backgroundAgentPermissionInherit') },
+                        { value: 'fullAgency', label: tSettings('about.developer.backgroundAgentPermissionFullAgency') },
+                      ]}
+                      onChange={(val) => {
+                        updateConfig({ backgroundAgentPermissionMode: val as 'inherit' | 'fullAgency' });
+                      }}
+                      size="toolbar"
+                      className="settings-control w-48"
+                    />
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.developer.liteLlmRefreshTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.developer.liteLlmRefreshDescription')}</p>
                     </div>
-
-                    {/* Claude transcript retention */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-start justify-between gap-4">
-                        <div className="min-w-0">
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings(
-                              'about.developer.claudeTranscriptRetentionTitle',
-                            )}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings(
-                              'about.developer.claudeTranscriptRetentionDescription',
-                            )}
-                          </p>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <input
-                            type="text"
-                            inputMode="numeric"
-                            value={claudeTranscriptCleanupDaysDraft}
-                            onChange={(e) =>
-                              setClaudeTranscriptCleanupDaysDraft(
-                                e.target.value.replace(/[^0-9]/g, ''),
-                              )
-                            }
-                            onBlur={commitClaudeTranscriptCleanupDays}
-                            onKeyDown={(e) => {
-                              if (isImeComposingEvent(e)) return;
-                              if (e.key === 'Enter') e.currentTarget.blur();
-                            }}
-                            aria-label={tSettings(
-                              'about.developer.claudeTranscriptRetentionTitle',
-                            )}
-                            className="w-24 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-right text-xs text-[var(--ink)] placeholder:text-[var(--ink-faint)] focus:border-[var(--focus-border)] focus:outline-none"
-                            placeholder={String(
-                              DEFAULT_CLAUDE_TRANSCRIPT_CLEANUP_PERIOD_DAYS,
-                            )}
-                          />
-                          <span className="text-xs text-[var(--ink-muted)]">
-                            {tSettings('about.developer.daysUnit')}
-                          </span>
-                        </div>
-                      </div>
+                    <button
+                      type="button"
+                      className="settings-toggle"
+                      onClick={() => updateConfig({ liteLLMModelDataRefresh: !(config.liteLLMModelDataRefresh ?? true) })}
+                      aria-label={tSettings('about.developer.liteLlmRefreshTitle')}
+                      aria-pressed={config.liteLLMModelDataRefresh ?? true}
+                    >
+                      <span />
+                    </button>
+                  </div>
+                  <div className="settings-row">
+                    <div className="settings-copy">
+                      <p className="settings-label">{tSettings('about.developer.claudeTranscriptRetentionTitle')}</p>
+                      <p className="settings-hint">{tSettings('about.developer.claudeTranscriptRetentionDescription')}</p>
                     </div>
-
-                    {/* Build Versions */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <h3 className="mb-3 text-sm font-medium text-[var(--ink)]">
-                        {tSettings('about.developer.buildInfoTitle')}
-                      </h3>
-                      <div className="space-y-2 text-xs">
-                        {(() => {
-                          const versions = getBuildVersions();
-                          return (
-                            <>
-                              <div className="flex justify-between">
-                                <span className="text-[var(--ink-muted)]">
-                                  Claude Agent SDK
-                                </span>
-                                <span className="font-mono text-[var(--ink)]">
-                                  {versions.claudeAgentSdk}
-                                </span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span className="text-[var(--ink-muted)]">
-                                  Node.js Runtime
-                                </span>
-                                <span className="font-mono text-[var(--ink)]">
-                                  {versions.node}
-                                </span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span className="text-[var(--ink-muted)]">
-                                  Tauri
-                                </span>
-                                <span className="font-mono text-[var(--ink)]">
-                                  {versions.tauri}
-                                </span>
-                              </div>
-                            </>
-                          );
-                        })()}
-                      </div>
-                    </div>
-
-                    {/* Cron Task Debug Panel */}
-                    <div className="rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5">
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <h3 className="text-sm font-medium text-[var(--ink)]">
-                            {tSettings('about.developer.cronTaskTitle')}
-                          </h3>
-                          <p className="mt-1 text-xs text-[var(--ink-muted)]">
-                            {tSettings('about.developer.cronTaskDescription')}
-                          </p>
-                        </div>
-                        <button
-                          onClick={() => setShowCronDebugPanel(true)}
-                          className="rounded-lg bg-[var(--paper-inset)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:bg-[var(--paper-elevated)]"
-                        >
-                          {tSettings('about.developer.openPanel')}
-                        </button>
-                      </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={claudeTranscriptCleanupDaysDraft}
+                        onChange={(e) => setClaudeTranscriptCleanupDaysDraft(e.target.value.replace(/[^0-9]/g, ''))}
+                        onBlur={commitClaudeTranscriptCleanupDays}
+                        onKeyDown={(e) => {
+                          if (isImeComposingEvent(e)) return;
+                          if (e.key === 'Enter') e.currentTarget.blur();
+                        }}
+                        aria-label={tSettings('about.developer.claudeTranscriptRetentionTitle')}
+                        className="w-24 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-right text-sm text-[var(--ink)] placeholder:text-[var(--ink-faint)] focus:border-[var(--focus-border)] focus:outline-none"
+                        placeholder={String(DEFAULT_CLAUDE_TRANSCRIPT_CLEANUP_PERIOD_DAYS)}
+                      />
+                      <span className="text-sm text-[var(--ink-muted)]">{tSettings('about.developer.daysUnit')}</span>
                     </div>
                   </div>
+                </div>
+              </section>
 
-              {/* Cron Task Debug Panel Modal */}
+              <DshCollaborationSettings
+                value={config.dshCollaboration}
+                providers={providers}
+                updateConfig={updateConfig}
+              />
+
+              <section className="settings-group">
+                <h3 className="settings-group-title">{tSettings('about.developer.buildInfoTitle')}</h3>
+                <div className="settings-surface">
+                  {(() => {
+                    const versions = getBuildVersions();
+                    return (
+                      <>
+                        <div className="settings-row">
+                          <span className="settings-label">Claude Agent SDK</span>
+                          <span className="font-mono text-sm text-[var(--ink-muted)]">{versions.claudeAgentSdk}</span>
+                        </div>
+                        <div className="settings-row">
+                          <span className="settings-label">Node.js Runtime</span>
+                          <span className="font-mono text-sm text-[var(--ink-muted)]">{versions.node}</span>
+                        </div>
+                        <div className="settings-row">
+                          <span className="settings-label">Tauri</span>
+                          <span className="font-mono text-sm text-[var(--ink-muted)]">{versions.tauri}</span>
+                        </div>
+                      </>
+                    );
+                  })()}
+                </div>
+              </section>
+
               <CronTaskDebugPanel
                 isOpen={showCronDebugPanel && isActive !== false}
                 onClose={() => setShowCronDebugPanel(false)}
               />
-            </div>
+            </>
           )}
         </div>
       </div>
@@ -7515,6 +7122,9 @@ function SettingsPage({
                   </div>
                 </div>
                 <button
+                  role="switch"
+                  aria-checked={playwrightSettings.headless}
+                  aria-label={tSettings('toolbox.dialogs.playwright.headless')}
                   onClick={() =>
                     setPlaywrightSettings((prev) =>
                       prev ? { ...prev, headless: !prev.headless } : null,
@@ -7536,113 +7146,12 @@ function SettingsPage({
                 </button>
               </div>
 
-              {/* Browser */}
-              <div>
-                <label className="block text-sm font-medium text-[var(--ink)] mb-2">
-                  {tSettings('toolbox.dialogs.playwright.browser')}
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {(() => {
-                    const knownBrowsers = [
-                      {
-                        id: '',
-                        label: tSettings(
-                          'toolbox.dialogs.playwright.defaultChromium',
-                        ),
-                      },
-                      { id: 'chrome', label: 'Chrome' },
-                      { id: 'firefox', label: 'Firefox' },
-                      { id: 'webkit', label: 'WebKit' },
-                      { id: 'msedge', label: 'Edge' },
-                    ];
-                    const isKnown = knownBrowsers.some(
-                      (b) => b.id === playwrightSettings.browser,
-                    );
-                    const items = isKnown
-                      ? knownBrowsers
-                      : [
-                          ...knownBrowsers,
-                          {
-                            id: playwrightSettings.browser,
-                            label: playwrightSettings.browser,
-                          },
-                        ];
-                    return items.map((b) => (
-                      <button
-                        key={b.id}
-                        onClick={() =>
-                          setPlaywrightSettings((prev) =>
-                            prev ? { ...prev, browser: b.id } : null,
-                          )
-                        }
-                        className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                          playwrightSettings.browser === b.id
-                            ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                            : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                        }`}
-                      >
-                        {b.label}
-                      </button>
-                    ));
-                  })()}
-                </div>
-              </div>
-
-              {/* Device Emulation */}
-              <div>
-                <label className="block text-sm font-medium text-[var(--ink)] mb-2">
-                  {tSettings('toolbox.dialogs.playwright.deviceEmulation')}
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {[
-                    {
-                      id: '',
-                      label: tSettings(
-                        'toolbox.dialogs.playwright.noEmulation',
-                      ),
-                    },
-                    ...PLAYWRIGHT_DEVICE_PRESETS.map((name) => ({
-                      id: name,
-                      label: name,
-                    })),
-                    {
-                      id: '__custom__',
-                      label: tSettings('toolbox.dialogs.playwright.custom'),
-                    },
-                  ].map((d) => (
-                    <button
-                      key={d.id}
-                      onClick={() =>
-                        setPlaywrightSettings((prev) =>
-                          prev ? { ...prev, device: d.id } : null,
-                        )
-                      }
-                      className={`rounded-md px-2.5 py-1 text-xs transition-colors ${
-                        playwrightSettings.device === d.id
-                          ? 'bg-[var(--accent)] text-[var(--on-accent)]'
-                          : 'bg-[var(--paper-inset)] text-[var(--ink-muted)] hover:text-[var(--ink)]'
-                      }`}
-                    >
-                      {d.label}
-                    </button>
-                  ))}
-                </div>
-                {playwrightSettings.device === '__custom__' && (
-                  <input
-                    type="text"
-                    value={playwrightSettings.customDevice}
-                    onChange={(e) =>
-                      setPlaywrightSettings((prev) =>
-                        prev ? { ...prev, customDevice: e.target.value } : null,
-                      )
-                    }
-                    placeholder={tSettings(
-                      'toolbox.dialogs.playwright.customDevicePlaceholder',
-                    )}
-                    className="mt-2 w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] placeholder-[var(--ink-muted)]/50 outline-none focus:border-[var(--accent)]"
-                  />
-                )}
-              </div>
+              <PlaywrightOptions
+                browser={playwrightSettings.browser}
+                device={playwrightSettings.device}
+                error={playwrightOptionError}
+                onChange={change => setPlaywrightSettings(prev => prev ? { ...prev, ...change } : null)}
+              />
 
               {/* Browser Mode Selector */}
               <div>
@@ -7814,7 +7323,8 @@ function SettingsPage({
               </button>
               <button
                 onClick={handleSavePlaywright}
-                className="rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent)]/90"
+                disabled={!!playwrightOptionError}
+                className="disabled:cursor-not-allowed disabled:opacity-50 rounded-lg bg-[var(--accent)] px-4 py-2 text-sm font-medium text-[var(--on-accent)] hover:bg-[var(--accent)]/90"
               >
                 {tSettings('toolbox.common.save')}
               </button>
@@ -9141,6 +8651,18 @@ function SettingsPage({
       {renderManagedCodexDetailsDialog()}
       {renderManagedCodexLoginDialog()}
       {renderSubscriptionLoginDialog()}
+      {subscriptionLogout && (
+        <ConfirmDialog
+          title={tSettings('providers.subscription.logoutTitle')}
+          message={tSettings('providers.subscription.logoutMessage')}
+          confirmText={tSettings('providers.subscription.confirmLogout')}
+          confirmVariant="danger"
+          disableEnterShortcut
+          loading={subscriptionLogout === 'pending'}
+          onCancel={() => setSubscriptionLogout(null)}
+          onConfirm={() => void logoutClaude()}
+        />
+      )}
 
       {showProxyScopeDialog && (
         <ProxyScopeDialog
@@ -9832,6 +9354,7 @@ function SettingsPage({
       {/* Agent detail overlay */}
       {overlayAgent && (
         <WorkspaceConfigPanel
+          projectId={overlayAgent.projectId}
           agentDir={overlayAgent.workspacePath}
           onClose={() => setOverlayAgent(null)}
           initialTab="agent"

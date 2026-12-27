@@ -121,7 +121,7 @@ interface UseTabWorkspaceOptions<TTab extends TabBase<string>, TModules extends 
   maxTabs: number;
   /** Report admission denial after the transition; presentation stays with the caller. */
   onCapacityRejected?: () => void;
-  onFocusChanged?: (tabId: string) => void;
+  onFocusChanged?: (tabId: string, reason: 'navigation' | 'fallback') => void;
   createId: () => string;
   isLastTabProtected: (tab: TTab) => boolean;
 }
@@ -171,7 +171,10 @@ export function useTabWorkspaceController<TTab extends TabBase<string>, const TM
       if (next === current) return current;
       assertWorkspaceState(next);
       stateRef.current = next;
-      if (next.activeTabId !== current.activeTabId) onFocusChanged?.(next.activeTabId);
+      if (next.activeTabId !== current.activeTabId) {
+        const fallback = !next.tabs.some(tab => tab.id === current.activeTabId);
+        onFocusChanged?.(next.activeTabId, fallback ? 'fallback' : 'navigation');
+      }
       setState(next);
       return next;
     },

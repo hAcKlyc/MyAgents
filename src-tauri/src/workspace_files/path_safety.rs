@@ -352,6 +352,94 @@ pub(crate) fn metadata_is_link_like(metadata: &fs::Metadata) -> bool {
     false
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum FileSnapshot {
+    Missing,
+    Present {
+        identity: same_file::Handle,
+        metadata: String,
+        is_dir: bool,
+        is_file: bool,
+    },
+}
+
+impl FileSnapshot {
+    pub(crate) fn is_dir(&self) -> bool {
+        matches!(self, Self::Present { is_dir: true, .. })
+    }
+
+    pub(crate) fn is_file(&self) -> bool {
+        matches!(self, Self::Present { is_file: true, .. })
+    }
+}
+
+pub(crate) fn file_snapshot(path: &Path) -> Option<FileSnapshot> {
+    let identity = match same_file::Handle::from_path(path) {
+        Ok(identity) => identity,
+        Err(_) => {
+            return match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Some(FileSnapshot::Missing)
+                }
+                _ => None,
+            };
+        }
+    };
+    let metadata = identity.as_file().metadata().ok()?;
+    let path_metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata_is_link_like(&path_metadata) {
+        return None;
+    }
+    let current_identity = same_file::Handle::from_path(path).ok()?;
+    let current_metadata = current_identity.as_file().metadata().ok()?;
+    let signature = metadata_signature(&metadata);
+    if current_identity != identity || metadata_signature(&current_metadata) != signature {
+        return None;
+    }
+    Some(FileSnapshot::Present {
+        is_dir: metadata.is_dir(),
+        is_file: metadata.is_file(),
+        metadata: signature,
+        identity,
+    })
+}
+
+pub(crate) fn file_snapshot_matches(before: Option<&FileSnapshot>, path: &Path) -> bool {
+    let Some(before) = before else {
+        return false;
+    };
+    file_snapshot(path).as_ref() == Some(before)
+}
+
+fn metadata_signature(metadata: &std::fs::Metadata) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.mode(),
+            metadata.size(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+        )
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        format!(
+            "{}:{}:{}:{}",
+            metadata.file_attributes(),
+            metadata.creation_time(),
+            metadata.last_write_time(),
+            metadata.file_size(),
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        format!("{}:{}", metadata.len(), metadata.is_dir())
+    }
+}
+
 /// Reject filenames that would break on Windows or hide the file (`.`, `..`,
 /// names beginning with whitespace, names containing path separators, NTFS
 /// reserved names, and the Windows reserved character set).
@@ -476,16 +564,9 @@ fn atomic_write_file_inner(
     }
 
     if let Some(expected) = expected_current {
-        let current = match read_prefix(target, expected.len().saturating_add(1)) {
-            Ok(current) => current,
-            Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        };
-        if current != expected {
+        if let Err(err) = verify_current_content(target, expected) {
             let _ = fs::remove_file(&tmp_path);
-            return Err("File changed externally".to_string());
+            return Err(err);
         }
     }
 
@@ -497,13 +578,18 @@ fn atomic_write_file_inner(
     Ok(())
 }
 
-fn read_prefix(target: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+/// Read at most one byte beyond the baseline, even if a large file replaced it.
+pub(super) fn verify_current_content(target: &Path, expected: &[u8]) -> WfResult<()> {
+    let max_bytes = expected.len().saturating_add(1);
     let file = fs::File::open(target).map_err(|_| "File not found".to_string())?;
     let mut current = Vec::with_capacity(max_bytes.min(64 * 1024));
     file.take(max_bytes as u64)
         .read_to_end(&mut current)
         .map_err(|e| format!("Failed to read file: {}", e))?;
-    Ok(current)
+    if current != expected {
+        return Err("File changed externally".to_string());
+    }
+    Ok(())
 }
 
 /// Open one explicit regular file without following a symlink/reparse-point

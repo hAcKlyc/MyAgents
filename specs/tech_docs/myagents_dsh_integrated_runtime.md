@@ -28,7 +28,7 @@ Renderer / IM / Task / Goal / Inbox
 
 ## 2. Runtime 选择与冻结身份
 
-正式发行版始终开放 Runtime 选择。在普通 API Provider 上，Agent 的显式 `runtimePreference` 优先；未显式选择时采用通用设置的 `defaultIntegratedRuntime`，缺失或不在允许列表内时回落到构建默认值（仅包含 Claude Agent SDK 与 DSH 两项，且不自动写回 Agent）。
+正式发行版始终开放工作区 Runtime 选择。新工作区创建时写入 Agent 的 `runtimePreference`，默认 Claude Agent SDK，开发者可将后续工作区的初始值改为 DeepSeek Harness。历史工作区按[运行环境迁移规则](multi_agent_runtime.md#4-runtime-身份与来源)保留原有偏好。
 
 Provider 约束优先于通用默认：官方 Anthropic 订阅/API 使用 Claude Agent SDK，`codex-sub` 使用托管 Codex（Managed Codex），其余 Provider 按声明的 API family 与模型能力解析，不得为选用 DSH 而将固定 Provider 伪装成普通 API。启动页与工作区设置展示 Agent 偏好；选用 Codex 订阅时由托管 Codex 管理模型与权限，调整内置 Runtime 仅更新基础偏好，切回普通 API 后按新偏好生效，操作顺序不影响最终结果。
 
@@ -74,7 +74,7 @@ DSH 使用应用内置的单一 Node.js，不回退系统 Node。Node 版本由 
 
 - **协议格式与磁盘编码分层**：RPC 协议层（`initialize.sessionFormat` 与 `session/read.historyFormat`）声明的会话事件格式为 `dsh-session-events-v2`，用于前后端与 Runtime 之间的结构化事件交互和历史分页读取；底层磁盘持久化则由官方 DSH JSONL codec 负责，采用官方 V4 编码与 `*.jsonl.zstd` 目录布局。
 - **`coordination.sqlite`**：每个 Runtime home 一份，只保存 locator、mutation journal、checkpoint 与文件修改前快照（preimage），不保存原生对话事件；进程内可选的派生查询索引可随时丢弃，不构成第二份历史数据源。
-- **产品历史与原生历史分离**：Host 的 `sessions.json` 与产品历史服务列表、UI、搜索与产品恢复；两份历史通过明确身份与原生 receipt 对齐，不能互相替代。V2 后台落盘与恢复规则见 [`session_transcript_v2.md`](session_transcript_v2.md)。
+- **产品历史与原生历史分离**：Host 的 [SQLite 元数据](session_architecture.md#session-index)与正文用于列表、UI、搜索与产品恢复；两份历史通过明确身份与原生 receipt 对齐，不能互相替代。V2 后台落盘与恢复规则见 [`session_transcript_v2.md`](session_transcript_v2.md)。
 - **版本边界**：Host 仅接入匹配当前生成契约的 DSH 进程；客户端不内置旧 DSH schema 迁移或自动清理开发数据的逻辑，旧开发数据在写入进程停止后手动清理。
 
 ## 5. 模型、凭据与网络
@@ -101,7 +101,9 @@ Provider 凭据由 Host 既有配置或认证模块保管，每个模型请求�
 
 完整扩展快照经 `DshAttachmentRegistry` 发布为不可变 JSON，`extension/replace` 仅传递摘要引用。Runtime 在进入扩展事务前通过绑定进程代次的 lease 校验大小、字节 SHA-256 与规范快照摘要并释放 lease，启动与热替换共用该路径，避免大体积技能正文塞入协议帧。stdio 与带凭据的远程 MCP 通过原生凭据环境变量名引用，真实密钥保留在 Host 反向端口侧。
 
-托管浏览器在编译前经 Rust 能力模块转换为认证 HTTP MCP（首次启动、恢复、热替换与后续轮次共用同一入口，临时地址与 token 不写回产品配置，获取失败降级为单组件诊断），详见 [托管浏览器 Runtime 接入](managed_browser.md#runtime-接入与侧栏边界)。该能力要求 DSH 产物允许 Host 声明本地与内网 HTTP MCP，同时保留同 origin 凭据、禁止重定向与资源释放约束。
+托管浏览器在编译前由当前 Session Sidecar 转换为认证 HTTP MCP。启动、恢复和热替换沿用会话入口，按原生实例换代凭据，临时地址与 token 不写回产品配置。Rust 在实际操作时校验来源并分配 Worker。获取失败时仅报告该组件不可用。详见 [托管浏览器 Runtime 接入](managed_browser.md#runtime-接入与侧栏边界)。该能力要求 DSH 产物允许 Host 声明本地与内网 HTTP MCP，同时保留同 origin 凭据、禁止重定向与资源释放约束。
+
+浏览器准备的恢复依赖配套 DSH 产物。两个产品预设各有 350 ms 的同步发现预算。慢连接在原生进程中继续准备，期间不发布浏览器工具。握手或目录失败后只释放对应候选。首个根轮次保留独立文件等工具，不等待第二次尝试。后续根轮次在已有扩展更新队列中复核当前代回执，对未修复的同一配置自动重新发现一次。准备成功仍需以新修订重新核验凭据、提交完整快照并回读目录。连续失败保留降级，配置变化后重新评估，避免每轮重建所有扩展。整个过程不重放已发出的工具或用户输入。
 
 Host 以结构化 `DshSystemContextSnapshot` 投送 global / root 分段（具体 ID 与顺序见 [`system_prompt_architecture.md`](system_prompt_architecture.md)），字面保留 Markdown 正文；主项目指令由 DSH 原生插件按每层目录 `CLAUDE.md` → `AGENTS.override.md` → `AGENTS.md` 互斥加载，Host 只补充 `.claude/CLAUDE.md` 与 `.claude/rules/`。
 

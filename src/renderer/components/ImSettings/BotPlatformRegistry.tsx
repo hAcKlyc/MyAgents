@@ -24,6 +24,9 @@ import { getBotWorkspaceCandidates } from './botWorkspaceSelection';
 import telegramIcon from './assets/telegram.png';
 import dingtalkIcon from './assets/dingtalk.svg';
 
+const PLATFORM_CARD_CLASS = 'group relative flex min-w-0 min-h-50 flex-col items-center gap-2.5 rounded-lg border border-[var(--line)] bg-[var(--paper-elevated)] px-2.5 py-4 text-center [overflow-wrap:anywhere] @[469px]:px-3 @[669px]:p-4.5';
+const ADD_TO_WORKSPACE_CLASS = 'mt-auto rounded-md border border-[var(--line-strong)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent)]';
+
 interface PlatformEntry {
   id: ChannelType;
   name: string;
@@ -227,7 +230,7 @@ export default function BotPlatformRegistry({
         { npmSpec: plugin.npmSpec },
       ),
       iconElement: (
-        <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--accent-warm-subtle)]">
+        <div className="flex size-11 items-center justify-center rounded-lg bg-[var(--accent-warm-subtle)]">
           <PluginIcon className="h-6 w-6 text-[var(--accent-warm)]" />
         </div>
       ),
@@ -238,7 +241,7 @@ export default function BotPlatformRegistry({
   const versionControls = (plugin: InstalledPlugin) => (
     <>
       {plugin.packageVersion && (
-        <span className="text-xs font-medium text-[var(--success)]">
+        <span className="text-xs font-medium text-[color-mix(in_srgb,var(--success)_82%,var(--ink))]">
           {t('agentSettings.botRegistry.installedWithVersion', { version: plugin.packageVersion })}
         </span>
       )}
@@ -255,22 +258,18 @@ export default function BotPlatformRegistry({
   );
 
   return (
-    <div>
-      <h2 className="text-lg font-semibold text-[var(--ink)]">{t('agentSettings.botRegistry.title')}</h2>
-      <p className="mt-1 text-sm text-[var(--ink-muted)]">
-        {t('agentSettings.botRegistry.description')}
-      </p>
-
-      <div className="mt-6 grid grid-cols-2 gap-4 sm:grid-cols-3">
+    <section className="settings-group @container">
+      <h2 className="settings-group-title">{t('agentSettings.botRegistry.title')}</h2>
+      <div className="grid grid-cols-1 gap-3 @[316px]:grid-cols-2 @[669px]:grid-cols-3 @[669px]:gap-4">
         {allPlatforms.map(platform => (
           <div
             key={platform.id}
-            className="group relative flex min-h-52 flex-col items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5"
+            className={PLATFORM_CARD_CLASS}
           >
             {platform.icon
-              ? <img src={platform.icon} alt={platform.name} className="h-12 w-12 rounded-xl" />
+              ? <img src={platform.icon} alt={platform.name} className="size-11 rounded-lg" />
               : platform.iconElement}
-            <div className="flex items-center justify-center gap-1.5">
+            <div className="flex max-w-full flex-wrap items-center justify-center gap-1.5">
               <p className="text-sm font-medium text-[var(--ink)]">{platform.name}</p>
               {platform.plugin && versionControls(platform.plugin)}
             </div>
@@ -281,7 +280,7 @@ export default function BotPlatformRegistry({
             <button
               type="button"
               onClick={() => setWorkspacePlatform(platform.id)}
-              className="mt-auto rounded-lg border border-[var(--line-strong)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent)]"
+              className={ADD_TO_WORKSPACE_CLASS}
             >
               {t('agentSettings.botRegistry.addToWorkspace')}
             </button>
@@ -290,7 +289,7 @@ export default function BotPlatformRegistry({
                 type="button"
                 onClick={() => setPendingUninstall(platform.plugin!)}
                 title={t('agentSettings.botRegistry.uninstallPlugin')}
-                className="absolute right-2 top-2 rounded-md p-1.5 text-[var(--ink-muted)] opacity-0 transition-all hover:bg-[var(--error-bg)] hover:text-[var(--error)] group-hover:opacity-100"
+                className="absolute right-2 top-2 rounded-md p-1.5 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--error-bg)] hover:text-[var(--error)] group-hover:opacity-100 group-focus-within:opacity-100"
               >
                 <TrashIcon className="h-3.5 w-3.5" />
               </button>
@@ -305,10 +304,10 @@ export default function BotPlatformRegistry({
           return (
             <div
               key={promoted.pluginId}
-              className="group relative flex min-h-52 flex-col items-center gap-3 rounded-xl border border-[var(--line)] bg-[var(--paper-elevated)] p-5"
+              className={PLATFORM_CARD_CLASS}
             >
-              <img src={promoted.icon} alt={promoted.name} className="h-12 w-12 rounded-xl" />
-              <div className="flex items-center justify-center gap-1.5">
+              <img src={promoted.icon} alt={promoted.name} className="size-11 rounded-lg" />
+              <div className="flex max-w-full flex-wrap items-center justify-center gap-1.5">
                 <p className="text-sm font-medium text-[var(--ink)]">{promoted.name}</p>
                 {installedPlugin && versionControls(installedPlugin)}
               </div>
@@ -317,7 +316,7 @@ export default function BotPlatformRegistry({
                 <button
                   type="button"
                   onClick={() => setWorkspacePlatform(`openclaw:${promoted.pluginId}`)}
-                  className="mt-auto rounded-lg border border-[var(--line-strong)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] transition-colors hover:border-[var(--accent)] hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent)]"
+                  className={ADD_TO_WORKSPACE_CLASS}
                 >
                   {t('agentSettings.botRegistry.addToWorkspace')}
                 </button>
@@ -326,7 +325,7 @@ export default function BotPlatformRegistry({
                   type="button"
                   onClick={() => void handlePromotedInstall(promoted)}
                   disabled={isInstalling || isUpdating || loading}
-                  className="mt-auto flex items-center gap-1.5 rounded-lg bg-[var(--button-primary-bg)] px-3 py-1.5 text-xs font-medium text-[var(--button-primary-text)] disabled:opacity-50"
+                  className="mt-auto flex items-center gap-1.5 rounded-md bg-[var(--accent-warm-subtle)] px-3 py-1.5 text-xs font-medium text-[color-mix(in_srgb,var(--accent)_82%,var(--ink))] transition-colors hover:enabled:bg-[var(--accent-warm-muted)] disabled:opacity-50"
                 >
                   {(isInstalling || isUpdating) && <LoaderIcon className="h-3 w-3 animate-spin" />}
                   {isInstalling || isUpdating
@@ -342,12 +341,12 @@ export default function BotPlatformRegistry({
           type="button"
           onClick={() => setShowInstallInput(true)}
           disabled={loading}
-          className="flex min-h-52 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[var(--line-strong)] p-5 transition-all hover:border-[var(--accent-warm)] hover:bg-[var(--accent-warm-subtle)]"
+          className="flex min-h-50 flex-col items-center justify-center gap-2.5 rounded-lg border border-dashed border-[var(--line-strong)] px-3 py-4 transition-colors hover:border-[var(--accent-warm)] hover:bg-[var(--accent-warm-subtle)]"
         >
           {loading ? (
             <LoaderIcon className="h-6 w-6 animate-spin text-[var(--ink-muted)]" />
           ) : (
-            <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-dashed border-[var(--ink-subtle)]">
+            <div className="flex size-11 items-center justify-center rounded-lg border border-dashed border-[var(--ink-subtle)]">
               <DownloadIcon className="h-6 w-6 text-[var(--ink-muted)]" />
             </div>
           )}
@@ -355,7 +354,7 @@ export default function BotPlatformRegistry({
             <p className="text-sm font-medium text-[var(--ink-muted)]">
               {t('agentSettings.botRegistry.installCommunityPlugin')}
             </p>
-            <p className="mt-0.5 text-xs text-[var(--ink-subtle)]">
+            <p className="mt-0.5 text-xs text-[var(--ink-muted)]">
               {t('agentSettings.botRegistry.installFromNpm')}
             </p>
           </div>
@@ -363,14 +362,14 @@ export default function BotPlatformRegistry({
       </div>
 
       {showInstallInput && (
-        <div className="mt-4 flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             type="text"
             value={installNpmSpec}
             onChange={event => setInstallNpmSpec(event.target.value)}
             onKeyDown={event => { if (isImeComposingEvent(event)) return; if (event.key === 'Enter') void handleInstallPlugin(); }}
             placeholder={t('agentSettings.botRegistry.installPlaceholder')}
-            className="flex-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-subtle)] focus:border-[var(--accent)] focus:outline-none"
+            className="min-w-0 flex-1 basis-40 rounded-md border border-[var(--line)] bg-[var(--paper-elevated)] px-3 py-2 text-sm text-[var(--ink)] placeholder:text-[var(--ink-muted)] focus:border-[var(--accent)] focus:outline-none"
             autoFocus
           />
           <button
@@ -418,6 +417,6 @@ export default function BotPlatformRegistry({
           onCancel={() => setPendingUninstall(null)}
         />
       )}
-    </div>
+    </section>
   );
 }

@@ -66,6 +66,25 @@ describe('ToolboxSection managed Browser resources', () => {
     expect(screen.queryByRole('button', { name: /卸载/ })).not.toBeInTheDocument();
   });
 
+  it('explains unsupported platforms without offering an unusable install', () => {
+    renderToolbox(status('unsupported', { retryable: false }));
+    expect(screen.getByRole('switch')).toBeDisabled();
+    expect(screen.getByText('当前平台暂不支持')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '安装资源' })).not.toBeInTheDocument();
+  });
+
+  it('offers repair for missing files without changing the saved selection', async () => {
+    const user = userEvent.setup();
+    const callbacks = renderToolbox(status('update_failed', {
+      installAuthorized: true, installedRevision: 'runtime-2', errorCode: 'BROWSER_RESOURCE_MISSING',
+    }), [MANAGED_BROWSER_MCP_ID]);
+    expect(screen.getByRole('switch')).toBeChecked();
+    expect(screen.getByText(/浏览器文件缺失/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '重试更新' }));
+    expect(callbacks.onInstallBrowserResource).toHaveBeenCalledOnce();
+    expect(callbacks.onToggleMcp).not.toHaveBeenCalled();
+  });
+
   it('shows update progress without clearing the enabled intent', async () => {
     const user = userEvent.setup();
     const callbacks = renderToolbox(

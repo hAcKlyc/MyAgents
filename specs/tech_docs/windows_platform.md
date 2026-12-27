@@ -73,7 +73,7 @@ App 管理的后台 Rust 子进程默认走 `crate::process_cmd`（详见 [`pit_
 
 - **窗口聚焦恢复**：主窗口的原生激活与 DOM 焦点相互独立，`useTrayEvents` 在窗口重新聚焦时恢复切出前的控件与选区（不依赖 Chat Tab `isActive` 变化，不触发滚动，且弹层或新点击会取消恢复）。
 - **CSP 边界**（以 `src-tauri/tauri.conf.json` 为准）：Windows Tauri IPC 通过 `http://ipc.localhost` 发起 Fetch，必须在 `default-src` / `connect-src` 中放行（非标准 `fetch-src` 无效）；loopback `connect-src` 仅服务已登记的大载荷端点 `/refs/:id` 与 `/api/attachment/tool/*`，附件子资源走 `myagents-resource` 协议；`srcdoc` widget 继承顶层 CSP，已登记外部库改为内联本地源码；所有共享数据目录的 WebView 经 `webview_policy.rs` 统一采用 Fluent Overlay 滚动条。详见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)。
-- **Browser 预览与托管浏览器**：右侧 `BrowserPanel` 是绑定 Chat Tab 的原生子 WebView，几何同步细则见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)；工具页 `myagents-browser` 由 Global Sidecar 托管官方有头 Chromium（纳入同一进程树，不捆绑进安装包，不回退系统 Chrome），详见 [`managed_browser.md`](managed_browser.md)。
+- **Browser 预览与托管浏览器**：右侧 `BrowserPanel` 是绑定 Chat Tab 的原生子 WebView，几何同步细则见 [`windows_cross_platform_review.md`](windows_cross_platform_review.md)；工具页 `myagents-browser` 的独立 Worker 和官方 Chromium 由 Rust 通过 Windows Job 管理。默认显示窗口，首开可指定无头。Chromium 按需安装，不回退系统 Chrome。详见[托管浏览器](managed_browser.md)。
 
 ### 空闲 CPU / GPU / I/O 排查要点
 

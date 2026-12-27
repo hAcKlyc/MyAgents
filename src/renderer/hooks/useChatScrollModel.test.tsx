@@ -89,6 +89,24 @@ describe('useChatScrollModel', () => {
     expect(result.current.heightEstimateSeed).toBe(heightEstimateSeed);
   });
 
+  it('reuses first estimates across appends only within the same session', () => {
+    const short = message('a', 'short');
+    const { result, rerender } = renderHook(
+      ({ historyMessages, sessionId }) => useChatScrollModel({
+        historyMessages, sessionId, streamingMessage: null, firstItemIndex: 100,
+      }),
+      { initialProps: { historyMessages: [short], sessionId: 'first' } },
+    );
+    const initial = result.current.heightEstimateSeed[0];
+    const historyMessages = [message('a', 'long reply '.repeat(300)), message('b', 'next')];
+    rerender({ historyMessages, sessionId: 'first' });
+    const updated = result.current.layoutByMessageId.get('a')!.estimatedHeight;
+    expect(updated).not.toBe(initial);
+    expect(result.current.heightEstimateSeed).toEqual([initial, result.current.layoutByMessageId.get('b')!.estimatedHeight]);
+    rerender({ historyMessages, sessionId: 'second' });
+    expect(result.current.heightEstimateSeed[0]).toBe(updated);
+  });
+
   it('keeps estimate seed stable while the same streaming message crosses layout buckets', () => {
     const history = [message('m1', 'short reply')];
     const { result, rerender } = renderHook(

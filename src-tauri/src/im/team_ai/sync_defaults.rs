@@ -124,7 +124,7 @@ fn canonical_routes<'a>(
 
 async fn targets(app: &AppHandle, agent_id: &str) -> Result<(Vec<Target>, usize), String> {
     let agent = agent_config(agent_id)?;
-    let primary = agent.primary_session_id.as_deref().and_then(|id| {
+    let primary = agent.primary_session_id.as_deref().filter(|_| !agent.team_primary).and_then(|id| {
         primary_session::primary_im_bindings_for_session(id).map(|bindings| (id, bindings))
     });
     let agents = app.state::<crate::im::ManagedAgents>();

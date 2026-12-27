@@ -13,6 +13,7 @@
 
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { EditIcon } from '@/components/icons/AppIcons';
 import { formatAccelerator } from '@/utils/formatAccelerator';
 
 export interface ShortcutRecorderProps {
@@ -168,14 +169,15 @@ const ShortcutRecorder = memo(function ShortcutRecorder({
         type="button"
         onClick={startRecording}
         disabled={disabled}
-        className={`min-w-[140px] rounded-lg border px-3 py-1.5 text-sm font-mono transition-colors ${
+        className={`inline-flex min-h-8 items-center gap-2 rounded-lg border px-3 py-1 text-sm font-medium transition-colors ${
           recording
-            ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] animate-pulse'
-            : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--line-strong)]'
+            ? 'border-[var(--accent)] bg-[var(--paper-inset)] text-[var(--ink)]'
+            : 'border-[var(--line-strong)] bg-[var(--paper-elevated)] text-[var(--ink)] enabled:hover:border-[var(--accent)]'
         } ${disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}
         title={recording ? t('shortcuts.recorder.recordingTitle') : t('shortcuts.recorder.idleTitle')}
       >
-        {display}
+        <span className={recording ? undefined : 'tracking-wider'}>{display}</span>
+        {!recording && <EditIcon size={14} className="text-[var(--ink-muted)]" aria-hidden="true" />}
       </button>
       {hint && (
         <p className="text-xs text-[var(--ink-muted)]">{hint}</p>

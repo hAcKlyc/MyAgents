@@ -16,12 +16,14 @@ const AGING_STEP: Duration = Duration::from_secs(15);
 pub enum AdmissionPriority {
     Background,
     Interactive,
+    /// A startup wave containing only the product Playwright stdio preset.
+    Browser,
 }
 
 impl AdmissionPriority {
     fn base(self) -> u64 {
         match self {
-            Self::Background => 0,
+            Self::Background | Self::Browser => 0,
             Self::Interactive => 2,
         }
     }
@@ -60,6 +62,7 @@ struct Waiter {
 #[derive(Debug, Clone)]
 struct Lease {
     request: McpStartupRequest,
+    browser_only: bool,
     epoch: u64,
     expires_at: Instant,
     circuit_epoch: u64,
@@ -133,9 +136,14 @@ impl McpStartupAdmissionManager {
 
     fn schedule(&mut self, now: Instant) {
         while self.leases.len() < self.capacity && !self.waiters.is_empty() {
+            // A slow CLI must not consume the last slot for unrelated MCPs.
+            // Playwright holds a separate lease even in a mixed session.
+            let browser_available = self.leases.values().filter(|l| l.browser_only).count()
+                < self.capacity.saturating_sub(1).max(1);
             let candidate = self
                 .waiters
                 .values()
+                .filter(|waiter| browser_available || waiter.priority != AdmissionPriority::Browser)
                 .filter(|waiter| {
                     waiter
                         .circuit_retry_at
@@ -171,6 +179,7 @@ impl McpStartupAdmissionManager {
                 request_id,
                 Lease {
                     request: waiter.request,
+                    browser_only: waiter.priority == AdmissionPriority::Browser,
                     epoch,
                     expires_at: now + self.lease_ttl,
                     circuit_epoch,
@@ -207,7 +216,9 @@ impl McpStartupAdmissionManager {
                 return invalid_identity();
             }
             waiter.last_seen_at = now;
-            if priority == AdmissionPriority::Interactive {
+            if priority == AdmissionPriority::Interactive
+                && waiter.priority != AdmissionPriority::Browser
+            {
                 waiter.priority = priority;
             }
         } else {
@@ -441,6 +452,39 @@ mod tests {
 
     fn manager(capacity: usize) -> McpStartupAdmissionManager {
         McpStartupAdmissionManager::new(capacity)
+    }
+
+    #[test]
+    fn slow_browser_wave_reserves_capacity_for_other_mcp_services() {
+        let now = Instant::now();
+        let mut manager = manager(2);
+        let first = request("browser-1", "browser-cli-1");
+        let second = request("browser-2", "browser-cli-2");
+        let other = request("other", "other-cli");
+        let lease = manager
+            .request(first.clone(), AdmissionPriority::Browser, now, |_, _| true)
+            .lease_epoch
+            .unwrap();
+        assert!(
+            !manager
+                .request(second.clone(), AdmissionPriority::Browser, now, |_, _| true)
+                .admitted
+        );
+        assert!(
+            manager
+                .request(other, AdmissionPriority::Background, now, |_, _| true)
+                .admitted
+        );
+        assert!(
+            manager.settle(&first, lease, LaunchOutcome::Ready, None, now, |_, _| {
+                true
+            })
+        );
+        assert!(
+            manager
+                .request(second, AdmissionPriority::Browser, now, |_, _| true)
+                .admitted
+        );
     }
 
     #[test]

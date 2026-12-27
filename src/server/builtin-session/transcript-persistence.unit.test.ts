@@ -1,9 +1,12 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createTranscriptProjection, fromStoredTranscriptMessage } from '../../shared/sessionTranscript';
+import { seedBridgeThoughtSignatures } from '../bridge-cache';
 import type { TranscriptWriteCursor } from '../SessionStore';
 import type { SessionMessage } from '../types/session';
 import {
   appendSessionMessages,
+  getActiveSessionTranscript,
   commitBuiltinConversationRewind,
   loadSessionTranscript,
   mutateSessionTranscript,
@@ -11,6 +14,7 @@ import {
 } from '../SessionStore';
 import {
   appendMessage,
+  getMessages,
   resetTranscriptForTest,
   snapshotTranscript,
   transcriptState,
@@ -27,6 +31,7 @@ import {
 } from './transcript-persistence';
 import type { MessageWire } from './types';
 
+vi.mock('../bridge-cache', () => ({ seedBridgeThoughtSignatures: vi.fn() }));
 vi.mock('../SessionStore', () => ({
   getActiveSessionTranscript: vi.fn(),
   appendSessionMessages: vi.fn(),
@@ -118,6 +123,35 @@ describe('builtin transcript persistence owner', () => {
     expect(snapshot.messageSequence).toBe(2);
     expect(snapshot.transcriptCursor?.persistedMessageCount).toBe(2);
     expect(snapshot.currentSessionUuids).toEqual(new Set(['user-uuid', 'assistant-uuid']));
+  });
+
+  it('derives V2 restore metadata once and keeps the live writer authoritative', () => {
+    const rows = [
+      { ...stored('12'), sdkUuid: 'user-uuid', content: '[null]' },
+      { ...stored('tool', 'assistant'), sdkUuid: 'assistant-uuid',
+        content: JSON.stringify([{ type: 'tool_use', tool: { id: 'call', thought_signature: 'sig' } }]) },
+    ];
+    const projection = createTranscriptProjection();
+    for (const row of rows) projection.messages.set(row.id, fromStoredTranscriptMessage(row));
+    const writer = { projection, subscribeOperations: vi.fn() };
+    const active = vi.mocked(getActiveSessionTranscript);
+    active.mockReturnValue({ writer } as unknown as ReturnType<typeof getActiveSessionTranscript>);
+    const scans = vi.spyOn(projection.messages, 'values');
+    try {
+      loadTranscriptFromSessionMessages(rows, cursor(2));
+      // The content owner indexes live tools once. Restore must not reproject each derived value.
+      expect(scans.mock.calls.length).toBeLessThanOrEqual(1);
+      expect(transcriptState.messages).toHaveLength(0);
+      expect(transcriptState.messageSequence).toBe(13);
+      expect(transcriptState.pendingReloadAnchor).toBe('assistant-uuid');
+      expect(transcriptState.currentSessionUuids).toEqual(new Set(['user-uuid', 'assistant-uuid']));
+      expect(seedBridgeThoughtSignatures).toHaveBeenCalledWith([{ id: 'call', thought_signature: 'sig' }]);
+      projection.messages.delete('tool');
+      expect(getMessages()).toMatchObject([{ id: '12', content: '[null]' }]);
+    } finally {
+      scans.mockRestore();
+      active.mockReset();
+    }
   });
 
   it('passes only rows after the issued cursor to normal append', async () => {

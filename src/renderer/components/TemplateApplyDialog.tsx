@@ -46,9 +46,11 @@ interface ApplyPreview {
     add: string[];
 }
 
-type Step = 'pick' | 'confirm';
+export default function TemplateApplyDialog(props: TemplateApplyDialogProps) {
+    return <WorkspaceTemplateDialog key={props.agentDir} {...props} />;
+}
 
-export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: TemplateApplyDialogProps) {
+function WorkspaceTemplateDialog({ agentDir, onClose, onApplied }: TemplateApplyDialogProps) {
     const { t: tSettings } = useTranslation('settings');
     // Block dismissal (Cmd+W / backdrop / Esc) while an apply is in flight — letting the
     // component unmount mid-merge would invoke `onApplied` after unmount AND leave the
@@ -68,12 +70,11 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
 
     useCloseLayer(() => { handleClose(); return true; }, 220);
 
-    const [step, setStep] = useState<Step>('pick');
     const [templates, setTemplates] = useState<WorkspaceTemplate[]>([...PRESET_TEMPLATES]);
-    const [selectedId, setSelectedId] = useState<string>(PRESET_TEMPLATES[0]?.id ?? '');
+    const [selectedTemplate, setSelectedTemplate] = useState<WorkspaceTemplate | null>(PRESET_TEMPLATES[0] ?? null);
     const [loading, setLoading] = useState(false);      // preview / apply in flight
     const [error, setError] = useState<string | null>(null);
-    const [preview, setPreview] = useState<ApplyPreview | null>(null);
+    const [preview, setPreview] = useState<(ApplyPreview & { args: Record<string, unknown>; name: string }) | null>(null);
 
     // Load user templates alongside bundled ones
     useEffect(() => {
@@ -89,53 +90,36 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
         return () => { cancelled = true; };
     }, []);
 
-    const selectedTemplate = templates.find(t => t.id === selectedId) ?? null;
-
-    /** Build the invoke args object for both preview and apply commands. Single source of
-     *  truth for the bundled (`templateId`) vs user (`sourcePath`) branch. */
-    const buildInvokeArgs = useCallback((tpl: WorkspaceTemplate): Record<string, unknown> => {
-        const args: Record<string, unknown> = { destPath: agentDir };
-        if (tpl.isBuiltin) {
-            args.templateId = tpl.id;
-        } else if (tpl.path) {
-            args.sourcePath = tpl.path;
-        } else {
-            throw new Error('Template has no source path');
-        }
-        return args;
-    }, [agentDir]);
-
-    /** Step 1 → 2: ask the backend which files would be overwritten. */
     const handleRequestApply = useCallback(async () => {
-        if (!selectedTemplate) return;
+        if (!selectedTemplate || loading) return;
         setLoading(true);
         setError(null);
         try {
-            const result = await invoke<ApplyPreview>('cmd_template_apply_preview', buildInvokeArgs(selectedTemplate));
-            if (!isMountedRef.current) return;
-            setPreview(result);
-            setStep('confirm');
+            const { isBuiltin, id, path, name } = selectedTemplate;
+            if (!isBuiltin && !path) throw new Error('Template has no source path');
+            const args = isBuiltin ? { destPath: agentDir, templateId: id } : { destPath: agentDir, sourcePath: path };
+            const result = await invoke<ApplyPreview>('cmd_template_apply_preview', args);
+            if (isMountedRef.current) setPreview({ ...result, args, name });
         } catch (err) {
             if (isMountedRef.current) setError(err instanceof Error ? err.message : String(err));
         } finally {
             if (isMountedRef.current) setLoading(false);
         }
-    }, [selectedTemplate, buildInvokeArgs]);
+    }, [selectedTemplate, agentDir, loading]);
 
     /** Step 2: user confirmed — perform the merge. Guarded against double-submit by
      *  `applyInFlightRef` (synchronous, unlike the async `loading` state which doesn't
      *  disable the button until the next render). */
     const handleConfirmApply = useCallback(async () => {
-        if (!selectedTemplate) return;
+        if (!preview) return;
         if (applyInFlightRef.current) return;
         applyInFlightRef.current = true;
         setLoading(true);
         setError(null);
         try {
-            await invoke('cmd_apply_template_to_workspace', buildInvokeArgs(selectedTemplate));
+            await invoke('cmd_apply_template_to_workspace', preview.args);
+            if (!isMountedRef.current) return;
             onApplied?.();
-            // Don't gate `onClose` on mount — even if the parent unmounted us, calling
-            // onClose is a no-op on a stale handler.
             onClose();
         } catch (err) {
             if (isMountedRef.current) {
@@ -145,7 +129,7 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
         } finally {
             applyInFlightRef.current = false;
         }
-    }, [selectedTemplate, buildInvokeArgs, onApplied, onClose]);
+    }, [preview, onApplied, onClose]);
 
     return (
         <OverlayBackdrop onClose={handleClose} className="z-[220]">
@@ -153,10 +137,11 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                 {/* Header */}
                 <div className="flex items-center justify-between border-b border-[var(--line)] px-6 py-4">
                     <div className="flex items-center gap-3">
-                        {step === 'confirm' && (
+                        {preview && (
                             <button
                                 type="button"
-                                onClick={() => { setStep('pick'); setPreview(null); setError(null); }}
+                                disabled={loading}
+                                onClick={() => { setPreview(null); setError(null); }}
                                 className="rounded-md p-1 text-[var(--ink-muted)] transition-colors hover:bg-[var(--paper-inset)] hover:text-[var(--ink)]"
                                 title={tSettings('agentSettings.templateApply.back')}
                             >
@@ -164,7 +149,7 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                             </button>
                         )}
                         <h2 className="text-lg font-semibold text-[var(--ink)]">
-                            {step === 'pick'
+                            {!preview
                                 ? tSettings('agentSettings.templateApply.pickTitle')
                                 : tSettings('agentSettings.templateApply.confirmTitle')}
                         </h2>
@@ -182,15 +167,16 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
 
                 {/* Body */}
                 <div className="flex-1 overflow-auto px-6 py-4">
-                    {step === 'pick' ? (
+                    {!preview ? (
                         <ul className="flex flex-col gap-2">
                             {templates.map(tpl => {
-                                const active = tpl.id === selectedId;
+                                const active = tpl === selectedTemplate;
                                 return (
-                                    <li key={tpl.id}>
+                                    <li key={`${tpl.isBuiltin ? 'builtin' : 'user'}:${tpl.id}`}>
                                         <button
                                             type="button"
-                                            onClick={() => setSelectedId(tpl.id)}
+                                            disabled={loading}
+                                            onClick={() => setSelectedTemplate(tpl)}
                                             className={`flex w-full items-start gap-3 rounded-xl border px-4 py-3 text-left transition-all ${
                                                 active
                                                     ? 'border-[var(--accent)] bg-[var(--accent-warm-subtle)]'
@@ -221,9 +207,9 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                     ) : (
                         <div className="flex flex-col gap-4">
                             <p className="text-sm text-[var(--ink-muted)]">
-                                {tSettings('agentSettings.templateApply.confirmMerge', { name: selectedTemplate?.name ?? '' })}
+                                {tSettings('agentSettings.templateApply.confirmMerge', { name: preview.name })}
                             </p>
-                            {preview && preview.overwrite.length > 0 && (
+                            {preview.overwrite.length > 0 && (
                                 <section>
                                     <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[var(--warning)]">
                                         <FileWarningIcon className="h-3.5 w-3.5" />
@@ -234,7 +220,7 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                                     </ul>
                                 </section>
                             )}
-                            {preview && preview.add.length > 0 && (
+                            {preview.add.length > 0 && (
                                 <section>
                                     <h3 className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-secondary)]">
                                         <FilePlusIcon className="h-3.5 w-3.5" />
@@ -245,7 +231,7 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                                     </ul>
                                 </section>
                             )}
-                            {preview && preview.overwrite.length === 0 && preview.add.length === 0 && (
+                            {preview.overwrite.length === 0 && preview.add.length === 0 && (
                                 <p className="text-xs text-[var(--ink-muted)]">{tSettings('agentSettings.templateApply.empty')}</p>
                             )}
                         </div>
@@ -270,7 +256,7 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                     >
                         {tSettings('agentSettings.templateApply.cancel')}
                     </button>
-                    {step === 'pick' ? (
+                    {!preview ? (
                         <button
                             type="button"
                             onClick={handleRequestApply}
@@ -284,7 +270,7 @@ export default function TemplateApplyDialog({ agentDir, onClose, onApplied }: Te
                         <button
                             type="button"
                             onClick={handleConfirmApply}
-                            disabled={loading || !preview || (preview.overwrite.length === 0 && preview.add.length === 0)}
+                            disabled={loading || (preview.overwrite.length === 0 && preview.add.length === 0)}
                             className="inline-flex items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 py-1.5 text-xs font-semibold text-[var(--on-accent)] hover:bg-[var(--accent-warm-hover)] disabled:opacity-50"
                         >
                             {loading && <LoaderIcon className="h-3 w-3 animate-spin" />}

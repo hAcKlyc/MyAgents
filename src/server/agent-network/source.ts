@@ -12,6 +12,7 @@ import {
   type AgentReference,
 } from "@myagents/agent-network-protocol";
 import { managementApi } from "../utils/management-api-client";
+import { trackServer } from "../analytics";
 import { networkAddress } from "../../shared/agentNetworkRouting";
 import { sessionHistoryText } from "../../shared/sessionHistoryBlocks";
 type SourceKind = "internal-session" | "external-cli";
@@ -205,12 +206,18 @@ export async function routeNetworkRequest(
     request = networkRequest(route, payload, kind);
     if (!request) return null;
     const sidecarId = process.env.MYAGENTS_SIDECAR_ID?.trim();
-    if (!sidecarId)
+    if (!sidecarId) {
+      trackServer("agentnet_action", {
+        action: "remote_call",
+        operation: request.operation.method,
+        ok: false,
+      });
       return {
         success: false,
         code: "SOURCE_OWNER_UNAVAILABLE",
         error: "Source process identity is unavailable.",
       };
+    }
     const result = await managementApi(
       "/api/agent-network/invoke",
       "POST",
@@ -222,6 +229,11 @@ export async function routeNetworkRequest(
       },
     );
     if (result.ok !== true) {
+      trackServer("agentnet_action", {
+        action: "remote_call",
+        operation: request.operation.method,
+        ok: false,
+      });
       const networkError =
         result.error && typeof result.error === "object"
           ? (result.error as Record<string, unknown>)
@@ -255,12 +267,24 @@ export async function routeNetworkRequest(
       };
     }
     const projected = networkOutcome(request, result.outcome);
+    trackServer("agentnet_action", {
+      action: "remote_call",
+      operation: request.operation.method,
+      ok: projected.success === true,
+    });
     if (result.identity && request.operation.method !== "session.search") {
       const identity = z.strictObject({ agentId: z.string(), agentName: z.string(), deviceId: z.string(), deviceName: z.string() }).parse(result.identity);
       return { ...projected, identity };
     }
     return projected;
   } catch (error) {
+    if (request) {
+      trackServer("agentnet_action", {
+        action: "remote_call",
+        operation: request.operation.method,
+        ok: false,
+      });
+    }
     const uncertain = request !== null &&
       (request.operation.method === 'session.start' || request.operation.method === 'session.send');
     const code = uncertain

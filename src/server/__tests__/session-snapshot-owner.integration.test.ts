@@ -1,4 +1,5 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createTestIndex, storedRows } from '../../test/session-index-fixture.mjs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,6 +10,7 @@ let store: typeof import('../SessionStore');
 let sessionId: string;
 beforeEach(async () => {
   state.home = await mkdtemp(join(tmpdir(), 'myagents-snapshot-owner-'));
+  createTestIndex(state.home);
   vi.resetModules();
   store = await import('../SessionStore');
 });
@@ -33,7 +35,7 @@ it.each(['managed-provider', 'system-cli'] as const)('publishes every %s permiss
     // native event/flush refreshing it from Global's on-disk metadata.
     expect(store.getSessionMetadata(sessionId)?.permissionMode).toBe(permissionMode);
     expect(store.getActiveSessionTranscript(sessionId)?.metadata.permissionMode).toBe(permissionMode);
-    const disk = JSON.parse(await readFile(join(state.home, '.myagents', 'sessions.json'), 'utf8'));
+    const disk = storedRows(state.home);
     expect(disk.find((row: { id: string }) => row.id === sessionId).permissionMode).toBe(permissionMode);
   }
 });

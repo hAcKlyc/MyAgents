@@ -2,13 +2,13 @@
  * FeedbackPopover - Quick access popover for AI assistant and community QR code
  *
  * Opens beside the helper entry in the App Shell sidebar.
- * Two modules: "AI 小助理" (opens BugReportOverlay) and "加入用户群" (shows QR code).
  */
 
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   HelperIcon,
+  HistoryIcon,
   LoaderIcon,
   TeamIcon,
   CloseIcon,
@@ -23,13 +23,14 @@ interface FeedbackPopoverProps {
     open: boolean;
     onClose: () => void;
     onOpenBugReport: () => void;
+    onReplayGuide?: () => void;
     /** Ref to the trigger region — anchors the popover at the sidebar edge. */
     triggerRef: React.RefObject<HTMLElement | null>;
 }
 
 const QR_CDN_URL = 'https://download.myagents.io/assets/feedback_qr_code.png';
 
-export default function FeedbackPopover({ open, onClose, onOpenBugReport, triggerRef }: FeedbackPopoverProps) {
+export default function FeedbackPopover({ open, onClose, onOpenBugReport, onReplayGuide, triggerRef }: FeedbackPopoverProps) {
     const { t } = useTranslation('app');
     const isTauri = isTauriEnvironment();
     const [qrCodeUrl, setQrCodeUrl] = useState<string | null>(isTauri ? null : QR_CDN_URL);
@@ -103,6 +104,15 @@ export default function FeedbackPopover({ open, onClose, onOpenBugReport, trigge
                 </button>
             </div>
 
+            {onReplayGuide && (
+                <div className="px-3 pb-3">
+                    <button type="button" className="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-sm text-[var(--ink-secondary)] hover:bg-[var(--hover-bg)]"
+                        onClick={() => { onClose(); onReplayGuide(); }}>
+                        <HistoryIcon className="size-4" />
+                        {t('guide.replay', { ns: 'launcher' })}
+                    </button>
+                </div>
+            )}
             {/* 加入用户群 */}
             {(qrLoading || qrCodeUrl) && (
                 <div className="px-3 pb-3.5">

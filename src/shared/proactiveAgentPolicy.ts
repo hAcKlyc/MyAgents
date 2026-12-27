@@ -16,6 +16,30 @@ export function resolveAgentWorkspaceMode(input: { purpose?: 'team-ai'; enabled?
   return input.enabled === true ? 'personal-proactive' : 'standard';
 }
 
+export function currentPrimaryId(agent: AgentConfig, purpose?: 'team-ai'): string | undefined {
+  const mode = resolveAgentWorkspaceMode({ purpose, enabled: agent.enabled });
+  return mode !== 'standard' && !!agent.teamPrimary === (mode === 'team-ai')
+    ? agent.primarySessionId ?? undefined : undefined;
+}
+
+export function heartbeatOnTeamEntry(agent: Pick<AgentConfig, 'enabled' | 'heartbeat'>): HeartbeatConfig {
+  return {
+    ...(agent.heartbeat ?? DEFAULT_HEARTBEAT_CONFIG),
+    enabled: agent.enabled && (agent.heartbeat?.enabled ?? true),
+  };
+}
+
+/** New and existing Team AI workspaces share the same defaults. An explicit
+ * opt-out, custom cadence and run history survive a change of workspace mode. */
+export function teamMemorySettings(
+  agent: Pick<AgentConfig, 'memoryAutoUpdate' | 'memoryEvolution'> = {},
+): { memoryAutoUpdate: MemoryAutoUpdateConfig; memoryEvolution: MemoryEvolutionConfig } {
+  return {
+    memoryAutoUpdate: { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, ...agent.memoryAutoUpdate },
+    memoryEvolution: { ...DEFAULT_MEMORY_EVOLUTION_CONFIG, ...agent.memoryEvolution },
+  };
+}
+
 export interface ProactiveAgentConfigSource {
   enabled: boolean;
   primaryImAutoBindState?: AgentConfig['primaryImAutoBindState'];

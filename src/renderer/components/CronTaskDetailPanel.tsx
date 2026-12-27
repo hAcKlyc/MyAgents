@@ -44,7 +44,7 @@ import type { NotificationConfig } from '@/../shared/types/task';
 import TaskRunHistory from './scheduled-tasks/TaskRunHistory';
 import ScheduleTypeTabs from './scheduled-tasks/ScheduleTypeTabs';
 import * as cronClient from '@/api/cronTaskClient';
-import { getSessionDetails, type SessionMetadata } from '@/api/sessionClient';
+import { getSessions, type SessionMetadata } from '@/api/sessionClient';
 import { patchAgentConfig } from '@/config/services/agentConfigService';
 import { useDeliveryChannels } from '@/hooks/useDeliveryChannels';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -118,17 +118,22 @@ export default function CronTaskDetailPanel({ aboveSettings = false, task, botIn
     const [isResuming, setIsResuming] = useState(false);
     const [isStopping, setIsStopping] = useState(false);
     const [isSyncing, setIsSyncing] = useState(false);
-    const [sessionMeta, setSessionMeta] = useState<SessionMetadata | null>(null);
-
-    // Load session metadata to detect snapshot lock (single_session mode only)
+    const [snapshot, setSnapshot] = useState<{ taskId: string; session: SessionMetadata } | null>(null);
     const internalSessionId = task.internalSessionId || task.sessionId;
+    const sessionMeta = snapshot?.taskId === task.id && snapshot.session.id === internalSessionId
+        ? snapshot.session : null;
     useEffect(() => {
-        if (!internalSessionId || task.runMode !== 'single_session') return;
-        void (async () => {
-            const data = await getSessionDetails(internalSessionId);
-            if (isMountedRef.current) setSessionMeta(data);
-        })();
-    }, [internalSessionId, task.runMode]);
+        setSnapshot(null);
+        setShowSyncConfirm(false);
+        if (!internalSessionId || task.runMode !== 'single_session' || isManagedTask) return;
+        let current = true;
+        void getSessions(task.workspacePath, [internalSessionId]).then(rows => {
+            const session = rows.find(row => row.id === internalSessionId &&
+                (row.projectId === undefined ? workspacePathsEqual(row.agentDir, task.workspacePath) : row.projectId === project?.id));
+            if (current && session) setSnapshot({ taskId: task.id, session });
+        }).catch(() => { /* No verified snapshot, keep sync disabled. */ });
+        return () => { current = false; };
+    }, [internalSessionId, task.id, task.runMode, task.workspacePath, project?.id, isManagedTask]);
 
     const canSyncToAgent = !isManagedTask
         && task.runMode === 'single_session'
@@ -213,7 +218,7 @@ export default function CronTaskDetailPanel({ aboveSettings = false, task, botIn
     // current provider registry + API keys, so a stale-rotated key in the snapshot doesn't
     // overwrite the agent's fresh credentials.
     const handleSyncToAgent = useCallback(async () => {
-        if (!sessionMeta || !project?.agentId) return;
+        if (!canSyncToAgent || !sessionMeta || !project?.agentId) return;
         setIsSyncing(true);
         try {
             await patchAgentConfig(
@@ -229,7 +234,7 @@ export default function CronTaskDetailPanel({ aboveSettings = false, task, botIn
         } finally {
             if (isMountedRef.current) setIsSyncing(false);
         }
-    }, [agent, sessionMeta, project?.agentId, toast, t]);
+    }, [agent, canSyncToAgent, sessionMeta, project?.agentId, toast, t]);
 
     const resumeBlockReason = formatCronResumeBlockReason(task, t);
     const displayName = task.name || task.prompt.slice(0, 40) + (task.prompt.length > 40 ? '...' : '');
@@ -250,7 +255,7 @@ export default function CronTaskDetailPanel({ aboveSettings = false, task, botIn
         <>
             {showDeleteConfirm && <ConfirmDialog title={t('cron.detail.deleteTitle')} message={t('cron.detail.deleteMessage', { name: displayName })} confirmText={t('cron.detail.deleteConfirm')} cancelText={t('cron.detail.cancelConfirm')} confirmVariant="danger" loading={isDeleting} onConfirm={handleDelete} onCancel={() => setShowDeleteConfirm(false)} />}
             {showStopConfirm && <ConfirmDialog title={t('cron.detail.stopTitle')} message={t('cron.detail.stopMessage', { name: displayName })} confirmText={t('cron.detail.stopConfirm')} cancelText={t('cron.detail.cancelConfirm')} confirmVariant="danger" loading={isStopping} onConfirm={handleStop} onCancel={() => setShowStopConfirm(false)} />}
-            {showSyncConfirm && <ConfirmDialog title={t('cron.detail.syncTitle')} message={t('cron.detail.syncMessage')} confirmText={t('cron.detail.syncConfirm')} cancelText={t('cron.detail.cancelConfirm')} loading={isSyncing} onConfirm={handleSyncToAgent} onCancel={() => setShowSyncConfirm(false)} />}
+            {showSyncConfirm && canSyncToAgent && <ConfirmDialog title={t('cron.detail.syncTitle')} message={t('cron.detail.syncMessage')} confirmText={t('cron.detail.syncConfirm')} cancelText={t('cron.detail.cancelConfirm')} loading={isSyncing} onConfirm={handleSyncToAgent} onCancel={() => setShowSyncConfirm(false)} />}
 
             <OverlayBackdrop portal={aboveSettings} onClose={onClose} className={aboveSettings ? 'z-[210]' : 'z-50'} style={{ animation: 'overlayFadeIn 200ms ease-out' }}>
                 <div className="flex h-[80vh] w-full max-w-lg flex-col rounded-2xl bg-[var(--paper-elevated)] shadow-lg"

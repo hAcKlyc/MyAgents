@@ -1,8 +1,9 @@
+import { createTestIndex } from '../src/test/session-index-fixture.mjs';
 // Synthetic, opt-in workload. Run: node --import tsx/esm scripts/benchmark-session-transcript.mjs
 // --keep-fixtures retains only the generated temp directory for the Rust benchmark.
 // --live-only isolates streaming memory from the 100 MiB cold-read workload;
 // run with --expose-gc to report a collected baseline and retained heap.
-import { mkdtemp, stat, rm, mkdir, writeFile, open } from "node:fs/promises";
+import { mkdtemp, stat, rm, mkdir, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance, monitorEventLoopDelay } from "node:perf_hooks";
@@ -20,14 +21,15 @@ const root = await mkdtemp(join(tmpdir(), "myagents-v2-perf-"));
 if (process.argv.includes("--index-fixtures")) {
   const content = "history recovery partial output tool result user question response ".repeat(17000).slice(0, 1024 * 1024);
   for (const mib of [10, 100]) for (const version of [1, 2]) {
-    const data = join(root, `v${version}-${mib}`);
+    const home = join(root, `v${version}-${mib}`);
+    const data = join(home, ".myagents");
     await mkdir(join(data, "sessions"), { recursive: true });
     await mkdir(join(data, "sessions-v2"));
-    await writeFile(join(data, "sessions.json"), JSON.stringify([{
+    createTestIndex(home, [{
       id: "bench", agentDir: "/synthetic", title: "fixture",
       createdAt: "2026-09-12T00:00:00Z", lastActiveAt: "2026-09-12T00:00:00Z",
       ...(version === 2 ? { transcriptFormat: 2 } : {}),
-    }]));
+    }]);
     const messages = Array.from({ length: mib }, (_, i) => ({
       id: String(i), role: "assistant", content, timestamp: "2026-09-12T00:00:00Z",
     }));

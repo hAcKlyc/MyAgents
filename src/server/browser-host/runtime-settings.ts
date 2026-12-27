@@ -34,16 +34,11 @@ function assertArtifactRoot(
   const safeSession = productSessionId
     .replace(/[^a-zA-Z0-9_-]/g, "_")
     .slice(0, 96);
-  const output = canonicalizeExistingPrefix(
-    resolve(
-      workspace,
-      ".myagents",
-      "browser-artifacts",
-      safeSession || "session",
-    ),
-  );
+  const intended = resolve(workspace, ".myagents", "browser-artifacts", safeSession || "session");
+  const output = canonicalizeExistingPrefix(intended);
   const relativeOutput = relative(workspace, output);
   if (
+    output !== intended ||
     relativeOutput === ".." ||
     relativeOutput.startsWith(
       `..${process.platform === "win32" ? "\\" : "/"}`,
@@ -56,21 +51,22 @@ function assertArtifactRoot(
 }
 
 /**
- * The MyAgents Browser has one deliberately small product contract in 0.4.10:
- * headed managed Chromium, isolated Contexts and product-owned identity.
+ * The managed browser has one mode per Worker, isolated Contexts and a
+ * single product-owned identity store.
  * Standard Playwright argv belongs to the separate `playwright` preset and is
  * never compiled here.
  */
 export function compileBrowserRuntimeSettings(
   productSessionId: string,
   workspacePath: string,
+  headless = false,
 ): CompiledBrowserRuntimeSettings {
   const launchOptions: LaunchOptions = {
-    headless: false,
-    // Global Sidecar drains tools and checkpoints live Contexts before closing
-    // Chromium. Playwright's parallel signal handlers would preempt that owner.
+    headless,
+    // The owner drains tools and checkpoints before Chromium exits.
     handleSIGINT: false,
     handleSIGTERM: false,
+    handleSIGHUP: false,
   };
   const contextOptions: BrowserContextOptions = {};
   const connectionConfig: PlaywrightConnectionConfig = {

@@ -173,8 +173,9 @@ export async function withAgentConfigIntentLock<T>(fn: () => Promise<T>): Promis
  * the destination on both POSIX (rename syscall) and Windows (MOVEFILE_REPLACE_EXISTING).
  * This eliminates the window where concurrent readers would see "file not found".
  */
-export async function safeWriteJson(filePath: string, data: unknown): Promise<void> {
-    const tmpPath = filePath + '.tmp';
+export async function safeWriteJson(filePath: string, data: unknown, recovering = false): Promise<void> {
+    // A failed recovery must leave both candidates intact, including a lone .tmp.
+    const tmpPath = filePath + (recovering ? '.recover.tmp' : '.tmp');
     const bakPath = filePath + '.bak';
     const content = JSON.stringify(data, null, 2);
 
@@ -184,7 +185,7 @@ export async function safeWriteJson(filePath: string, data: unknown): Promise<vo
 
     // 2. Backup current file → .bak (best-effort, copy preserves main)
     try {
-        if (await exists(filePath)) {
+        if (!recovering && await exists(filePath)) {
             // Tauri fs copyFile uses std::fs::copy, which overwrites an existing
             // destination. Removing first adds an ENOENT race and a backup gap.
             await copyFile(filePath, bakPath);
@@ -210,30 +211,55 @@ export async function safeLoadJson<T>(
     filePath: string,
     validate?: (data: unknown) => data is T,
 ): Promise<T | null> {
-    const candidates = [
-        { path: filePath, label: 'main' },
-        { path: filePath + '.bak', label: 'bak' },
-        { path: filePath + '.tmp', label: 'tmp' },
-    ];
+    return (await readJsonSource(filePath, validate, 'read')).value;
+}
 
-    for (const { path, label } of candidates) {
-        if (!(await exists(path))) continue;
+/** Call under the file's existing lock. Only genuine absence allows initialization. */
+export async function loadJsonForUpdate<T>(name: string, validate: (data: unknown) => data is T) {
+    await ensureConfigDir();
+    const path = await join(await getConfigDir(), name);
+    const { value, recovered } = await readJsonSource(path, validate, 'update');
+    return { value, save: (next: T) => safeWriteJson(path, next, recovered) };
+}
+
+async function readJsonSource<T>(
+    filePath: string,
+    validate: ((data: unknown) => data is T) | undefined,
+    mode: 'read' | 'update',
+) {
+    let found = false;
+    for (const suffix of ['', '.bak', '.tmp']) {
+        const path = filePath + suffix;
+        // Path::exists also returns false for metadata errors. The read itself
+        // must establish absence before we fall back to an older copy.
+        let content: string;
         try {
-            const content = await readTextFile(path);
-            const parsed = JSON.parse(stripBom(content));
-            if (validate && !validate(parsed)) {
-                console.error(`[configStore] ${label} file has invalid structure, skipping`);
-                continue;
-            }
-            if (label !== 'main') {
-                console.warn(`[configStore] Recovered data from .${label} file (next write will restore main)`);
-            }
-            return parsed as T;
-        } catch (err) {
-            console.error(`[configStore] ${label} file corrupted or unreadable:`, err);
+            content = await readTextFile(path);
+            found = true;
+        } catch (error) {
+            const code = fileErrorCode(error);
+            if (code === 'ENOENT' || code === '2' || (code === '3' && isWindowsPlatform())) continue;
+            // An older backup can keep a view usable, but is unsafe for a mutation.
+            if (mode === 'update') throw error;
+            console.warn('[configStore] Cannot read', path, error);
+            continue;
         }
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(stripBom(content));
+        } catch {
+            console.warn('[configStore] Invalid JSON in', path);
+            continue;
+        }
+        if (validate && !validate(parsed)) {
+            console.warn('[configStore] Invalid structure in', path);
+            continue;
+        }
+        if (suffix) console.warn('[configStore] Recovered data from', path);
+        return { value: parsed as T, recovered: !!suffix };
     }
-    return null;
+    if (found && mode === 'update') throw new Error(`No valid copy of ${filePath}`);
+    return { value: null, recovered: false };
 }
 
 // ============= Config Directory =============
@@ -272,14 +298,16 @@ export async function withFileLock<T>(filePath: string, fn: () => Promise<T>): P
     }
 }
 
-function isLockDirectoryExistsError(error: unknown): boolean {
-    if (error && typeof error === 'object' && 'code' in error) return error.code === 'EEXIST';
-    // plugin-fs serializes std::io::Error after the path and localized OS text.
-    // Only the trailing OS code identifies mkdir's failure across locales.
+function fileErrorCode(error: unknown): string | undefined {
+    if (error && typeof error === 'object' && 'code' in error) return String(error.code);
+    // plugin-fs appends the OS code after the path and localized error text.
     const message = error instanceof Error ? error.message : error;
-    if (typeof message !== 'string') return false;
-    const code = /\(os error (\d+)\)$/.exec(message)?.[1];
-    return isWindowsPlatform() ? code === '183' || code === '80' : code === '17';
+    return typeof message === 'string' ? /\(os error (\d+)\)$/.exec(message)?.[1] : undefined;
+}
+
+function isLockDirectoryExistsError(error: unknown): boolean {
+    const code = fileErrorCode(error);
+    return code === 'EEXIST' || (isWindowsPlatform() ? code === '183' || code === '80' : code === '17');
 }
 
 async function acquireFileLock(lockDir: string): Promise<string> {

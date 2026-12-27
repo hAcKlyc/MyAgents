@@ -12,7 +12,8 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
 
-import { MCP_PREWARM_GRACE_MS, awaitMcpPrewarm } from '../session-core/mcp-prewarm-policy';
+import { MCP_PREWARM_GRACE_MS } from '../session-core/mcp-prewarm-policy';
+import { awaitMcpPrewarm } from '../builtin-session/mcp-prewarm';
 import { PROVIDERS } from './fixtures/test-env';
 import { buildTestEnv, resolveClaudeCodeCli } from './setup';
 

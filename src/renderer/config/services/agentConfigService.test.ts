@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
 import type { AppConfig, Project, WorkspaceTemplate } from '../types';
-import { DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID, PRESET_TEMPLATES } from '../types';
+import {
+  DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID,
+  PRESET_TEMPLATES,
+  TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+} from '../types';
 import {
   applyOpenClawPluginConfigMutation,
   buildAgentForProject,
@@ -40,6 +44,21 @@ function project(overrides: Partial<Project> = {}): Project {
 }
 
 describe('agentConfigService template Agent defaults', () => {
+  it('creates a team from a local folder with independent memory and no personal binding', () => {
+    const agent = buildAgentForProject(project({ purpose: 'team-ai' }));
+    expect(agent).toMatchObject({
+      enabled: false, heartbeat: { enabled: true }, channels: [],
+      memoryAutoUpdate: { enabled: true, intervalHours: 24, queryThreshold: 3, updateWindowStart: '21:00', updateWindowEnd: '09:00' },
+      memoryEvolution: { enabled: true },
+    });
+    expect(agent.primaryImAutoBindState).toBeUndefined();
+    agent.memoryAutoUpdate!.enabled = false;
+    agent.memoryEvolution!.enabled = false;
+    const next = buildAgentForProject(project({ purpose: 'team-ai' }));
+    expect(next.memoryAutoUpdate!.enabled).toBe(true);
+    expect(next.memoryEvolution!.enabled).toBe(true);
+  });
+
   it('builds ordinary projects as disabled basic Agents', () => {
     const agent = buildAgentForProject(project({
       enabledPluginIds: ['plugin-one'],
@@ -163,6 +182,41 @@ describe('agentConfigService template Agent defaults', () => {
       end: '21:00',
       timezone: 'Asia/Shanghai',
     });
+  });
+
+  it('creates a Timo team without enabling the personal assistant or arming its primary IM auto-bind', () => {
+    const cfg: AppConfig = {
+      defaultPermissionMode: 'auto',
+      themeId: 'myagents-default',
+      appearanceMode: 'system',
+      minimizeToTray: true,
+      showDevTools: false,
+      autoStart: false,
+      osNotifications: true,
+      notificationSound: true,
+      agents: [],
+    };
+    const timoPreset = PRESET_TEMPLATES.find((t) => t.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID)!;
+    const projects = [project({
+      purpose: 'team-ai',
+      templateId: TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+      templateSource: 'builtin',
+      displayName: 'Timo',
+    })];
+
+    const result = ensureAllProjectsHaveAgent(cfg, projects, cfg.defaultPermissionMode);
+
+    expect(result.changed).toBe(true);
+    expect(cfg.agents).toHaveLength(1);
+    expect(cfg.agents![0]).toMatchObject({
+      name: 'Timo',
+      enabled: false,
+      heartbeat: timoPreset.agentDefaults!.heartbeat,
+      memoryAutoUpdate: timoPreset.agentDefaults!.memoryAutoUpdate,
+      memoryEvolution: timoPreset.agentDefaults!.memoryEvolution,
+      channels: [],
+    });
+    expect(cfg.agents![0].primaryImAutoBindState).toBeUndefined();
   });
 
   it('preserves an existing linked Agent while normalizing the required identity mirror', () => {

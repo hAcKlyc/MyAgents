@@ -178,6 +178,7 @@ export async function handleInboxDrain(
     try {
       const handoff = msg.sessionEvent?.type === 'send.request' ? msg.sessionEvent.channelHandoff : undefined;
       if (handoff && (msg.replyBack || msg.networkReturn || msg.fromSessionId !== msg.sessionEvent?.sourceSessionId
+          || (handoff.teamPrimarySource !== undefined && handoff.teamPrimarySource !== msg.fromSessionId)
         || msg.toSessionId !== msg.sessionEvent?.targetSessionId || msg.messageId !== msg.sessionEvent?.eventId
         || msg.sourceKind !== 'internal-session' || msg.kind !== 'request')) {
         throw new Error('Invalid Channel handoff transport identity');

@@ -116,7 +116,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
   - `config list [prefix]` 展示规范键、类型与 `settable`；`config get` 对凭据字典及旧 `providerEnvJson` / `mcpServersJson` 全部脱敏为 `****`；`config set` / `unset`（含 `--dry-run`）仅操作登记的简单偏好键，受保护与专用字段由对应命令修改。
   - `model add` 参数校验与帮助统一由 `src/shared/modelAddOptions.ts` 生成（不含 `--type` / `--api-key`，凭据走 `model set-key`）；`model list` 在 JSON 与文本模式均输出 `primaryModel` 与完整 `models`。
   - `mcp add` 为只建不改操作（已存在 ID 直接失败，防止漏传字段覆盖旧配置）；`mcp enable/disable --scope project|both` 经 Agent 配置锁写入并同步 Project。`reload` 与 MCP 变更通过 `SessionEngine.updateMcpServers` / `updateAgents` 生效，禁止 Admin API 直接调内置 SDK 配置接口（否则会在 DSH Sidecar 内误启 SDK）。
-  - `agent list` / `status.agents` 共享持久化 Agent/workspace 注册表（隐藏/归档过滤，长远程 selector 独立分行输出，远端不提供的开关/渠道数标 `unknown`）；`agent set` 仅接受规范字段并支持单字段位置参数或多 flag 原子提交，在 `agent-config-intent.lock` 内校验最终配置态并同步 Agent、Project 与渠道；`agent show` 展示未来 Session 默认值（`system-cli` 显示 `providerId: null`）；`agent create` 支持受管新建与已有目录注册（默认 `enabled=false`，Project-first 提交）；`agent remove <id> --confirm` 先停渠道与主动任务再解除声明并保留历史文件；`skill list` 在 DSH 会话下附加 `runtimeAvailability`（`--verbose` 展开正常项），`skill sync` 默认仅预览、`--apply` 导入为禁用；`status` 从当前 `SessionEngine` 快照读 MCP 状态（缺观测显示 `unknown`）。
+  - `agent list` / `status.agents` 共享持久化 Agent/workspace 注册表（隐藏/归档过滤，长远程 selector 独立分行输出，远端不提供的开关/渠道数标 `unknown`）；`agent set` 仅接受规范字段并支持单字段位置参数或多 flag 原子提交，在 `agent-config-intent.lock` 内校验最终配置态并同步 Agent、Project 与渠道；`agent show` 展示未来 Session 默认值（`system-cli` 显示 `providerId: null`）；`agent create` 支持受管新建与已有目录注册（个人助理默认关闭，先写 Project。内置 `--template timo` 创建 Team AI，独立启用团队心跳和记忆，并显示面板入口）；`agent remove <id> --confirm` 先停渠道与主动任务再解除声明并保留历史文件；`skill list` 在 DSH 会话下附加 `runtimeAvailability`（`--verbose` 展开正常项），`skill sync` 默认仅预览、`--apply` 导入为禁用；`status` 从当前 `SessionEngine` 快照读 MCP 状态（缺观测显示 `unknown`）。
 
 ## Admin API 路由与写入模式
 
@@ -147,7 +147,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 ### 写盘广播与 Rust Management API 转发
 
 - **配置写盘与全局通知**：配置修改先经 `atomicModifyConfig()` 锁内重读并落盘 `config.json`（Provider 文件单独持 `${providerPath}.lock` 原子替换；新增先写定义文件再重建 `availableProvidersJson` 视图，删除先清 config 再删文件，视图由 `src/shared/availableProvidersProjection.ts` 统一生成），随后推送当前 Sidecar SSE 并调用 Rust `/api/app/config-changed` 广播无载荷应用级失效事件，驱动所有 WebView 与 AgentNet actor 重读磁盘（禁止将密钥放进事件载荷）。
-- **薄转发层**：Task、Record、Cron 兼容、AnyDoc、Speech、OpenClaw Plugin 与 Space 等底层由 Rust 管理的接口，Admin handler 仅做参数规范化并通过 `wrapMgmtResponse()` / `mgmtError()` 透传结构化 `code`、`error` 与 `recoveryHint`（须同步在 `sidecar-composition.ts` 登记路由，避免误报 404）。
+- **管理接口转发**：Record、Cron 兼容、AnyDoc、Speech、OpenClaw Plugin 与 Space 等底层由 Rust 管理的接口，Admin handler 仅做参数规范化并通过 `wrapMgmtResponse()` / `mgmtError()` 透传结构化 `code`、`error` 与 `recoveryHint`（须同步在 `sidecar-composition.ts` 登记路由，避免误报 404）。
 
 ## Runtime 自诊断与 Task 创建前置校验
 
@@ -160,7 +160,7 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
 
 ### Task 创建前置校验（`validateTaskOverrides`）
 
-普通 Task 创建（`task create-direct`）与兼容 `cron add/update` 在转发 Rust 落盘前，均在 Node `src/server/admin-api.ts::validateTaskOverrides()` 中对 `{ runtime, runtimeSource, providerId, model, permissionMode }` 做联合预检（支持返回带 `recoveryCommand` 的结构化错误）：
+Node `src/server/admin-api.ts::validateTaskOverrides()` 在落盘前联合校验新会话的 Runtime、来源、供应商、模型和权限覆盖。`task wake` 或 `task create` 绑定已有会话时不接受模型、运行环境或 MCP 覆盖，权限按[绑定会话规则](task_provider_routing.md)单独校验。修改路由时 `validateTaskEdit` 结合原有配置检查变更。
 
 1. **字段与组合约束**：`--providerId` 必须同时提供 `--model`（防止跨路由把某 Provider 错配到继承模型），且不得与自管 Provider 的外部 Runtime（`claude-code`、`codex`、`antigravity`）混用；`runtimeConfig.source` 仅接受 `integrated`（要求 `dsh`）、`managed-provider`（要求 `codex`）与 `system-cli`。
 2. **生效 Runtime 解析与自动推导**：
@@ -169,19 +169,33 @@ CLI 在 `src/cli/myagents.ts::callApi()` 中统一向 `127.0.0.1` 的 `/api/admi
    - 仅传 `--model` / `--permissionMode` / `runtimeConfig.source` 时，从 `--workspacePath` / `--workspaceId` 反查 Agent 默认 Runtime，查不到直接拒绝。
 3. **安装、权限与模型校验**：非 `builtin` Runtime 先校验本机已安装；`permissionMode` 按 `getRuntimePermissionModes(effectiveRuntime)` 全量校验（覆盖 `builtin`、DSH 与外部 Runtime）；`dsh + providerId` 校验 `isDshModelSelectable(provider, model)`；其他非 `builtin` Runtime 调用 `queryRuntimeModels()` 校验模型列表（空列表视为动态或探测暂不可用，放行由执行期报错）。
 
-长正文使用 `--taskMdFile`（硬上限 1 MB，读提交瞬间内容）；cron/interval 标志自动推导 `recurring`，`dispatchAt` 推导 `scheduled`，显式冲突模式直接报错。
+新命令用 `--prompt-file` 读取长正文。兼容 `create-direct` 使用 `--taskMdFile`（硬上限 1 MB，读提交瞬间内容）；cron/interval 标志自动推导 `recurring`，`dispatchAt` 推导 `scheduled`，显式冲突模式直接报错。
+
+### Task 计划入口
+
+个人助理主对话中，宿主核验了当前绑定的私聊直发指令与桌面指令按同一 `personal` 范围管理任务，新建任务也保存为 `personal`。独立私聊与群聊各自使用 `peer` 范围。Team AI 主对话及其委派工作使用宿主核验的 `team` 范围。状态与观察在读取标签和最新结果前也要检查范围。混合历史保持不可读，绑定仍匹配的固定任务可在原聊天执行。跨会话委派和创建幂等键保留原绑定来源，解绑后无法继续以该绑定调用。进入主对话的委派和父任务仍受原来源限制。已有任务不改写归属。按键查询和重复创建均按当前权限复核原任务范围，查询不可见的键与查询不存在的键返回相同结果。
+
+会话内的普通 Task 和兼容 Cron 操作按当前聊天与委派来源校验。来源无法确认时拒绝创建。受限来源只能查看和管理范围相同的任务，停止与恢复共用此检查。拒绝时返回 `TASK_SCOPE_DENIED` 和桌面任务中心提示，不透露任务是否存在或正在运行。旧任务缺少范围或记录为 `deny` 时不自动改写归属，可在桌面任务中心管理。通过授权后，已启用或验证中的普通字段编辑返回 `update_rejected_running`。等待中计划的时间与预算调整沿用原有规则。
+
+应用内 `task wake` 只接受定时单次，固定当前会话并启用。`task create` 默认保存为待办，每次执行新建会话。`--enable` 同时启用，`--dry-run` 仅预览，不占用创建键。新 `--every` 默认等满一个间隔，`--first now` 或 `--first-at` 可指定首次机会。旧 `create-direct --intervalMinutes` 未指定首轮时尽快执行。
+
+`src/server/index.ts` 核实会话、来源权限和目标可见性。外部调用没有当前会话，创建、列表、按键查询须指定工作区。`task-plan.ts` 按工作区和调用身份隔离 `--idempotency-key`，用解析后的正文、目标、相对时长等计算请求摘要。相同请求重试返回原任务，不顺延时间、不重新启用。不同请求复用同键会冲突。启用失败也可能已经保存，先按返回 ID 或原键 `task get` 核实。
+
+`task enable` 启用或恢复原计划。`check-now` 提交真实检查，`run-now` 绕过检测。回执区分计划、当前执行和下一次检查或 AI 执行。`reschedule` 与 `exit` 只能用本轮提醒提供的命令，`pending_settlement` 表示已申请。状态、次数和生效条件见[任务调度与结算](task_center.md#23-scheduled-tick-与-run-now)。
+
+**验证命令与示例**。从仓库根目录执行 `npm run build:server` 和 `npm run build:cli`，再运行 `cargo test --locked --manifest-path src-tauri/Cargo.toml --lib task_cli_smoke -- --ignored --nocapture`。[集成脚本](../../scripts/task-automation-smoke.mjs) 在临时用户目录中使用构建后的 CLI、Session Sidecar 和 Rust Task 路由，覆盖内置 Skill 创建示例、按键重试、启停和计划编辑。测试提供模拟的桌面身份，不调用模型，不验证到点后的 AI 执行与通知送达。
 
 ## 业务域 CLI 接入边界
 
 本节仅记录跨命令路由与 CLI 自身接入边界，各业务域完整架构请参阅对应专题文档：
 
 - **Session 协作、工作 Agent 与 AgentNet**：`session list/search/get/state/start/send/watch/watches/unwatch` 与 `session workers` 由 CLI 解析参数并交给当前 Sidecar 与 Rust Management API（`start` 支持本地一次性执行配置覆盖并受 `sessionPermissionCeiling.ts` 4-tier 天花板校验，与 `--worker` 互斥；`send` 支持 `-p` / `--prompt-file` / stdin 1 MiB；内部调用默认回投结果，外部调用强制单向；`session get` 有活跃 Sidecar 时委托其 `/api/internal/session/text-page`）。跨设备调用经 `src/shared/agentNetworkRouting.ts` 路由，详见 [`session_architecture.md`](session_architecture.md) 与 [`agent_network.md`](agent_network.md)。
-- **Goal Mode 与 Task / Cron 兼容**：`myagents goal`（`get/create/update`）仅操作当前 Session，`--objective-file` / `--reason-file` 支持读取工作区外普通文件（上限 1 MB、无 NUL、防符号链接），`aiCanExit=false` 由服务端强制拦截。`myagents task` 是定时与条件触发的规范入口（含 `trigger validate/test`、`check-now`、`run-now`、`start/stop/runs/comments/comment`，已删除 Task 保留只读查询）；`myagents cron` 仅为应用内旧脚本保留兼容转发至同一 `TaskStore`（不向外部公开，拒绝 `loop`）。内部 CLI 依据 `MYAGENTS_SESSION_ID` 标记 `agent/cli` 或 `user/cli`，外部 token 调用统一由宿主盖章为 `user/cli`。详见 [`task_center.md`](task_center.md)。
+- **Goal Mode 与 Task / Cron 兼容**：`myagents goal`（`get/create/update`）仅操作当前 Session，`--objective-file` / `--reason-file` 支持读取工作区外普通文件（上限 1 MB、无 NUL、防符号链接），`aiCanExit=false` 由服务端强制拦截。`myagents task` 是定时与条件触发的规范入口（已删除 Task 保留只读查询）；`myagents cron` 仅为应用内旧脚本保留兼容转发至同一 `TaskStore`（不向外部公开，拒绝 `loop`）。内部 CLI 依据 `MYAGENTS_SESSION_ID` 标记 `agent/cli` 或 `user/cli`，外部 token 调用统一由宿主盖章为 `user/cli`。详见 [`task_center.md`](task_center.md)。
 
 <a id="task-通知"></a>
 ### Task 通知
 
-Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用方自报的 `notificationContext`，仅从当前内部 `SessionEngine` 活跃轮次提取 Channel 快照或父 Task 执行身份，再由 Rust 校验 Sidecar 代次、作用域与执行记录（外部 CLI 与无活动上下文的 Global Sidecar 不可借用其他 Session 来源）。`--notificationPrimarySession true|false` 独立控制 Agent 助理工作区的主对话通知，与 IM 通知分别配置；`task notification` 仅管理投递记录，重试不重跑业务。策略与状态机见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)。
+Task 通知的来源上下文完全由宿主决定：Node Admin API 丢弃调用方自报的 `notificationContext`，仅从当前内部 `SessionEngine` 活跃轮次提取 Channel 快照或父 Task 执行身份，再由 Rust 校验 Sidecar 代次、作用域与执行记录（外部 CLI 与无活动上下文的 Global Sidecar 不可借用其他 Session 来源）。`--notificationPrimarySession true|false` 独立控制 Agent 助理或 Team AI 的主对话通知，与 IM 通知分别配置；`task notification` 仅管理投递记录，重试不重跑业务。策略与状态机见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)。
 
 - **Record 与官方内置工具（AnyDoc / Speech / Vision）**：
   - `myagents record`（`list/get/create/delete`）为统一入口，`get` 返回含正文的完整记录，`delete` 先取消关联转写再经 Rust `RecordStore` 删除；`myagents thought` 仅作历史兼容保留。

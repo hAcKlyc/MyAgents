@@ -1,0 +1,341 @@
+/* Settings only. Both widths share the start of the 832px content column. */
+.settings-page {
+  --settings-gutter: 32px;
+  --settings-inset: 20px;
+  container: settings-page / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+  max-width: 768px;
+  margin-inline-start: max(0px, (100% - 896px) / 2);
+  padding: 28px var(--settings-gutter) 52px;
+}
+
+.settings-page-wide {
+  max-width: 896px;
+}
+
+.settings-page-title,
+.settings-group-title {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.settings-page-title {
+  font-size: 1.25rem;
+  line-height: 32px;
+}
+
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-group-title {
+  font-size: 1rem;
+  line-height: 24px;
+}
+
+.settings-surface {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--theme-radius-lg);
+  background: var(--paper-elevated);
+}
+
+.settings-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  min-height: 52px;
+  padding: 10px var(--settings-inset);
+}
+
+.settings-row:has(> .settings-copy > .settings-hint) {
+  min-height: 68px;
+  padding-block: 12px;
+}
+
+.settings-row + .settings-row::before {
+  position: absolute;
+  content: '';
+  inset: 0 var(--settings-inset) auto;
+  height: 1px;
+  background: var(--line);
+  pointer-events: none;
+}
+
+.settings-copy {
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-label {
+  color: var(--ink);
+  font-size: .875rem;
+  font-weight: 500;
+  line-height: 1.5;
+}
+
+.settings-hint {
+  margin-top: 2px;
+  color: var(--ink-muted);
+  font-size: .75rem;
+  line-height: 1.55;
+}
+
+.settings-control {
+  max-width: 50%;
+  min-width: 0;
+}
+
+/* Normalize panel triggers only. The selectors own their popup layout. */
+.settings-control > button[aria-expanded] {
+  padding-block: 6px;
+}
+
+.settings-control > button[aria-expanded]:not(:hover) {
+  background-color: var(--paper);
+}
+
+.settings-toggle {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 22px;
+  border-radius: var(--theme-radius-full);
+  background: var(--toggle-off-bg);
+  cursor: pointer;
+  transition: background-color var(--duration-fast);
+}
+
+.settings-toggle > span {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: var(--toggle-thumb);
+  box-shadow: var(--theme-shadow-xs);
+  transition: transform var(--duration-fast);
+}
+
+.settings-toggle:is([aria-pressed="true"],[aria-checked="true"]) {
+  background: var(--accent);
+}
+
+.settings-toggle:is([aria-pressed="true"],[aria-checked="true"]) > span {
+  transform: translateX(14px);
+}
+
+.settings-segment {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 2px;
+  padding: 3px;
+  border-radius: var(--theme-radius-md);
+  background: var(--paper-inset);
+}
+
+.settings-segment > button {
+  flex: 1 0 auto;
+  padding: 3px 12px;
+  min-height: 26px;
+  border-radius: calc(var(--theme-radius-md) - 3px);
+  color: var(--ink-muted);
+  font-size: .875rem;
+  line-height: 20px;
+  transition: color var(--duration-fast), background-color var(--duration-fast);
+}
+
+.settings-segment > button[aria-pressed="true"] {
+  color: var(--ink);
+  background: var(--paper-elevated);
+  box-shadow: var(--theme-shadow-xs);
+  font-weight: 500;
+}
+
+.settings-segment > button:enabled:hover {
+  color: var(--ink);
+}
+
+.settings-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--theme-radius-md);
+  color: var(--ink);
+  background: var(--paper-elevated);
+  font-size: .875rem;
+  font-weight: 500;
+}
+
+.settings-action:not(:disabled):hover {
+  background: var(--hover-bg);
+  border-color: var(--line-strong);
+}
+
+.settings-toggle:disabled,
+.settings-action:disabled,
+.settings-segment > button:disabled {
+  opacity: .5;
+  cursor: not-allowed;
+}
+
+.settings-toggle:focus-visible,
+.settings-action:focus-visible,
+.settings-segment > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.settings-inline-feedback {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+
+.settings-inline-feedback > :is(span, button) {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.settings-inline-feedback > button {
+  color: var(--accent);
+  border-radius: var(--theme-radius-sm);
+}
+
+.settings-inline-feedback > button:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.settings-inline-feedback > button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.settings-shortcut {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.settings-shortcut kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 26px;
+  padding-inline: 6px;
+  border-radius: var(--theme-radius-sm);
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-secondary);
+  font: 500 .875rem/24px var(--font-body);
+}
+
+.settings-proxy-fields {
+  display: grid;
+  grid-template-columns: minmax(116px, 1fr) 2.5fr 1fr;
+  gap: 12px;
+}
+
+.settings-proxy-fields label {
+  display: block;
+  margin-bottom: 6px;
+  font-size: .875rem;
+  color: var(--ink-secondary);
+}
+
+/* The panorama pairs a daylight scene above its night-time counterpart.
+   Crop the outer sky and lake, keeping the plane clear of the wordmark. */
+.settings-about-cover {
+  display: flex;
+  align-items: center;
+  min-height: clamp(116px, 25cqi, 176px);
+  padding: 0 28px 10px;
+  background: url('../../assets/settings/about-flight.webp') left 8% / max(100%, 440px) auto no-repeat;
+}
+
+html[data-color-scheme='dark'] .settings-about-cover {
+  background-position: left 87%;
+}
+
+.settings-sidebar:is([data-layout="narrow"],[data-layout="compact"]) + div .settings-page {
+  --settings-gutter: 20px;
+  padding-top: 16px;
+}
+
+@container settings-page (max-width: 540px) {
+  .settings-about-cover {
+    padding: 0 20px 20px;
+    background-position: left 3%;
+  }
+
+  .settings-row {
+    --settings-inset: 14px;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .settings-row > .settings-copy {
+    flex-basis: 144px;
+  }
+
+  .settings-control {
+    max-width: 100%;
+  }
+
+  .settings-segment > button {
+    padding-inline: 8px;
+  }
+
+  .settings-proxy-fields {
+    grid-template-columns: 1fr 100px;
+  }
+
+  .settings-proxy-fields > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+/* Keep integrated runtime names legible before switching to stacked controls. */
+.settings-page[data-section="general"] .settings-control {
+  max-width: 100%;
+}
+
+.settings-page[data-section="general"] .settings-hint {
+  text-wrap: pretty;
+}
+
+@container settings-page (max-width: 490px) {
+  .settings-page[data-section="general"] .settings-row > :is(.settings-control, .settings-segment, .appearance-options) {
+    width: 100%;
+  }
+
+  .settings-page[data-section="general"] .settings-segment > button {
+    flex: 1 1 0;
+  }
+}
+
+@container settings-page (max-width: 460px) {
+  .settings-row > .settings-control {
+    width: 100%;
+  }
+}
+
+.settings-page:empty {
+  display: none;
+}

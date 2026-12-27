@@ -5,10 +5,21 @@ import { isTauriEnvironment } from "@/utils/browserMock";
 const DEVICE_ID_KEY = "myagents_device_id";
 
 let cachedDeviceId: string | null = null;
+let deviceIdAuthoritative = false;
+let deviceIdLoadPromise: Promise<void> | null = null;
+
 let cachedAppVersion: string | null = null;
+let appVersionLoadPromise: Promise<string> | null = null;
+
 let cachedPlatform: string | null = null;
+let platformAuthoritative = false;
+let platformLoadPromise: Promise<void> | null = null;
+
 let cachedOsVersion: string | null = null;
+let osVersionAuthoritative = false;
+
 let cachedDeviceName: string | null = null;
+let identityLoadPromise: Promise<void> | null = null;
 
 export interface DeviceIdentity {
   deviceId: string;
@@ -19,42 +30,68 @@ export interface DeviceIdentity {
 }
 
 export async function preloadDeviceId(): Promise<void> {
-  if (!cachedDeviceId) {
-    cachedDeviceId = await loadDeviceIdAsync();
+  if (deviceIdAuthoritative) return;
+  if (!deviceIdLoadPromise) {
+    deviceIdLoadPromise = (async () => {
+      const { value, authoritative } = await loadDeviceIdAsync();
+      if (authoritative) {
+        cachedDeviceId = value;
+        deviceIdAuthoritative = true;
+      }
+    })().finally(() => {
+      deviceIdLoadPromise = null;
+    });
   }
+  await deviceIdLoadPromise;
 }
 
 export function getDeviceId(): string {
-  if (!cachedDeviceId) {
-    cachedDeviceId = getDeviceIdFromLocalStorage();
+  if (deviceIdAuthoritative && cachedDeviceId) {
+    return cachedDeviceId;
   }
-  return cachedDeviceId;
+  return getDeviceIdFromLocalStorage();
 }
 
 export async function preloadPlatform(): Promise<void> {
-  if (!cachedPlatform) {
-    cachedPlatform = await detectPlatformAsync();
+  if (platformAuthoritative) return;
+  if (!platformLoadPromise) {
+    platformLoadPromise = (async () => {
+      const { value, authoritative } = await detectPlatformAsync();
+      if (authoritative) {
+        cachedPlatform = value;
+        platformAuthoritative = true;
+      }
+    })().finally(() => {
+      platformLoadPromise = null;
+    });
   }
+  await platformLoadPromise;
 }
 
 export function getPlatform(): string {
-  if (!cachedPlatform) {
-    cachedPlatform = detectPlatformFallback();
+  if (platformAuthoritative && cachedPlatform) {
+    return cachedPlatform;
   }
-  return cachedPlatform;
+  return detectPlatformFallback();
 }
 
 export async function getAppVersion(): Promise<string> {
   if (cachedAppVersion) {
     return cachedAppVersion;
   }
-
-  try {
-    cachedAppVersion = isTauriEnvironment() ? await getVersion() : "dev";
-  } catch {
-    cachedAppVersion = "unknown";
+  if (!appVersionLoadPromise) {
+    appVersionLoadPromise = (async () => {
+      try {
+        cachedAppVersion = isTauriEnvironment() ? await getVersion() : "dev";
+      } catch {
+        cachedAppVersion = "unknown";
+      }
+      return cachedAppVersion;
+    })().finally(() => {
+      appVersionLoadPromise = null;
+    });
   }
-  return cachedAppVersion;
+  return appVersionLoadPromise;
 }
 
 export function getAppVersionSync(): string {
@@ -66,28 +103,52 @@ export async function preloadAppVersion(): Promise<void> {
 }
 
 export async function preloadDeviceIdentity(): Promise<void> {
-  if (isTauriEnvironment()) {
-    try {
-      const identity = await invoke<DeviceIdentity>("cmd_get_device_identity");
-      cachedDeviceId = identity.deviceId;
-      cachedDeviceName = identity.deviceName ?? null;
-      cachedPlatform = identity.platform;
-      cachedOsVersion = identity.osVersion ?? null;
-      cachedAppVersion = identity.appVersion;
-      return;
-    } catch (error) {
-      console.warn(
-        "[DeviceIdentity] Failed to load full device identity from Rust:",
-        error,
-      );
-    }
+  if (
+    deviceIdAuthoritative &&
+    platformAuthoritative &&
+    osVersionAuthoritative &&
+    cachedAppVersion
+  ) {
+    return;
   }
-  await Promise.all([
-    preloadDeviceId(),
-    preloadAppVersion(),
-    preloadPlatform(),
-    preloadOsVersion(),
-  ]);
+  if (!identityLoadPromise) {
+    identityLoadPromise = (async () => {
+      if (isTauriEnvironment()) {
+        try {
+          const identity = await invoke<DeviceIdentity>("cmd_get_device_identity");
+          if (identity.deviceId) {
+            cachedDeviceId = identity.deviceId;
+            deviceIdAuthoritative = true;
+          }
+          cachedDeviceName = identity.deviceName ?? null;
+          if (identity.platform) {
+            cachedPlatform = identity.platform;
+            platformAuthoritative = true;
+          }
+          cachedOsVersion = identity.osVersion ?? null;
+          osVersionAuthoritative = true;
+          if (identity.appVersion) {
+            cachedAppVersion = identity.appVersion;
+          }
+          return;
+        } catch (error) {
+          console.warn(
+            "[DeviceIdentity] Failed to load full device identity from Rust:",
+            error,
+          );
+        }
+      }
+      await Promise.all([
+        preloadDeviceId(),
+        preloadAppVersion(),
+        preloadPlatform(),
+        preloadOsVersion(),
+      ]);
+    })().finally(() => {
+      identityLoadPromise = null;
+    });
+  }
+  await identityLoadPromise;
 }
 
 export async function getDeviceIdentity(): Promise<DeviceIdentity> {
@@ -101,15 +162,19 @@ export async function getDeviceIdentity(): Promise<DeviceIdentity> {
   };
 }
 
-async function loadDeviceIdAsync(): Promise<string> {
+async function loadDeviceIdAsync(): Promise<{ value: string; authoritative: boolean }> {
   try {
     if (isTauriEnvironment()) {
-      return await invoke<string>("cmd_get_device_id");
+      const value = await invoke<string>("cmd_get_device_id");
+      if (value) {
+        return { value, authoritative: true };
+      }
+      return { value: getDeviceIdFromLocalStorage(), authoritative: false };
     }
-    return getDeviceIdFromLocalStorage();
+    return { value: getDeviceIdFromLocalStorage(), authoritative: true };
   } catch (error) {
     console.warn("[DeviceIdentity] Failed to load device_id from Rust:", error);
-    return getDeviceIdFromLocalStorage();
+    return { value: getDeviceIdFromLocalStorage(), authoritative: false };
   }
 }
 
@@ -126,14 +191,18 @@ function getDeviceIdFromLocalStorage(): string {
   }
 }
 
-async function detectPlatformAsync(): Promise<string> {
+async function detectPlatformAsync(): Promise<{ value: string; authoritative: boolean }> {
   try {
     if (isTauriEnvironment()) {
-      return await invoke<string>("cmd_get_platform");
+      const value = await invoke<string>("cmd_get_platform");
+      if (value) {
+        return { value, authoritative: true };
+      }
+      return { value: detectPlatformFallback(), authoritative: false };
     }
-    return detectPlatformFallback();
+    return { value: detectPlatformFallback(), authoritative: true };
   } catch {
-    return detectPlatformFallback();
+    return { value: detectPlatformFallback(), authoritative: false };
   }
 }
 
@@ -151,15 +220,18 @@ function detectPlatformFallback(): string {
 }
 
 async function preloadOsVersion(): Promise<void> {
-  if (cachedOsVersion !== null) return;
-  cachedOsVersion = detectOsVersionFallback();
+  if (osVersionAuthoritative) return;
+  if (!isTauriEnvironment()) {
+    cachedOsVersion = detectOsVersionFallback();
+    osVersionAuthoritative = true;
+  }
 }
 
 function getOsVersionSync(): string | null {
-  if (cachedOsVersion === null) {
-    cachedOsVersion = detectOsVersionFallback();
+  if (osVersionAuthoritative) {
+    return cachedOsVersion;
   }
-  return cachedOsVersion;
+  return detectOsVersionFallback();
 }
 
 function detectOsVersionFallback(): string | null {

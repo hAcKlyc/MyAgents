@@ -24,7 +24,7 @@ function navigate() {
   renderHook(() => useHistoryNavigation({
     sessionId: 'source', active: true, loading: false,
     controller, messages: [{ id: 'target' }], setReader: vi.fn(),
-    loadOlderMessages: vi.fn(), onFailure: vi.fn(),
+    canLoadHistoryPage: () => true, loadOlderMessages: vi.fn(), onFailure: vi.fn(),
   }));
   act(() => {
     window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.HISTORY_NAVIGATION, {
@@ -56,4 +56,39 @@ it('leaves the reader in control if they scroll before measurement finishes', ()
     vi.advanceTimersToNextFrame();
   });
   expect(paintHistoryLocation).not.toHaveBeenCalled();
+});
+
+it.each(['connected', 'wheel', 'timeout'])('waits for paging readiness before requesting a cold search target: %s', outcome => {
+  vi.useFakeTimers();
+  let ready = false;
+  const controller = { scrollerRef: { current: document.createElement('div') } } as unknown as ChatScrollController;
+  const loadOlderMessages = vi.fn(async () => {});
+  const onFailure = vi.fn();
+  renderHook(() => useHistoryNavigation({
+    sessionId: 'cold', active: true, loading: false,
+    controller, messages: [{ id: 'latest' }], setReader: vi.fn(),
+    canLoadHistoryPage: () => ready, loadOlderMessages, onFailure,
+  }));
+  act(() => {
+    window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.HISTORY_NAVIGATION, {
+      detail: { sessionId: 'cold', messageId: 'older' }, cancelable: true,
+    }));
+    vi.advanceTimersByTime(500);
+  });
+  expect(loadOlderMessages).not.toHaveBeenCalled();
+  expect(onFailure).not.toHaveBeenCalled();
+  act(() => {
+    if (outcome === 'wheel') window.dispatchEvent(new WheelEvent('wheel'));
+    if (outcome === 'timeout') vi.advanceTimersByTime(12500);
+    ready = true;
+    vi.advanceTimersToNextFrame();
+  });
+  if (outcome === 'connected') {
+    expect(loadOlderMessages).toHaveBeenCalledExactlyOnceWith({
+      window: { cursor: 'around', id: 'older', accept: expect.any(Function) },
+    });
+  } else {
+    expect(loadOlderMessages).not.toHaveBeenCalled();
+    expect(onFailure).toHaveBeenCalledTimes(outcome === 'timeout' ? 1 : 0);
+  }
 });

@@ -24,7 +24,7 @@ import {
   type ScheduleSummary,
 } from '@/utils/scheduleSummary';
 import { formatTaskTriggerTime, relativeTime } from '@/utils/taskCenterUtils';
-import { needsRecovery, matchesProject } from './taskProjection';
+import { lastExecutionOutcome, needsRecovery, matchesProject } from './taskProjection';
 import type { Task, TaskRunStats } from '@/../shared/types/task';
 import { isSupportedLocale } from '@/../shared/i18n';
 
@@ -70,7 +70,7 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
 
 
   const showEndConditions =
-    (task.executionMode === 'recurring' || task.executionMode === 'loop') &&
+    (task.executionMode === 'recurring' || task.executionMode === 'scheduled' || task.executionMode === 'loop') &&
     !!(
       task.endConditions?.deadline ||
       task.endConditions?.maxExecutions ||
@@ -78,6 +78,7 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
     );
 
   const last = task.lastExecution;
+  const outcome = last && lastExecutionOutcome(last);
   const transition = task.statusHistory.at(-1);
   const recovery = needsRecovery(task);
   const existing = task.runMode === 'single-session' && !!(task.preselectedSessionId || task.sessionIds.length);
@@ -124,9 +125,9 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
             </>
           }
         />
-        {task.executionMode === 'recurring' && task.status === 'running' && nextExecutionAt != null && (
+        {task.status === 'running' && nextExecutionAt != null && (
           <MetaRow
-            k={t(task.trigger?.detector.type === 'command' ? 'summary.nextCheck' : 'tasks.orderBy.next')}
+            k={t(task.trigger?.detector.type === 'command' && task.nextExecutionKind !== 'ai' ? 'summary.nextCheck' : 'tasks.orderBy.next')}
             v={
               <time title={schedule?.next ?? new Date(nextExecutionAt).toLocaleString(locale)}>
                 {formatTaskTriggerTime(nextExecutionAt, locale)}
@@ -136,7 +137,7 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
         )}
         <MetaRow
           k={t('summary.executionCount')}
-          v={t('summary.executionCountValue', { count: stats?.executionCount ?? task.executionCount ?? 0 })}
+          v={t('summary.executionCountValue', { count: task.executionCount ?? stats?.executionCount ?? 0 })}
         />
         {endConditionCell && <MetaRow k={t('summary.endConditions')} v={endConditionCell} />}
         <MetaRow
@@ -145,16 +146,19 @@ export function SummaryCard({ task, stats, trigger, onOpenLatest }: Props) {
             last ? (
               <div>
                 <div className="flex flex-wrap gap-x-2">
-                  <span className={last.success ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
-                    {t(last.success ? 'summary.succeeded' : 'summary.failed')}
+                  <span className={outcome === 'interrupted' ? 'text-[var(--ink-muted)]'
+                    : outcome === 'succeeded' ? 'text-[var(--success)]' : 'text-[var(--error)]'}>
+                    {t(outcome === 'interrupted' ? 'tasks.interruptedRun' : outcome === 'succeeded' ? 'summary.succeeded' : 'summary.failed')}
                   </span>
                   <time title={new Date(last.at).toLocaleString(locale)}>{relativeTime(last.at, locale)}</time>
-                  <span className="text-[var(--ink-muted)]">{(last.durationMs / 1000).toFixed(1)}s</span>
+                  {(outcome !== 'interrupted' || last.durationMs > 0) && (
+                    <span className="text-[var(--ink-muted)]">{(last.durationMs / 1000).toFixed(1)}s</span>
+                  )}
                 </div>
                 {last.error && (
                   <details className="mt-1 text-xs text-[var(--ink-muted)]">
-                    <summary className="cursor-pointer">{t('summary.errorDetails')}</summary>
-                    <p className="mt-1 break-words text-[var(--error)]">{last.error}</p>
+                    <summary className="cursor-pointer">{t(outcome === 'interrupted' ? 'summary.interruptionDetails' : 'summary.errorDetails')}</summary>
+                    <p className={'mt-1 break-words ' + (outcome === 'interrupted' ? '' : 'text-[var(--error)]')}>{last.error}</p>
                   </details>
                 )}
                 {onOpenLatest && (

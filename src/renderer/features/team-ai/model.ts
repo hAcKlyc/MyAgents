@@ -4,6 +4,25 @@
 import type { SessionMetadata } from '@/api/sessionClient';
 import type { TeamChannel, TeamPeer, TeamSessionState } from '@/../shared/teamAi';
 
+export const peerFilterKinds = ['all', 'group', 'private', 'custom', 'pending'] as const;
+export type PeerFilterKind = typeof peerFilterKinds[number];
+export interface TeamPeerFilter {
+  channelId?: string;
+  kind: PeerFilterKind;
+}
+
+/** Count chat identities, not historical Sessions. A pending group is an
+ * application, not yet a group in the workspace. Profiles are an overlay. */
+export function matchesPeer(peer: TeamPeer, kind: PeerFilterKind): boolean {
+  switch (kind) {
+    case 'all': return true;
+    case 'pending': return peer.sourceType === 'group' && peer.access === 'pending';
+    case 'group': return peer.sourceType === 'group' && peer.access !== 'pending';
+    case 'private': return peer.sourceType === 'private';
+    case 'custom': return peer.hasProfile;
+  }
+}
+
 /** What the operator needs to know about a Session right now. `dormant` = no
  *  process: not an error, the Channel starts it on the next message. `unknown`
  *  = the observation itself failed, which must not be shown as dormant. */
@@ -52,21 +71,7 @@ export function peerStats(peer: TeamPeer, sessions: SessionMetadata[], now = Dat
   return {
     recentSessions: mine.filter(session => now - timeOf(session.lastActiveAt) <= WEEK_MS).length,
     turns: mine.reduce((sum, session) => sum + (session.stats?.turnCount ?? 0), 0),
-    lastActiveMs: peerLastActiveMs(peer, sessions),
   };
-}
-
-/**
- * When this conversation last had AI activity: its current Session's persisted
- * `lastActiveAt` (exactly what the detail shows), else its newest earlier Session.
- * The Router's in-memory `last_active` is not used: it restarts at Channel start
- * and tracks message receipt, not the conversation.
- */
-export function peerLastActiveMs(peer: TeamPeer, sessions: SessionMetadata[]): number {
-  const byId = new Map(sessions.map(session => [session.id, session]));
-  const current = peer.sessionId ? byId.get(peer.sessionId) : undefined;
-  if (current) return timeOf(current.lastActiveAt);
-  return Math.max(0, ...peer.sessionIds.map(id => timeOf(byId.get(id)?.lastActiveAt)));
 }
 
 /** Why a Channel cannot accept changes, or null when it is online. */
@@ -104,7 +109,10 @@ export function buildPeerRows(channels: TeamChannel[], sessions: SessionMetadata
         peer,
         current,
         activity: sessionActivity(state),
-        lastActiveMs: peerLastActiveMs(peer, sessions),
+        // Use persisted activity, falling back to history only if the current Session is missing.
+        lastActiveMs: current ? timeOf(current.lastActiveAt) : peer.sessionIds.reduce(
+          (latest, id) => Math.max(latest, timeOf(byId.get(id)?.lastActiveAt)), 0,
+        ),
       };
     }))
     .sort((a, b) => Number(b.peer.access === 'pending') - Number(a.peer.access === 'pending') || b.lastActiveMs - a.lastActiveMs);
@@ -126,12 +134,14 @@ export const unobserved = (targets: ReturnType<typeof observationTargets>): Team
 /** Observation targets, bounded by the Rust command limit: every peer's current
  *  Session first, then history (only history can show "finishing"). */
 export function observationTargets(channels: TeamChannel[], sessions: SessionMetadata[]) {
+  const limit = 64;
   const known = new Set(sessions.map(session => session.id));
   const target = (channel: TeamChannel, peer: TeamPeer, sessionId: string) => ({ channelId: channel.channelId, sessionKey: peer.sessionKey!, sessionId });
   const current = channels.flatMap(channel => channel.peers
     .filter(peer => peer.sessionKey && peer.sessionId && known.has(peer.sessionId))
     .map(peer => target(channel, peer, peer.sessionId!)));
+  if (current.length >= limit) return current.slice(0, limit);
   const history = channels.flatMap(channel => channel.peers.filter(peer => peer.sessionKey).flatMap(peer =>
     [...new Set(peer.sessionIds)].filter(id => id !== peer.sessionId && known.has(id)).map(id => target(channel, peer, id))));
-  return [...current, ...history].slice(0, 64);
+  return [...current, ...history].slice(0, limit);
 }

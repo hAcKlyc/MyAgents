@@ -16,6 +16,14 @@ describe('session-origin', () => {
       kind: 'desktop',
       surface: 'launcher_input',
     });
+    expect(originFromDesktopSurface('global_sidebar')).toEqual({
+      kind: 'desktop',
+      surface: 'global_sidebar',
+    });
+    expect(originFromDesktopSurface('space_tools')).toEqual({
+      kind: 'desktop',
+      surface: 'space_tools',
+    });
     expect(originFromDesktopSurface('bug_report')).toEqual({
       kind: 'desktop',
       surface: 'assistant',

@@ -89,7 +89,7 @@ pub(crate) use config_store::{
     agent_id_for_project, project_id_for_agent, is_agent_workspace_archived, read_agent_configs_from_disk,
 };
 use config_store::{
-    missing_configured_channel_status, read_im_configs_from_disk, route_agent_heartbeat_once,
+    missing_configured_channel_status, read_im_configs_from_disk,
     should_report_missing_configured_channel,
 };
 pub use config_store::{monitor_agent_channels, schedule_agent_auto_start, schedule_auto_start};

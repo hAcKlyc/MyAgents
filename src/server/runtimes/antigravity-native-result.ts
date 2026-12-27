@@ -23,6 +23,27 @@ export function openAntigravityConversation(brainDirectory: string, sessionId: s
   }
 }
 
+/** agy 1.6.1 stores USER_INPUT (14), PLANNER_RESPONSE (15) and CHECKPOINT
+ * (23) with status 3 on completion. Resume can interleave SYSTEM_MESSAGE.
+ * Match one input followed by its checkpoint without reading any message text. */
+export function hasAntigravityCompaction(brainDirectory: string, sessionId: string, afterStep: number): boolean {
+  if (afterStep < 0) return false;
+  const database = openAntigravityConversation(brainDirectory, sessionId);
+  if (!database) return false;
+  try {
+    const rows = database.prepare(`
+      SELECT step_type, status FROM steps
+      WHERE idx > ? AND step_type IN (14, 15, 23) ORDER BY idx LIMIT 3
+    `).all(afterStep);
+    return rows.length === 2 && rows[0].step_type === 14 && rows[0].status === 3
+      && rows[1].step_type === 23 && rows[1].status === 3;
+  } catch {
+    return false;
+  } finally {
+    database.close();
+  }
+}
+
 function readVarint(data: Uint8Array, start: number): { value: number; end: number } | undefined {
   let value = 0;
   for (let shift = 0; shift <= 63 && start < data.length; shift += 7) {

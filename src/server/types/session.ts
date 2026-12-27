@@ -45,9 +45,11 @@ export interface SessionStats {
 }
 
 /**
- * Session metadata stored in sessions.json
+ * Session metadata stored in SQLite session index
  */
 export interface SessionMetadata {
+  /** Opaque hashes of logical executions that may have changed a website. Owned by SessionStore. */
+  pendingBrowserExecutions?: string[];
   id: string;
   /** Set only by the creation owner. Absence is the existing V1 contract. */
   transcriptFormat?: 2;

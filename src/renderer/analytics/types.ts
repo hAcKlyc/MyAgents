@@ -5,6 +5,7 @@
 
 import type { RuntimeSource, RuntimeType } from '../../shared/types/runtime';
 import type { OriginKind, OriginSurface } from '../../shared/session-origin';
+import type { ProviderVerifyErrorCategory } from '../../shared/subscription';
 
 /**
  * 埋点上报的 runtime 字段类型 = SDK runtime + `'unknown'` 兜底。
@@ -179,6 +180,7 @@ export type EventName =
   | 'permission_deny'
   // 配置变更
   | 'provider_switch'
+  | 'provider_verify_result'
   | 'model_switch'
   | 'reasoning_effort_switch'
   | 'mcp_add'
@@ -199,9 +201,13 @@ export type EventName =
   | 'tab_close'
   | 'restore_last_session'
   | 'settings_open'
+  | 'settings_section_view'
   | 'workspace_open'
   | 'workspace_create'
   | 'history_open'
+  | 'history_search_action'
+  | 'runtime_context_handoff'
+  | 'agentnet_action'
   | 'file_drop'
   | 'tts_play'
   | 'task_center_open'
@@ -250,7 +256,8 @@ export type EventName =
   | 'floating_ball_expand'
   | 'floating_ball_pet_select'
   // 服务端统一 AI turn 事件。由 trackServer() 上报，但仍属于同一事件契约。
-  | 'ai_turn_complete';
+  | 'ai_turn_complete'
+  | 'ai_turn_error';
 
 /**
  * session_new 事件参数
@@ -390,11 +397,14 @@ export interface AppLaunchParams {
 export interface TaskCreateParams {
   source: Source;
   /**
-   * 创建路径来源 — 区分"凭空新建"和"从想法派发"两种业务语义，
+   * 创建路径来源 — 区分"凭空新建"、"从想法派发"和"挂载 Space Issue"业务语义，
    * 跟 `source` 字段（触发渠道）正交。
    */
-  origin: 'manual' | 'thought_dispatch';
+  origin: 'manual' | 'thought_dispatch' | 'space_issue_attached';
   has_workspace: boolean;
+  execution_mode?: 'once' | 'scheduled' | 'recurring' | 'loop';
+  detector_type?: 'always' | 'command';
+  run_mode?: 'single-session' | 'new-session';
 }
 
 /**
@@ -408,6 +418,46 @@ export interface TaskRunParams {
    * history 数量不参与计算，admission 失败也不会产生事件。
    */
   run_count: number;
+  execution_mode?: 'once' | 'scheduled' | 'recurring' | 'loop';
+  detector_type?: 'always' | 'command';
+  trigger_cause?: 'manual' | 'rerun';
+}
+
+export interface ProviderVerifyResultParams {
+  provider_id: string;
+  api_protocol: 'anthropic' | 'openai' | 'oauth';
+  ok: boolean;
+  error_category: ProviderVerifyErrorCategory | null;
+  trigger: 'auto_save' | 'manual_verify' | 'custom_create' | 'expiry_recheck';
+}
+
+export interface SettingsSectionViewParams {
+  section: string;
+}
+
+export interface HistorySearchActionParams {
+  action: 'search_execute' | 'open_session' | 'quote_message';
+  has_results?: boolean;
+  scope: 'current_workspace' | 'all_workspaces';
+}
+
+export interface AgentNetActionParams {
+  action: 'page_open' | 'device_join' | 'device_leave' | 'agent_publish_toggle' | 'remote_call';
+  ok?: boolean;
+  enabled?: boolean;
+  operation?: string;
+}
+
+export interface RuntimeContextHandoffParams {
+  from_runtime: AnalyticsRuntime;
+  to_runtime: AnalyticsRuntime;
+  mode: 'continue_context' | 'new_session';
+  ok: boolean;
+}
+
+export interface UpdateCheckParams {
+  outcome: 'up_to_date' | 'downloading' | 'ready' | 'failed' | 'error';
+  trigger: 'periodic' | 'manual';
 }
 
 /**

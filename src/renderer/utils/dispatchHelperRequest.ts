@@ -44,6 +44,8 @@ type SupportHelperRequest = HelperRequestBase & {
     scenario?: 'support';
     /** App version, surfaced in the support conversation context. */
     appVersion: string;
+    /** Settings keeps the draft until its new helper Session starts. */
+    onLaunchResult?: (launched: boolean) => void;
 };
 
 type SpaceToolInstallHelperRequest = HelperRequestBase & {
@@ -72,7 +74,10 @@ export function dispatchHelperRequest(input: HelperRequestInput): void {
     };
     const detail: HelperRequestDetail = input.scenario === 'space_tool_install'
         ? { ...common, scenario: 'space_tool_install' }
-        : { ...common, scenario: 'support', appVersion: input.appVersion };
+        : {
+            ...common, scenario: 'support', appVersion: input.appVersion,
+            ...(input.onLaunchResult && { onLaunchResult: input.onLaunchResult }),
+        };
     window.dispatchEvent(
         new CustomEvent(CUSTOM_EVENTS.LAUNCH_BUG_REPORT, {
             detail,

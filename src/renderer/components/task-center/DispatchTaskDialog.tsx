@@ -24,7 +24,7 @@ import { useToast } from '@/components/Toast';
 import { isProjectActiveForUser } from '@/config/types';
 import { taskCreateDirect, taskRun } from '@/api/taskCenter';
 import NotificationConfigEditor from '@/components/task-center/NotificationConfigEditor';
-import { supportsPrimarySession } from '@/config/services/agentConfigService';
+import { primaryNotificationChecked } from '@/config/services/agentConfigService';
 import { splitWithTagHighlights } from '@/utils/parseThoughtTags';
 import { workspacePathsEqual } from '@/../shared/workspacePath';
 import type { TaskCreateIntent, TaskCreateMode, TaskDiscussionRequest } from '@/../shared/taskDiscussion';
@@ -147,7 +147,7 @@ export function DispatchTaskDialog({
   const [endConditionMode, setEndConditionMode] = useState<EndConditionMode>('forever');
   const [deadline, setDeadline] = useState('');
   const [maxExecutions, setMaxExecutions] = useState('');
-  const [aiCanExit, setAiCanExit] = useState(true);
+  const [aiCanExit, setAiCanExit] = useState(false);
 
   // Notification — uses the shared editor so dispatch / edit stay aligned.
   const [notification, setNotification] = useState<NotificationConfig>({
@@ -172,7 +172,12 @@ export function DispatchTaskDialog({
     () => visibleProjects.find((p) => workspacePathsEqual(p.path, workspacePath)) ?? null,
     [workspacePath, visibleProjects],
   );
-  const canNotifyPrimary = supportsPrimarySession(config, workspace);
+  const primarySession = primaryNotificationChecked(config, workspace, notification);
+  const selectWorkspace = (path: string) => {
+    if (workspacePathsEqual(path, workspacePath)) return;
+    setWorkspacePath(path);
+    setNotification(previous => ({ ...previous, primarySession: undefined, primaryTeamAgentId: undefined }));
+  };
 
   const projectOptions = useMemo(
     () =>
@@ -331,7 +336,7 @@ export function DispatchTaskDialog({
         mcpEnabledServers: advMcpEnabledServers,
         sourceRecordId: thought?.id,
         tags: thought?.tags ?? [],
-        notification: { ...notification, primarySession: canNotifyPrimary ? notification.primarySession : undefined },
+        notification: { ...notification, primarySession },
       });
       // PRD §8.2: `once` dispatches should fire immediately — the user
       // just asked to "立即执行", they shouldn't also have to click a
@@ -373,7 +378,7 @@ export function DispatchTaskDialog({
     trigger,
     thought,
     notification,
-    canNotifyPrimary,
+    primarySession,
     providers,
     toast,
     onDispatched,
@@ -482,7 +487,7 @@ export function DispatchTaskDialog({
                 <CustomSelect
                   value={workspacePath}
                   options={projectOptions}
-                  onChange={setWorkspacePath}
+                  onChange={selectWorkspace}
                   placeholder={t('dispatch.workspacePlaceholder')}
                   size="md"
                 />
@@ -508,7 +513,7 @@ export function DispatchTaskDialog({
                   <CustomSelect
                     value={workspacePath}
                     options={projectOptions}
-                    onChange={setWorkspacePath}
+                    onChange={selectWorkspace}
                     placeholder={t('dispatch.workspacePlaceholder')}
                     size="md"
                   />

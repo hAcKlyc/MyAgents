@@ -935,7 +935,7 @@ pub struct AgentInstance {
     // Agent-level heartbeat (shared across channels)
     pub heartbeat_handle: Option<tauri::async_runtime::JoinHandle<()>>,
     /// Manual wake with optional text for the next primary heartbeat.
-    pub heartbeat_wake_tx: Option<mpsc::Sender<Option<String>>>,
+    pub(crate) heartbeat_wake_tx: Option<mpsc::Sender<super::heartbeat::ManualPrimaryWake>>,
     pub heartbeat_config: Option<watch::Sender<types::HeartbeatConfig>>,
     pub heartbeat_mode: Option<types::AgentWorkspaceMode>,
     // Agent-level hot-reloadable AI config (shared defaults)

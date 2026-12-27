@@ -51,6 +51,7 @@ export function createScheduledDispatchGuard(input: {
       };
     }
   };
+  guard.recheckBeforeAdmission = input.preceding.recheckBeforeAdmission;
   guard.cancel = () => {
     canceled = true;
     return input.preceding.cancel?.();

@@ -1,4 +1,5 @@
-import { createLegacySession } from './fixtures/session-store';
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
+import { insertLegacyRow, createLegacySession } from './fixtures/session-store';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -32,6 +33,7 @@ function legacyTranscriptPath(sessionId: string): string {
 
 beforeAll(async () => {
   testHome = mkdtempSync(join(tmpdir(), 'myagents-transcript-authority-'));
+  createTestIndex(testHome);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = testHome;
@@ -162,7 +164,7 @@ describe('Session transcript mutation authority', () => {
   it('rechecks pending identity authority at the locked commit point', async () => {
     const sourceId = 'pending-authority-source';
     const targetId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-    await store.saveSessionMetadata({
+    await insertLegacyRow({
       id: sourceId,
       runtime: 'builtin',
       agentDir: '/tmp/transcript-authority',

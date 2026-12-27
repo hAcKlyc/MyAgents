@@ -168,6 +168,16 @@ describe('computeCronBotInfoMap', () => {
 
 describe('computeSessionTagsMap', () => {
     const noStatuses = {} as AgentStatusMap;
+    it('counts distinct active bindings on the same session', () => {
+        const binding = { sessionKey: 'agent:x:wecom:private:1', sessionId: 's' };
+        const statuses = { a: { channels: [
+            { status: 'online', activeSessions: [binding, binding] },
+            { status: 'connecting', activeSessions: [{ ...binding, sessionKey: 'agent:x:feishu:private:2' }] },
+            { status: 'offline', activeSessions: [{ ...binding, sessionKey: 'agent:x:wecom:private:3' }] },
+        ] } } as unknown as AgentStatusMap;
+        expect(computeSessionTagsMap([sess('s', 'x')], [], [], statuses, null).get('s'))
+            .toMatchObject([{ type: 'im', bindingCount: 2 }]);
+    });
     it('running scheduled cron → cron tag; one-shot (at) → background tag; idle → no tag', () => {
         const sessions = [sess('s-cron', 'x'), sess('s-at', 'y'), sess('s-none', 'z')];
         const crons = [

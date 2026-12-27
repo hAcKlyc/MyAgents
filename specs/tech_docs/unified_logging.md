@@ -125,6 +125,12 @@ console.debug('[MyComponent] debug');
 
 应用启动输出 Rust `[boot]` 自检，每个 Session Sidecar 完成 Runtime 初始化后输出 Node `[boot]` 自检（Global Sidecar 无 Session Runtime 自检）。可用 `rg -F '[boot]' ~/.myagents/logs/unified-*.log` 快速定位。
 
+### 会话索引与退出快照
+
+- 过滤 `[session-index]`。启动记录 `action=startup`，`unchanged json_read=false` 表示旧索引特征未变，未读 JSON 内容。`digest_match` 表示文件特征变了但内容相同。`reconciled` 的 `imported` 是本次提交的新增行数，`complete=false` 表示仍有待核对的输入。首次迁移记录 `activated`。
+- `action=snapshot` 的 `seeded` 表示缺失旧索引时已从当前库补建，`published` 表示已原子替换并提交快照记录。两者都带提交序号和行数。`unchanged` 只表示提交序号没有变化。异常时结合 `[sessions]`、`app_lifecycle event=cleanup_complete` 和 [会话兼容规则](session_architecture.md#session-index) 判断。
+- 退出时缓冲队列可能来不及刷新，快照结果和清理完成事件复用统一日志的同步追加路径。排查时按事件时间核对，勿依赖行的物理顺序。快照校验只需比较索引序号、摘要与记录数，不向日志输出会话正文或标题。
+
 ### 主窗口启动阶段
 
 主窗口白屏排查统一使用带 `window=<label>` 的 `[boot] stage=...` 标签：
@@ -160,7 +166,7 @@ Rust 侧直接调用 `ulog_*!`；在 App / Sidecar logger 尚未挂载前，init
 
 关键脱敏与摘要规则：
 
-- **助手输出摘要（`[assistant-output]`）**：在回合/内容完成边界输出（V1 在持久化后，V2 不等待落盘，保存状态另由 `TranscriptWriter` 报告），仅记录归一为单行后的前 100 个 Unicode 码点与原始 `chars`。
+- **助手输出摘要（`[assistant-output]`）**：在回合/内容完成边界输出（V1 在持久化后，V2 不等待落盘，保存状态另由 `TranscriptWriter` 报告），Task 与会话 Goal 轮次按执行归属只记录 Runtime、状态与 `chars`，其他轮次保留归一为单行后的前 100 个 Unicode 码点与原始 `chars`。后台执行的 HTTP 响应仅记录状态、大小和受控诊断字段，解析失败不输出响应或解析器回显的值。
 - **Plugin Bridge 与外部 Runtime**：Plugin Bridge 待派发终态仅记终稿的 `count / chars / hash`。Codex `thread/start|resume` 的 `developerInstructions`、`cwd`、thread ID 以及通知中的命令、路径、工具值、Provider 错误与 stderr 均属敏感载荷，日志仅允许计数、协议枚举与 `{ present, chars, hash }`（不打前缀）；`external-session.ts` 写日志前同样将 Runtime 错误转为不可逆元数据，面向 Chat / IM 的原始产品错误保持不变。
 - **SDK 用户消息与 Antigravity**：SDK 用户消息摘要用 `contentKind`、`textLength`、`isEmptyContent` 与 `isReplay` 区分字符串、内容块、空值与缺失（`contentBlockCount=0` 不等于字符串消息为空，纯图片数组也不算空消息），关联 `queueId / requestId` 不记正文。Antigravity 工具与审批日志仅记稳定工具类别。
 

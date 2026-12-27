@@ -1,7 +1,9 @@
+import { readHeartbeatChecklist } from './utils/heartbeat-checklist';
 import { bindSessionCredential } from './utils/cli-credential';
 import { createMemoryUpdateDispatchGuard } from './session-engine/memory-update-admission';
 import { hasRecentSessionActivity } from './session-core/session-activity-policy';
-import { admitChannelOrigin, normalizeImInbound } from './session-core/channel-context';
+import { admitChannelOrigin } from './utils/channel-turn';
+import { normalizeImInbound } from './session-core/channel-context';
 import type { AskUserQuestionAnswers } from '../shared/types/askUserQuestion';
 import {
   appendFileSync,
@@ -23,7 +25,6 @@ import {
   stat,
 } from 'fs/promises';
 import { isAsyncQuestionReply, type AsyncQuestionReply } from '../shared/asyncUserQuestions';
-import { spawn as subprocessSpawn } from './utils/subprocess';
 import { fileResponse, sniffMime } from './utils/file-response';
 import { lookupExternalAttachment } from './runtimes/tool-attachments';
 import {
@@ -317,7 +318,7 @@ async function schedulePluginRestartLazy(): Promise<void> {
 }
 import type { SessionSource, TurnAnalyticsSource } from './types/session';
 import { isPendingSessionId } from '../shared/constants';
-import { MANAGED_BROWSER_MCP_ID } from '../shared/browserTools';
+import { MANAGED_BROWSER_MCP_ID, STANDARD_PLAYWRIGHT_MCP_ID } from '../shared/browserTools';
 import {
   parseAgentFrontmatter,
   parseFullAgentContent,
@@ -631,19 +632,22 @@ import {
   getSessionData,
   getSessionDataFromMetadata,
   getSessionMetadata,
-  getSessionsByAgentDir,
+  listStoredSessions,
   isHistoryVisibleSession,
   listSessionUserTags,
   mutateGlobalSessionUserTag,
   mutateSessionUserTag,
   updateSessionMetadata,
   getAttachmentPath,
+  updateBrowserExecutionMarker,
 } from './SessionStore';
 import { deleteProductSessionWithRuntime } from './session-engine/dsh-delete';
 import { sessionUserTagFailureStatus } from './session-user-tag-http';
 import {
   findProjectAgentByWorkspacePath,
   getAllEffectiveProviders,
+  getAllMcpServers,
+  getEnabledMcpServerIds,
   getProviderSelectionError,
   loadConfig,
   resolveProviderEnv,
@@ -665,7 +669,7 @@ import {
   isManagedCodexProviderReady,
   managedCodexNotReadyMessage,
 } from './utils/managed-codex-readiness';
-import { buildSessionSnapshotPatchUpdates } from './utils/session-snapshot-patch';
+import { buildSessionSnapshotPatchUpdates, SessionMcpSelectionError } from './utils/session-snapshot-patch';
 import {
   resolveLastVisibleTurnPreview,
   shrinkSessionMessagesForClient,
@@ -689,6 +693,8 @@ import {
   getActiveUnifiedLogPath,
 } from './UnifiedLogger';
 import { getActiveSessionLogPath } from './AgentLogger';
+import { LOGS_DIR } from './logUtils';
+import { exportRecentLogs } from './log-export';
 import { runLogRetentionSweep, startPeriodicSweep } from './log-retention';
 import { broadcast, createSseClient, getClients } from './sse';
 import { imEventBus } from './utils/im-event-bus';
@@ -696,7 +702,7 @@ import { existingImRequestResponse, handleImRequestLifecycle } from './routes/im
 import { imRequestRegistry } from './utils/im-request-registry';
 import { raceWithAbortSignal } from './utils/cancellation';
 import { checkAnthropicSubscription, verifyProviderViaSdk, verifySubscription } from './provider-verify';
-import { cancelSubscriptionLogin, getSubscriptionLoginState, startSubscriptionLogin, submitSubscriptionLoginCode } from './subscription-auth';
+import { cancelSubscriptionLogin, getSubscriptionLoginState, logoutSubscription, startSubscriptionLogin, submitSubscriptionLoginCode } from './subscription-auth';
 // openai-bridge is lazy-loaded via ensureBridgeHandler() below — only users on
 // OpenAI-protocol providers (DeepSeek/Moonshot/etc.) ever hit /v1/messages, so
 // most sessions never need to pay the 2.6k-line module's init cost.
@@ -726,7 +732,9 @@ import {
   stopOwnedTurnByQueueId,
 } from './session-engine';
 import { goalOrchestrator } from './session-engine';
-import { createTaskDispatchGuard } from './session-engine/task-turn-orchestrator';
+import { authorizeBrowserOperation, currentBrowserSelection } from './session-engine/browser-execution';
+import type { BrowserAction } from '../shared/browserSession';
+import { createTaskDispatchGuard, taskTurnOrchestrator } from './session-engine/task-turn-orchestrator';
 import { handleSessionEngineQueueRoute } from './routes/session-engine-queue';
 import { handleSessionEngineRuntimeRoute } from './routes/session-engine-runtime';
 import { sessionHibernation } from './session-engine/hibernation';
@@ -1479,26 +1487,103 @@ async function routeAdminApi(
     const { handleHistoryRoute } = await import('./session-history');
     return handleHistoryRoute(route, payload, caller, signal, credential);
   }
-  const delegated = ['session/start', 'session/send', 'session/watch', 'task/create-direct',
+  const taskSurface = route.startsWith('task/') || route.startsWith('cron/');
+  const internal = caller.kind === 'internal' && !caller.terminal;
+  const owner = taskSurface && internal ? getSessionEngine().getCurrentTurnIdentity()?.owner : undefined;
+  const taskMutation = ['task/update-status','task/update','task/rerun','task/stop','task/archive','task/delete','task/enable','task/start','task/run','task/check-now','task/run-now',
+    'cron/remove','cron/stop','cron/start','cron/update','cron/run-now'].includes(route);
+  if (taskSurface) {
+    payload = { ...payload };
+    for (const key of ['principal','options','allowWaiting','keyDigest','visibilityScope','callerSession']) delete payload[key];
+    if (taskMutation && owner?.kind === 'task' && [payload.id, payload.taskId].includes(owner.id)) {
+      return { success: false, code: 'TASK_SELF_MUTATION', error: 'This turn cannot change its own Task. Use the authorized turn command in the reminder.' };
+    }
+  }
+  const taskContext = ['task/create', 'task/wake', 'task/create-direct',
     'cron/create', 'cron/add', 'task/update', 'cron/update'].includes(route);
   // Authorize the same representation we forward to Rust. Only the host
   // validates the set of legal states and transitions.
   if (route === 'task/update-status' && typeof payload?.status !== 'string') {
     return { success: false, code: 'INVALID_TASK_STATUS', error: 'Task status must be a string.' };
   }
-  const trigger = ['task/run', 'task/run-now', 'task/rerun', 'task/start', 'task/check-now',
-    'cron/start', 'cron/run-now'].includes(route)
-    // Running recurring tasks are resumed by the scheduler after restart.
-    || (route === 'task/update-status' && payload.status === 'running');
   let historyScope: string | undefined;
-  if (delegated || trigger) {
-    const taskId = route === 'task/start' || route.startsWith('cron/') ? payload.taskId : payload.id;
-    const { historyAuthority } = await import('./session-history');
-    const auth = await historyAuthority(caller, credential,
-      trigger && typeof taskId === 'string' ? taskId : undefined);
-    historyScope = auth.delegation ?? auth.scope;
-    if (trigger && (historyScope === 'deny' || typeof taskId !== 'string' || !taskId.trim())) {
-      return { success: false, code: 'SESSION_HISTORY_UNAVAILABLE', error: 'Task source not authorized.' };
+  let checkBoundPermission: import('./admin-api').CheckBoundPermission | undefined;
+  const scoped = taskSurface && !['task/readme','cron/readme','cron/exit','task/reschedule','task/trigger/validate','task/create-attached'].includes(route);
+  if (scoped || ['session/start', 'session/send', 'session/watch', 'session/state'].includes(route)) {
+    // Reads, scheduling and edits must authorize the same Task ID the handler uses.
+    const taskId = scoped ? payload.taskId ?? payload.id : undefined;
+    if (scoped) {
+      if ((payload.id !== undefined && payload.taskId !== undefined && payload.id !== payload.taskId)
+        || ((taskMutation || taskId !== undefined) && (typeof taskId !== 'string' || !taskId.trim()))) {
+        return { success: false, code: 'TASK_ID_INVALID', error: 'Provide a single valid Task ID.' };
+      }
+    }
+    const { historyAuthority, canBindTaskSession, canObserveSession } = await import('./session-history');
+    const auth = await historyAuthority(taskSurface && caller.kind === 'internal' && caller.terminal
+      ? { kind: 'external-cli' } : caller, credential,
+      typeof taskId === 'string' ? taskId : undefined);
+    historyScope = scoped ? auth.taskScope : auth.delegation;
+    if (route === 'session/state' || route === 'session/watch') {
+      const id = route === 'session/watch' ? payload.targetSessionId : payload.sessionId;
+      const remote = typeof id === 'string' && (await import('@myagents/agent-network-protocol')).isNetworkReference(id);
+      if (remote ? auth.scope !== 'personal' : !canObserveSession(id, auth)) {
+        return { success: false, code: 'SESSION_NOT_FOUND', error: 'Session not available.' };
+      }
+    }
+    if (scoped) {
+      const current = auth.current;
+      const modern = route === 'task/wake' || route === 'task/create';
+      const requested = route === 'task/list' ? payload.session : payload.preselectedSessionId;
+      const useCurrent = route === 'task/wake' || payload.bindCurrent === true || requested === 'current';
+      const target = useCurrent ? current : requested;
+      if (historyScope === 'deny' || (target && (typeof target !== 'string' || !canBindTaskSession(target, auth)))) {
+        return (await getAdminApi()).taskScopeDenied();
+      }
+      if (useCurrent && (!internal || !current)) return { success: false, code: 'CURRENT_SESSION_UNAVAILABLE', error: 'Use current only inside a MyAgents session.' };
+      if (internal && current && ['task/create','task/create-direct','task/wake','task/update-status','task/stop','task/enable','task/start','task/run','task/rerun','task/archive','task/delete'].includes(route)) {
+        payload.actor = 'agent';
+        payload.source = 'cli';
+      }
+      if (route === 'task/get' || (internal && (route === 'cron/list' || route === 'cron/status'))) payload.visibilityScope = historyScope;
+      if (route === 'task/list') {
+        payload.session = target;
+        // Authenticated app administration has no model Session. Match its
+        // by-ID access and never use a client-provided visibility scope.
+        if (internal) payload.visibilityScope = historyScope;
+        payload.callerSession = current;
+      }
+      if (useCurrent && route !== 'task/list') payload.preselectedSessionId = current;
+      // Creation keys stay tied to the original caller across permission changes.
+      if (modern || route === 'task/get') payload.principal = internal ? [current, auth.delegation] : auth.owner;
+      if (route === 'task/wake') {
+        if (!internal || payload.runMode !== 'single-session' || (requested && requested !== current && requested !== 'current'))
+          return { success: false, code: 'TASK_TARGET_INVALID', error: 'wake only targets the current session.' };
+      }
+      if (modern || route === 'task/update' || route === 'cron/update') {
+        const { boundTaskMode } = await import('./task-plan');
+        const config = internal ? getSessionEngine().getSessionConfigSnapshot() : undefined;
+        checkBoundPermission = (id, requestedMode, inherited) => {
+          if (!canBindTaskSession(id, auth)) return null;
+          const meta = getSessionMetadata(id);
+          const runtime = id === current ? config?.runtime : meta?.runtime;
+          const mode = meta?.permissionMode ?? (id === current ? config?.permissionMode : undefined);
+          const sourceId = inherited?.sessionId;
+          const sourceRuntime = sourceId
+            ? sourceId === id ? runtime : sourceId === current ? config?.runtime : getSessionMetadata(sourceId)?.runtime
+            : inherited?.runtime;
+          if (inherited && !sourceRuntime) return null;
+          return runtime && boundTaskMode(runtime, mode, requestedMode, config, sourceRuntime);
+        };
+        if (modern && typeof target === 'string') {
+          const permission = checkBoundPermission(target, payload.permissionMode as string | undefined);
+          if (!permission) return { success: false, code: 'TASK_PERMISSION_INVALID', error: 'Cannot exceed or verify the current or target permission level.' };
+          payload.permissionMode = permission;
+        }
+      }
+      if (route === 'task/update') payload.allowWaiting = internal && !!current && owner?.kind !== 'task';
+      if (route === 'task/rerun' && payload.patch && ((payload.patch as Record<string, unknown>).id !== payload.id ||
+        Object.keys(payload.patch as object).some(k => !['id','executionMode','dispatchAt','afterMinutes','forMinutes','budgetPatch','cronExpression','cronTimezone','intervalMinutes','startAt','firstAfterInterval'].includes(k))))
+        return { success: false, code: 'TASK_PATCH_INVALID', error: 'Use rerun for time and budget changes on the same Task. Use update for other changes.' };
     }
   }
   if (route === 'session/workers') {
@@ -1523,7 +1608,7 @@ async function routeAdminApi(
     delete payload.localSessionId;
   }
 
-  if (route === 'task/create-direct' || route === 'cron/create' || route === 'cron/add' || route === 'task/update' || route === 'cron/update') {
+  if (taskContext) {
     const { taskNotificationContext } = await import('./session-engine/task-notification');
     payload = taskNotificationContext(getSessionEngine(), payload, caller, historyScope);
   }
@@ -1711,7 +1796,7 @@ async function routeAdminApi(
     );
   if (route === 'cron/update')
     return await api.handleCronUpdate(
-      payload as Parameters<typeof api.handleCronUpdate>[0],
+      payload as Parameters<typeof api.handleCronUpdate>[0], checkBoundPermission,
     );
   if (route === 'cron/runs')
     return await api.handleCronRuns(
@@ -1721,11 +1806,8 @@ async function routeAdminApi(
     return await api.handleCronStatus(
       payload as Parameters<typeof api.handleCronStatus>[0],
     );
-  if (route === 'cron/exit')
-    return api.handleCronExit(
-      payload as Parameters<typeof api.handleCronExit>[0],
-    );
-
+  if (route === 'cron/exit' || route === 'task/reschedule')
+    return api.handleTaskTurnAction(payload, route === 'cron/exit' ? 'exit' : 'reschedule');
   // Goal Mode commands
   if (route === 'goal/get') return await api.handleGoalGet();
   if (route === 'goal/create')
@@ -1760,6 +1842,7 @@ async function routeAdminApi(
   ) {
     const topic = route.split('/')[1];
     return api.handleReadme({
+      external: caller.kind === 'external-cli',
       topic,
       modules: Array.isArray(payload.modules)
         ? (payload.modules as string[])
@@ -1874,6 +1957,8 @@ async function routeAdminApi(
     return await api.handleTaskComment(
       payload as Parameters<typeof api.handleTaskComment>[0],
     );
+  if (route === 'task/create' || route === 'task/wake') return api.handleTaskCreateDirect(payload, route === 'task/wake' ? 'wake' : 'create');
+  if (route === 'task/enable') return api.handleTaskRun({ ...payload, id: String(payload.taskId ?? payload.id), enable: true });
   if (route === 'task/create-direct')
     return await api.handleTaskCreateDirect(payload);
   if (route === 'task/create-attached')
@@ -1916,7 +2001,7 @@ async function routeAdminApi(
     return await api.handleTaskResetCheckpoint(
       payload as Parameters<typeof api.handleTaskResetCheckpoint>[0],
     );
-  if (route === 'task/update') return await api.handleTaskUpdate(payload);
+  if (route === 'task/update') return await api.handleTaskUpdate(payload, checkBoundPermission);
   if (route === 'task/update-status')
     return await api.handleTaskUpdateStatus(payload);
   if (route === 'task/append-session')
@@ -2120,7 +2205,7 @@ async function routeAdminApi(
       sidecarId: process.env.MYAGENTS_SIDECAR_ID, cursor: payload.cursor ?? null, limit: payload.limit ?? 100, network:payload.network??null,
     }, { timeoutMs: 38_000 });
     return result.ok === true ? { success: true, data: result.data }
-      : { success: false, code: 'NETWORK_DIAGNOSTIC_UNAVAILABLE', error: 'Network diagnostics unavailable.' };
+      : { success: false, code: (result.error as { code?: string })?.code ?? 'NETWORK_DIAGNOSTIC_UNAVAILABLE', error: 'Network diagnostics unavailable.' };
   }
   if (route === 'session/watch') {
     const { handleAdminSessionWatch } = await import('./inbox/watch-handler');
@@ -2530,23 +2615,33 @@ async function main() {
   > => {
     if (!browserHostPromise) {
       browserHostPromise = import('./browser-host').then(
-        ({ PlaywrightBrowserHost }) => new PlaywrightBrowserHost(port),
+        ({ PlaywrightBrowserHost }) => new PlaywrightBrowserHost(port, {
+          authorize: authorizeBrowserOperation,
+          marker: updateBrowserExecutionMarker,
+          stillSelected(target) {
+            const selected = currentBrowserSelection(getSessionEngine());
+            return selected?.sessionId === target.productSessionId && workspacePathsEqual(selected.workspacePath, target.workspacePath);
+          },
+        }),
       );
     }
     return browserHostPromise;
   };
   gracefulShutdownHook = async () => {
-    await Promise.all([
+    const results = await Promise.allSettled([
       drainSessionTranscripts(),
       browserHostPromise?.then(browserHost => browserHost.shutdown()),
     ]);
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+    }
   };
 
   honoServe({
     // Explicit 127.0.0.1 for Rust proxy compatibility (IPv4).
     port,
     hostname: '127.0.0.1',
-    fetch: async (request) => {
+    fetch: async (request, env) => {
       // Pattern 6 (HTTP request boundary): each request runs inside an ALS
       // frame so any nested console.* call automatically gets correlation
       // fields injected. Renderer-side code (`tauriClient.ts`) attaches
@@ -2563,8 +2658,8 @@ async function main() {
       const tabId = request.headers.get('x-myagents-tab-id') ?? undefined;
       return withLogContext({ requestId, sessionId, tabId }, () =>
         sidecarRole === 'session'
-          ? sessionHibernation.dispatch(request, () => dispatchRequest(request))
-          : dispatchRequest(request),
+          ? sessionHibernation.dispatch(request, () => dispatchRequest(request, env?.outgoing))
+          : dispatchRequest(request, env?.outgoing),
       );
     },
   } as Parameters<typeof honoServe>[0]);
@@ -2621,7 +2716,7 @@ async function main() {
    * Original Hono fetch body, unchanged except for being moved into a named
    * function so the outer wrapper can run inside `withLogContext`.
    */
-  async function handleRequest(request: Request): Promise<Response> {
+  async function handleRequest(request: Request, outgoing?: import('./browser-host').BrowserHttpResponse): Promise<Response> {
     {
       const url = new URL(request.url);
       const pathname = url.pathname;
@@ -2676,10 +2771,13 @@ async function main() {
         return jsonResponse(body, status);
       }
       if (pathname === '/api/process/hibernate' && request.method === 'POST') {
+        if (browserHostPromise && (await browserHostPromise).browser.manual) {
+          return jsonResponse({ success: false, code: 'BROWSER_MANUAL' }, 423);
+        }
         return sessionHibernation.handle(request, getSessionEngine());
       }
       // Rust owns process-tree retirement. This bounded handshake lets the
-      // Global Sidecar checkpoint Browser identity before Windows closes its
+      // Session Sidecar drain browser operations before Windows closes its
       // Job Object; the generation header prevents a stale retirement from
       // shutting down a replacement process that reused the same port.
       if (
@@ -2710,46 +2808,33 @@ async function main() {
           );
         }
       }
-      if (
-        pathname === '/api/browser/session/retire' &&
-        request.method === 'POST'
-      ) {
-        const expectedGeneration =
-          process.env.MYAGENTS_SIDECAR_GENERATION?.trim();
-        const requestedGeneration = request.headers
-          .get('x-myagents-sidecar-generation')
-          ?.trim();
-        if (!expectedGeneration || requestedGeneration !== expectedGeneration) {
-          return jsonResponse(
-            { success: false, error: 'stale sidecar generation' },
-            409,
-          );
+      if (request.method === 'POST' && (pathname === '/api/session/browser' || pathname === '/api/browser/inspect')) {
+        const { hasValidInternalCliCredential } = await import('./external-cli-admission');
+        if (!hasValidInternalCliCredential(request)) return jsonResponse({ success: false }, 403);
+        if (pathname === '/api/browser/inspect') {
+          const { serverId } = await request.json().catch(() => ({}));
+          const server = getAllMcpServers().find(s => s.id === serverId);
+          if (!server || !getEnabledMcpServerIds().includes(server.id)) {
+            return jsonResponse({ success: false, code: 'BROWSER_DISABLED' });
+          }
+          const { inspectBrowser } = await import('./browser-host/diagnostic');
+          return jsonResponse(await inspectBrowser(server));
         }
-        const body = (await request.json().catch(() => null)) as {
-          productSessionId?: unknown;
+        const body = await request.json().catch(() => null) as {
+          action?: BrowserAction; sessionId?: string; instance?: string;
         } | null;
-        if (
-          typeof body?.productSessionId !== 'string' ||
-          !body.productSessionId.trim()
-        ) {
-          return jsonResponse(
-            { success: false, error: 'productSessionId is required' },
-            400,
-          );
+        const engine = getSessionEngine();
+        const sessionId = engine.getRuntimeIdentity().boundSessionId ?? engine.getCurrentSessionContext().sessionId;
+        if (!sessionId || body?.sessionId !== sessionId) return jsonResponse({ success: false }, 409);
+        if (!body.action || !['status', 'locate', 'takeover', 'resume', 'stop', 'close'].includes(body.action)) {
+          return jsonResponse({ success: false }, 400);
         }
-        try {
-          const browserHost = await ensureBrowserHost();
-          await browserHost.retireProductSession(body.productSessionId.trim());
-          return jsonResponse({ success: true });
-        } catch (error) {
-          return jsonResponse(
-            {
-              success: false,
-              error: error instanceof Error ? error.message : String(error),
-            },
-            500,
-          );
+        if (!browserHostPromise) {
+          return jsonResponse({ sessionId, revision: 0, page: 'idle', headless: false, active: false });
         }
+        const { browser } = await browserHostPromise;
+        if (browser.status().sessionId && browser.status().sessionId !== sessionId) return jsonResponse({ success: false }, 409);
+        return jsonResponse({ ...await browser.control(body.action, body.instance), sessionId });
       }
       // (removed) `POST /health/ready/retry` — pre-0.2.0 endpoint that reset
       // DeferredInitState to `pending` and returned 202 promising a re-run,
@@ -2806,14 +2891,11 @@ async function main() {
         return fr;
       }
 
-      // Runtime-only Streamable HTTP MCP data plane. The role gate admits
-      // this endpoint only on the Global Sidecar, and the Host validates a
-      // Rust-issued Session capability before creating any MCP connection or
-      // BrowserContext. It must be usable while Session runtimes are warming,
-      // so it intentionally precedes the deferred agent-state gate.
+      // Local discovery runs before the deferred gate. Tools recheck the
+      // active Session and selection immediately before Worker dispatch.
       if (pathname === '/mcp/playwright') {
         const browserHost = await ensureBrowserHost();
-        return browserHost.handleRequest(request);
+        return browserHost.handleRequest(request, outgoing);
       }
       // ── Deferred init gate ────────────────────────────────────────────────
       // All other routes depend on agent state (currentAgentDir, MCP servers,
@@ -3296,11 +3378,12 @@ async function main() {
               400,
             );
           }
+          const turn = taskTurnOrchestrator.admissionFor(taskId, queueId);
           const result = await stopOwnedTurnByQueueId(
             { kind: 'task', id: taskId },
             queueId,
           );
-          return jsonResponse(result, result.success ? 200 : 500);
+          return jsonResponse({ ...result, turnDispatched: turn?.admitted === true }, result.success ? 200 : 500);
         } catch (error) {
           return jsonResponse(
             {
@@ -3864,13 +3947,15 @@ async function main() {
       if (pathname === '/sessions' && request.method === 'GET') {
         try {
           const agentDirParam = url.searchParams.get('agentDir');
-          const sessions = agentDirParam
-            ? getSessionsByAgentDir(agentDirParam)
-            : getAllSessionMetadata();
+          const requested = [...new Set(url.searchParams.getAll('sessionId'))];
+          const sessions = listStoredSessions(agentDirParam, requested.length ? requested : undefined);
           // Apply the shared client projection (credential redaction + wire stats names).
           const safeSessions = [];
           for (const session of sessions) {
-            if (isHistoryVisibleSession(session)) safeSessions.push(toClientSessionMetadata(await normalizeSessionListPreview(session)));
+            if (!isHistoryVisibleSession(session)) continue;
+            // Exact reads match Rust metadata projection. Repairing a list
+            // preview can require loading an entire external transcript.
+            safeSessions.push(toClientSessionMetadata(requested.length ? session : await normalizeSessionListPreview(session)));
           }
           return jsonResponse({ success: true, sessions: safeSessions });
         } catch (error) {
@@ -3898,6 +3983,7 @@ async function main() {
           runtime?: string;
           runtimeSource?: RuntimeSource;
           seedMaxPermission?: boolean;
+          historyScope?: string;
           /** Rust marks an explicit selection separately from an inherited primary snapshot. */
           validateRuntimeSelection?: boolean;
           providerExecutionIdentity?: RuntimeBackedProviderIdentity;
@@ -4230,6 +4316,8 @@ async function main() {
         // Ordinary desktop births use their own Sidecar above and never wait here.
         const session = await createSession(agentDirValue, {
           ...baseSnapshot,
+          ...(typeof payload.historyScope === 'string' && /^team:[a-f0-9]{64}$/.test(payload.historyScope)
+            ? { historyScope: payload.historyScope } : {}),
           ...(selectedWorkspace ? {
             projectId: selectedWorkspace.projectId,
             relatedWorkspacePaths: selectedWorkspace.relatedWorkspacePaths,
@@ -4597,15 +4685,19 @@ async function main() {
             }
             payload.permissionMode = requestedPermissionMode;
           }
-          Object.assign(
-            updates,
-            buildSessionSnapshotPatchUpdates({
+          try {
+            Object.assign(updates, buildSessionSnapshotPatchUpdates({
               existing: existingMeta,
               payload,
               baseSnapshot,
               nowIso,
-            }),
-          );
+            }));
+          } catch (error) {
+            if (error instanceof SessionMcpSelectionError) {
+              return jsonResponse({ success: false, error: error.message }, error.status);
+            }
+            throw error;
+          }
 
           const expectedConfigSnapshotAt = existingMeta.configSnapshotAt;
           updated = await updateSessionMetadata(
@@ -5101,63 +5193,13 @@ async function main() {
       // GET /api/logs/export - Export recent unified logs as zip
       if (pathname === '/api/logs/export' && request.method === 'GET') {
         try {
-          const { readdirSync, statSync } = await import('fs');
-          const { join: joinPath } = await import('path');
-          const { homedir } = await import('os');
-          const logsDir = joinPath(homedir(), '.myagents', 'logs');
-
-          // Collect last 3 days of unified-*.log files
-          const now = Date.now();
-          const threeDaysMs = 3 * 24 * 60 * 60 * 1000;
-          const files = readdirSync(logsDir)
-            .filter((f) => f.startsWith('unified-') && f.endsWith('.log'))
-            .filter((f) => {
-              try {
-                return (
-                  now - statSync(joinPath(logsDir, f)).mtimeMs < threeDaysMs
-                );
-              } catch {
-                return false;
-              }
-            })
-            .sort();
-
-          if (files.length === 0) {
+          const zipPath = await exportRecentLogs(LOGS_DIR, join(homedir(), 'Desktop'));
+          if (!zipPath) {
             return jsonResponse(
               { success: false, error: '没有找到近3天的运行日志' },
               404,
             );
           }
-
-          // Output to Desktop
-          const desktopDir = joinPath(homedir(), 'Desktop');
-          const timestamp = new Date().toISOString().slice(0, 10);
-          const zipName = `MyAgents-logs-${timestamp}.zip`;
-          const zipPath = joinPath(desktopDir, zipName);
-
-          // Create zip using platform-appropriate command
-          const isWin = process.platform === 'win32';
-          const filePaths = files.map((f) => joinPath(logsDir, f));
-
-          // stdout/stderr must be ignored — zip/Compress-Archive emit per-file progress
-          // that can exceed the 64KB pipe buffer on large log sets and deadlock the
-          // child waiting for us to read.
-          if (isWin) {
-            const { default: AdmZip } = await import('adm-zip');
-            const zip = new AdmZip();
-            for (const filePath of filePaths) {
-              zip.addLocalFile(filePath);
-            }
-            zip.writeZip(zipPath);
-          } else {
-            // macOS/Linux: zip command
-            const proc = subprocessSpawn(['zip', '-j', zipPath, ...filePaths], {
-              stdout: 'ignore',
-              stderr: 'ignore',
-            });
-            await proc.exited;
-          }
-
           return jsonResponse({ success: true, path: zipPath });
         } catch (error) {
           return jsonResponse(
@@ -5333,6 +5375,17 @@ async function main() {
             },
             500,
           );
+        }
+      }
+
+      if (pathname === '/api/subscription/logout' && request.method === 'POST') {
+        const { hasValidInternalCliCredential } = await import('./external-cli-admission');
+        if (!hasValidInternalCliCredential(request)) return jsonResponse({ success: false }, 403);
+        try {
+          const result = await logoutSubscription();
+          return jsonResponse({ success: true, ...result });
+        } catch {
+          return jsonResponse({ success: false, error: 'Claude Code logout failed' }, 500);
         }
       }
 
@@ -5585,6 +5638,17 @@ async function main() {
               '[api/mcp/enable] Browser uses the application Browser Host',
             );
             return jsonResponse({ success: true });
+          }
+
+          if (server.id === STANDARD_PLAYWRIGHT_MCP_ID && server.isBuiltin) {
+            const { buildMcpStdioLaunchConfig } = await import('./utils/mcp-command');
+            try {
+              buildMcpStdioLaunchConfig(server);
+              return jsonResponse({ success: true });
+            } catch (error) {
+              return jsonResponse({ success: false, error: { type: 'invalid_config',
+                message: error instanceof Error ? error.message : 'Playwright unavailable' } });
+            }
           }
 
           // SSE/HTTP types: validate remote URL is reachable and protocol matches
@@ -11063,31 +11127,7 @@ async function main() {
           // The actual checklist lives in HEARTBEAT.md, not in config.
           // If the file body is empty/missing AND no system events → skip AI call.
           const heartbeatMdPath = join(currentAgentDir, 'HEARTBEAT.md');
-          let heartbeatMdContent = '';
-          try {
-            const rawContent = readFileSync(heartbeatMdPath, 'utf-8');
-            // Strip YAML frontmatter — only the body is used as prompt
-            heartbeatMdContent = stripYamlFrontmatter(rawContent);
-          } catch {
-            // File doesn't exist — create with descriptive frontmatter
-            try {
-              const defaultHeartbeat = `---
-description: >
-  心跳清单 — Agent 按心跳间隔定时苏醒时会读取本文件的正文部分作为指令执行。
-  正文为空时心跳会直接跳过，不请求 AI（节省 token）。
-  你可以在正文中写入需要 Agent 定期检查的任务、监控项或提醒事项。
----
-`;
-              writeFileSync(heartbeatMdPath, defaultHeartbeat, 'utf-8');
-              console.log(
-                `[im/heartbeat] Created HEARTBEAT.md with frontmatter at ${heartbeatMdPath}`,
-              );
-            } catch (writeErr) {
-              console.warn(
-                `[im/heartbeat] Failed to create HEARTBEAT.md: ${writeErr}`,
-              );
-            }
-          }
+          const heartbeatMdContent = stripYamlFrontmatter(readHeartbeatChecklist(heartbeatMdPath));
 
           // Drain pending system events from the in-memory queue. This is the
           // legacy transport buffer for non-cron events; cron events used to flow
@@ -11432,7 +11472,7 @@ description: >
           const runtimeType = engine.getRuntimeIdentity().runtime;
           const runtimeSessionId = getRuntimeSessionIdForRequest();
           const taskDispatchGuard = isAuto
-            ? createTaskDispatchGuard(taskId, queueId, managementSessionId)
+            ? createTaskDispatchGuard(taskId, queueId, managementSessionId, 'memory-update')
             : undefined;
           let skippedRecentActivity = false;
           const memoryDispatchGuard = taskDispatchGuard
@@ -11704,11 +11744,8 @@ description: >
           || body.sessionIds.some(id => typeof id !== 'string')) {
           return jsonResponse({ error: 'Expected up to 24 Session IDs.' }, 400);
         }
-        const { readSessionActivity } = await import('./session-observation');
-        const candidates = [...new Set<string>(body.sessionIds)]
-          .filter(id => getSessionMetadata(id)?.workerOrigin);
-        const states = await Promise.all(candidates.map(id => readSessionActivity(id, request.signal).catch(() => null)));
-        return jsonResponse({ running: states.flatMap(state => state?.state === 'running' ? [state.sessionId] : []) });
+        const { runningWorkerSessions } = await import('./session-engine/session-activity-reader');
+        return jsonResponse({ running: await runningWorkerSessions(body.sessionIds, request.signal) });
       }
 
       // POST /api/inbox/start — Fresh Session admission. Unlike ordinary
@@ -11899,7 +11936,8 @@ description: >
                 if (!validation.accepted) return { queued: false, error: validation.error };
                 images = await channelHandoffImages(handoff, sessionMeta?.agentDir ?? currentAgentDir ?? process.cwd(), eventId);
               }
-              if (sessionMeta?.historyScope?.startsWith('peer:') && sessionMeta.historyScope !== inboxMeta?.historyScope) {
+              if ((sessionMeta?.historyScope?.startsWith('peer:') || sessionMeta?.historyScope?.startsWith('team:')) &&
+                  sessionMeta.historyScope !== inboxMeta?.historyScope) {
                 const { historyDispatchGuard } = await import('./session-history');
                 beforeDispatch = historyDispatchGuard(sessionId, inboxMeta?.historyScope, beforeDispatch);
               }
@@ -12036,18 +12074,12 @@ description: >
     `[startup] Sidecar HTTP server ready on http://127.0.0.1:${port}`,
   );
 
-  // Pattern 2 §2.3.1 — Start the periodic GC for spilled large-value refs.
-  // Runs every 60s; reaps any ref past its TTL (default 1h). The timer is
-  // unref'd inside startRefsGc, so it doesn't keep the event loop alive.
-  void import('./utils/large-value-store')
-    .then(({ startRefsGc }) => {
-      startRefsGc(60_000);
-    })
-    .catch((err) => {
-      console.warn(
-        `[refs] failed to start GC: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
+  // One periodic sweep per shared refs directory, including single-process dev.
+  if (sidecarRoleLabel !== 'session') {
+    void import('./utils/large-value-store')
+      .then(({ startRefsGc }) => startRefsGc())
+      .catch(err => console.warn('[refs] failed to start GC', err));
+  }
 
   // ── Deferred heavy init ─────────────────────────────────────────────────
   // Runs AFTER honoServe has bound the port. Rust's TCP health check now
@@ -12144,10 +12176,11 @@ description: >
             const { migrateAgentRuntimePreferences } = await import(
               './migrations/migrate-runtime-bindings'
             );
-            const { migrateSessionRuntimeBindings } = await import(
+            const { migrateSessionRuntimeBindings, resumeSessionRemovals } = await import(
               './SessionStore'
             );
             const agentResult = await migrateAgentRuntimePreferences();
+            await resumeSessionRemovals();
             const sessionResult = await migrateSessionRuntimeBindings();
             console.log(
               `[migration] Runtime bindings: agents=${agentResult.migratedAgents} incompatibleAgents=${agentResult.incompatibleAgentIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,

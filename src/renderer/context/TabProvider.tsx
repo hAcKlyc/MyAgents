@@ -167,7 +167,7 @@ import { useTranscriptSaveToast } from './useTranscriptSaveToast';
 import { TranscriptPage } from './transcriptPage';
 import { applyTranscriptDisplayOperation } from './transcriptDisplay';
 import {
-  applyTranscriptToolDisplayEvent,
+  transcriptToolBatchUpdater,
   TRANSCRIPT_TOOL_DISPLAY_EVENTS,
 } from './transcriptToolDisplay';
 import type {
@@ -509,7 +509,7 @@ function wireAssistantToStreamingMessage(
   return {
     id: message.id,
     role: 'assistant',
-    content: normalizeSessionMessageContent(message.content),
+    content: normalizeSessionMessageContent(message.content, message.role),
     timestamp: new Date(message.timestamp),
     sdkUuid: message.sdkUuid,
     runtimeTurnAnchor: message.runtimeTurnAnchor,
@@ -544,7 +544,7 @@ function wireSessionMessageToMessage(message: WireSessionMessage): Message {
   return {
     id: message.id,
     role: message.role,
-    content: normalizeSessionMessageContent(message.content),
+    content: normalizeSessionMessageContent(message.content, message.role),
     timestamp: new Date(message.timestamp),
     sdkUuid: message.sdkUuid,
     runtimeTurnAnchor: message.runtimeTurnAnchor,
@@ -757,11 +757,12 @@ interface TabProviderProps {
   sidecarConfigDisposition?: import("@/features/chat/tabContract").SidecarConfigDisposition;
   /** Whether this Tab is currently visible — fed into TabActiveContext for useTabActive() consumers */
   isActive?: boolean;
+  surfaceAvailable?: boolean;
   /** Callback when generating state changes (for close confirmation) */
   parking?: import('@/features/chat/tabContract').ChatTab['parking'];
   onParkingIdle?: (tabId: string, idle: boolean) => void;
   onTabWakeSettled?: (tabId: string, sessionId: string, restored: boolean) => void;
-  onGeneratingChange?: (isGenerating: boolean) => void;
+  onGeneratingChange?: (isGenerating: boolean | undefined, waitingForUser: boolean) => void;
   /** Callback when sessionId changes (e.g., backend creates real session from pending-xxx) */
   onSessionIdChange?: (
     newSessionId: string,
@@ -1002,6 +1003,7 @@ export default function TabProvider({
   sessionTitle,
   sidecarConfigDisposition = 'push',
   isActive,
+  surfaceAvailable = true,
   parking, onParkingIdle, onTabWakeSettled,
   onGeneratingChange,
   onSessionIdChange,
@@ -1151,6 +1153,8 @@ export default function TabProvider({
     null,
   );
   const streamingMessageRef = useRef<Message | null>(null);
+  const presenting = (isActive ?? true) && surfaceAvailable;
+  const presentingRef = useRef(presenting);
 
   // State and ref share one update entry, including terminal and steer drains.
   const setStreamingMessage = useCallback(
@@ -1159,8 +1163,10 @@ export default function TabProvider({
         typeof action === 'function'
           ? action(streamingMessageRef.current)
           : action;
-        streamingMessageRef.current = next;
-      rawSetStreamingMessage(next);
+      streamingMessageRef.current = next;
+      // History, acceptance, terminal and interaction state have non-visual
+      // consumers. Suppress only the in-progress assistant presentation.
+      if (presentingRef.current || next === null) rawSetStreamingMessage(next);
     },
     [],
   );
@@ -1545,15 +1551,17 @@ export default function TabProvider({
   // shared deterministic first-query title at the accepted-user boundary and
   // displays later backend title changes.
 
-  // Notify parent when generating state changes (for close confirmation)
+  const waitingForUser = Boolean(pendingPermission || pendingAskUserQuestion
+    || (pendingExitPlanMode && !pendingExitPlanMode.resolved)
+    || (pendingEnterPlanMode && !pendingEnterPlanMode.resolved));
   useEffect(() => {
-    onGeneratingChangeRef.current?.(isLoading);
-  }, [isLoading]);
+    // An unattached or disconnected Tab cannot certify that a shared
+    // session is idle. Keep positive local signals while the stream recovers.
+    onGeneratingChangeRef.current?.(isLoading || isConnected ? isLoading : undefined, waitingForUser);
+  }, [isConnected, isLoading, waitingForUser]);
 
   const idleForParking = isConnected && sessionState === 'idle' && !isLoading && !isSessionLoading
-    && !queuedMessages.length && !pendingPermission && !pendingAskUserQuestion
-    && !(pendingExitPlanMode && !pendingExitPlanMode.resolved)
-    && !(pendingEnterPlanMode && !pendingEnterPlanMode.resolved);
+    && !queuedMessages.length && !waitingForUser;
   useEffect(() => {
     if (!parking) onParkingIdle?.(tabId, idleForParking);
   }, [parking, tabId, onParkingIdle, idleForParking]);
@@ -2592,17 +2600,32 @@ export default function TabProvider({
     const events = pendingTranscriptToolEventsRef.current;
     pendingTranscriptToolEventsRef.current = [];
     if (!events.length) return;
-    updateDisplayedMessages((message) =>
-      events.reduce(
-        (row, event) =>
-          applyTranscriptToolDisplayEvent(row, event.eventName, event.data),
-        message,
-      ),
-    );
+    updateDisplayedMessages(transcriptToolBatchUpdater(events));
   }, [updateDisplayedMessages]);
 
+  useLayoutEffect(() => {
+    presentingRef.current = presenting;
+    // A minimized WebView may not receive another animation frame. Drain
+    // before hiding and commit any partial hidden batch before painting.
+    flushPendingTextNow();
+    flushTranscriptToolEvents();
+    flushAllPendingToolDeltas();
+    if (presenting) rawSetStreamingMessage(streamingMessageRef.current);
+  }, [presenting, flushPendingTextNow, flushTranscriptToolEvents, flushAllPendingToolDeltas]);
+
   // Handle SSE events
-  const retainFailedQueuedMessage = useCallback((message: WireSessionMessage) => {
+  const settleCancelledDesktopMessage = useCallback((receipt: {
+    clientRequestId?: string | null; failedUserMessage?: WireSessionMessage;
+  }) => {
+    const message = receipt.failedUserMessage;
+    if (!message) {
+      const id = receipt.clientRequestId;
+      if (id && pendingDesktopMessagesRef.current.some(row => row.metadata?.clientRequestId === id)) {
+        setPendingDesktopMessages(rows => rows.filter(row =>
+          row.deliveryStatus !== 'sending' || row.metadata?.clientRequestId !== id));
+      }
+      return;
+    }
     const failed = { ...wireSessionMessageToMessage(message), deliveryStatus: 'failed' as const };
     const clientRequestId = failed.metadata?.clientRequestId;
     setPendingDesktopMessages(rows => [
@@ -2614,17 +2637,25 @@ export default function TabProvider({
 
   const applySseEvent = useCallback(
     (eventName: string, data: unknown) => {
-      if (eventName.startsWith('chat:') && eventName !== 'chat:log') executionObservationRef.current += 1;
+      // A title or a system notice cannot supersede a stop acknowledgement.
+      if (eventName.startsWith('chat:') && eventName !== 'chat:log' &&
+          eventName !== 'chat:session-title-changed' && eventName !== 'chat:system-status') {
+        executionObservationRef.current += 1;
+      }
       const isV2 =
         transcriptSessionIdRef.current !== null &&
         shouldAcceptInteractiveEvent(transcriptSessionIdRef.current);
+      if (!presentingRef.current && !eventName.endsWith('-delta')) {
+        if (pendingTranscriptToolEventsRef.current.length) flushTranscriptToolEvents();
+        if (!isV2) flushAllPendingToolDeltas();
+      }
       if (isV2 && TRANSCRIPT_TOOL_DISPLAY_EVENTS.has(eventName)) {
         pendingTranscriptToolEventsRef.current.push({ eventName, data });
         if (
           eventName.endsWith('-delta') &&
           pendingTranscriptToolEventsRef.current.length < 64
         ) {
-          if (transcriptToolRafRef.current === null) {
+          if (presentingRef.current && transcriptToolRafRef.current === null) {
             const pending = pendingTranscriptToolEventsRef.current;
             transcriptToolRafRef.current = requestAnimationFrame(() => {
               if (pendingTranscriptToolEventsRef.current === pending)
@@ -2666,7 +2697,8 @@ export default function TabProvider({
                 ? { ...previous, streamingTextActive: true }
                 : previous,
             );
-            startRevealLoop();
+            if (presentingRef.current) startRevealLoop();
+            else flushPendingTextNow();
             break;
           }
           flushPendingTextNow();
@@ -3014,7 +3046,7 @@ export default function TabProvider({
 
           // Replayed assistant messages are completed — mark thinking blocks as isComplete
           // so the UI doesn't show a spinner on them.
-          let replayContent = normalizeSessionMessageContent(msg.content);
+          let replayContent = normalizeSessionMessageContent(msg.content, msg.role);
           if (
             !isV2 &&
             msg.role === 'assistant' &&
@@ -3187,15 +3219,25 @@ export default function TabProvider({
           // System status from SDK (e.g., 'compacting' for context compression)
           const payload = data as {
             status: string | null;
-            compactResult?: 'success' | 'failed';
+            compactResult?: 'success' | 'failed' | 'unconfirmed';
             compactError?: string;
           } | null;
           setSystemStatus(payload?.status ?? null);
+          if (payload?.status === 'compacting:interruptible') {
+            // A queued command can start after the previous result was posted.
+            setSystemNotice(previous => previous?.kind === 'compact' ? null : previous);
+          }
           if (payload?.compactResult === 'success') {
             setSystemNotice({
               kind: 'compact',
               level: 'success',
               message: appText('tabProvider.compactSuccess'),
+            });
+          } else if (payload?.compactResult === 'unconfirmed') {
+            setSystemNotice({
+              kind: 'compact',
+              level: 'warning',
+              message: appText('tabProvider.compactUnconfirmed'),
             });
           } else if (payload?.compactResult === 'failed') {
             const message =
@@ -3285,7 +3327,8 @@ export default function TabProvider({
             // clobbered back to false, making the next chunk spawn a second message.
             isStreamingRef.current = true;
             adoptedStreamRef.current = false;
-            startRevealLoop();
+            if (presentingRef.current) startRevealLoop();
+            else flushPendingTextNow();
             break;
           }
 
@@ -3310,7 +3353,8 @@ export default function TabProvider({
               ? { ...prev, streamingTextActive: true }
               : prev,
           );
-          startRevealLoop();
+          if (presentingRef.current) startRevealLoop();
+          else flushPendingTextNow();
           break;
         }
 
@@ -3605,7 +3649,9 @@ export default function TabProvider({
           buf.fragments.push(delta);
           if (!buf.flushScheduled) {
             buf.flushScheduled = true;
-            requestAnimationFrame(() => flushPendingToolInputDelta(toolId));
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingToolInputDelta(toolId));
+            else if (buf.fragments.length >= 64) flushPendingToolInputDelta(toolId);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -3781,7 +3827,9 @@ export default function TabProvider({
           if (!buf.flushScheduled) {
             buf.flushScheduled = true;
             const toolUseId = payload.toolUseId;
-            requestAnimationFrame(() => flushPendingToolResultDelta(toolUseId));
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingToolResultDelta(toolUseId));
+            else if (buf.fragments.length >= 64) flushPendingToolResultDelta(toolUseId);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -4668,9 +4716,9 @@ export default function TabProvider({
             buf.flushScheduled = true;
             const parent = payload.parentToolUseId;
             const tool = payload.toolId;
-            requestAnimationFrame(() =>
-              flushPendingSubagentToolInputDelta(bufKey, parent, tool),
-            );
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingSubagentToolInputDelta(bufKey, parent, tool));
+            else if (buf.fragments.length >= 64) flushPendingSubagentToolInputDelta(bufKey, parent, tool);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -4727,9 +4775,9 @@ export default function TabProvider({
             buf.flushScheduled = true;
             const parent = payload.parentToolUseId;
             const tool = payload.toolUseId;
-            requestAnimationFrame(() =>
-              flushPendingSubagentToolResultDelta(bufKey, parent, tool),
-            );
+            if (presentingRef.current) requestAnimationFrame(() => flushPendingSubagentToolResultDelta(bufKey, parent, tool));
+            else if (buf.fragments.length >= 64) flushPendingSubagentToolResultDelta(bufKey, parent, tool);
+            else buf.flushScheduled = false;
           }
           break;
         }
@@ -5449,8 +5497,8 @@ export default function TabProvider({
             console.log(
               `[TabProvider] queue:cancelled queueId=${payload.queueId}`,
             );
+            settleCancelledDesktopMessage(payload);
             if (payload.failedUserMessage) {
-              retainFailedQueuedMessage(payload.failedUserMessage);
               startedQueueIdsRef.current.add(payload.queueId);
               setTimeout(() => startedQueueIdsRef.current.delete(payload.queueId), 5000);
             }
@@ -5571,7 +5619,7 @@ export default function TabProvider({
       setHistoryMessages,
       updateDisplayedMessages,
       flushTranscriptToolEvents,
-      retainFailedQueuedMessage,
+      settleCancelledDesktopMessage,
     ],
   );
 
@@ -5696,8 +5744,8 @@ export default function TabProvider({
       if (eventName === 'queue:cancelled' && (decision.action === 'buffer' || decision.action === 'resync')) {
         // The snapshot covers queue membership. A delivered retry row is local
         // presentation and must survive even when the snapshot covers this revision.
-        const cancellation = data as { failedUserMessage?: WireSessionMessage } | null;
-        if (cancellation?.failedUserMessage) retainFailedQueuedMessage(cancellation.failedUserMessage);
+        const cancellation = data as { clientRequestId?: string; failedUserMessage?: WireSessionMessage } | null;
+        if (cancellation) settleCancelledDesktopMessage(cancellation);
       }
       if (decision.action === 'apply') {
         applySseEvent(eventName, data);
@@ -5708,7 +5756,7 @@ export default function TabProvider({
         );
       }
     },
-    [applySseEvent, beginPersistedRestore, discardOlderRequest, retainFailedQueuedMessage, shouldAcceptInteractiveEvent],
+    [applySseEvent, beginPersistedRestore, discardOlderRequest, settleCancelledDesktopMessage, shouldAcceptInteractiveEvent],
   );
 
   // Connect serializer: each caller's task chains onto the *previous*
@@ -6416,6 +6464,12 @@ export default function TabProvider({
         if (stopTimeoutRef.current) clearTimeout(stopTimeoutRef.current);
         stopTimeoutRef.current = null;
         const targetId = currentSessionIdRef.current;
+        // An SSE disconnect can hide the cancellation of a direct send.
+        // Only reconcile already-acknowledged rows that existed at this click.
+        const acknowledged = new Set(pendingDesktopMessagesRef.current.filter(row => {
+            const id = row.metadata?.clientRequestId;
+            return row.deliveryStatus === 'sending' && id && !queueReceiptsRef.current.has(id);
+        }));
         const previousState = sessionState;
         setSessionState('stopping');
         const refreshState = async () => {
@@ -6435,6 +6489,11 @@ export default function TabProvider({
                 setSessionState(state.sessionState);
                 isSessionActiveRef.current = state.isBusy;
                 setIsLoading(state.isBusy);
+                if (state.isBusy === false && state.sessionState === 'idle' && acknowledged.size) {
+                    setPendingDesktopMessages(rows => rows.map(row => acknowledged.has(row)
+                        ? { ...row, deliveryStatus: 'failed', deliveryUnconfirmed: true }
+                        : row));
+                }
                 if (!state.isBusy && state.completionTerminal) {
                     const status = state.completionTerminal.status;
                     moveStreamingToHistory(status === 'complete' ? 'completed' : status === 'error' ? 'failed' : 'stopped');
@@ -6467,7 +6526,7 @@ export default function TabProvider({
             if (currentSessionIdRef.current === targetId) setAgentError(error instanceof Error ? error.message : String(error));
             return { success: false, alreadyStopped: false };
         }
-    }, [apiGetJson, postJson, tabId, sessionState, moveStreamingToHistory, clearRuntimePlanTodos, setAgentError]);
+    }, [apiGetJson, postJson, tabId, sessionState, moveStreamingToHistory, clearRuntimePlanTodos, setAgentError, setPendingDesktopMessages]);
 
   // Read and project the current Tab's persisted Session. This internal
   // function accepts an explicit target only so fence-driven recovery can
@@ -6830,6 +6889,14 @@ export default function TabProvider({
       consumeTranscriptSaveStatus,
     ],
   );
+  // The initial HTTP page can arrive before the SSE transport. Only V2
+  // needs a live connection to reconcile changes while paging.
+  const canLoadHistoryPage = useCallback(() => {
+    const sid = currentSessionIdRef.current;
+    return !!sid && !liveRevisionFenceRef.current.restoring &&
+      (transcriptSessionIdRef.current !== sid || connectedRef.current);
+  }, []);
+
   // Fetch the page of messages immediately older than the one currently at
   // the top of the history. Called by MessageList when Virtuoso's
   // viewport approaches or reaches the top. Safe to call repeatedly — the current request
@@ -6844,10 +6911,10 @@ export default function TabProvider({
       const sid = currentSessionIdRef.current;
       const oldest = historyMessagesRef.current[0];
       const target = options?.window;
-      if (!sid || !oldest || (!target && !hasMoreBeforeRef.current) || liveRevisionFenceRef.current.restoring) return;
+      if (!sid || !oldest || (!target && !hasMoreBeforeRef.current) || !canLoadHistoryPage()) return;
       const speculative = options?.action === 'prefetch';
       const v2 = transcriptSessionIdRef.current === sid;
-      if ((speculative && !v2) || (v2 && !connectedRef.current)) return;
+      if (speculative && !v2) return;
       const token = liveRevisionFenceRef.current.restoreToken;
       const generation = sseRef.current?.getConnectionGeneration() ?? 0;
       let request = olderRequest.current;
@@ -6960,7 +7027,7 @@ export default function TabProvider({
           olderRequest.current = null;
         }
       }
-    }, [apiGetJson, discardOlderRequest, setHistoryMessages, tabId],
+    }, [apiGetJson, canLoadHistoryPage, discardOlderRequest, setHistoryMessages, tabId],
   );
 
   // Auto-refresh session when a cron task completes and writes data to the session
@@ -7544,6 +7611,7 @@ export default function TabProvider({
       sendMessage,
       stopResponse,
       retryCurrentSessionRestore,
+      canLoadHistoryPage,
       loadOlderMessages,
       resetSession,
       adoptMigratedSession,
@@ -7605,6 +7673,7 @@ export default function TabProvider({
       sendMessage,
       stopResponse,
       retryCurrentSessionRestore,
+      canLoadHistoryPage,
       loadOlderMessages,
       resetSession,
       adoptMigratedSession,

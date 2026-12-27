@@ -19,6 +19,54 @@ export interface UpdateStatus {
 export type CheckUpdateResult = 'up-to-date' | 'downloading' | 'ready' | 'error';
 export type RestartUpdateResult = 'ok' | 'network-error' | 'version-mismatch' | 'target-changed' | 'blocked' | 'error';
 type Availability = { kind: 'unknown' | 'current' | 'error' } | { kind: 'available'; version: string };
+type UpdateCheckOutcome = 'up_to_date' | 'downloading' | 'ready' | 'failed' | 'error';
+
+const UPDATE_CHECK_DAILY_KEY = 'myagents_update_check_last_report';
+let lastPeriodicReportSignature: string | null = null;
+
+function localDateStamp(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function classifyPeriodicUpdateOutcome(status: UpdateStatus): {
+  outcome: UpdateCheckOutcome;
+  version: string | null;
+} {
+  if (inFlight(status)) {
+    return { outcome: 'downloading', version: status.transfer?.version ?? null };
+  }
+  if (status.ready) {
+    return { outcome: 'ready', version: status.ready };
+  }
+  if (status.transfer?.stage === 'failed') {
+    return { outcome: 'failed', version: status.transfer.version };
+  }
+  return { outcome: 'up_to_date', version: null };
+}
+
+function shouldReportPeriodicUpdateCheck(outcome: UpdateCheckOutcome, version: string | null): boolean {
+  const day = localDateStamp();
+  const signature = `${day}:${outcome}:${version ?? ''}`;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (localStorage.getItem(UPDATE_CHECK_DAILY_KEY) === signature) {
+        return false;
+      }
+      localStorage.setItem(UPDATE_CHECK_DAILY_KEY, signature);
+      lastPeriodicReportSignature = signature;
+      return true;
+    }
+  } catch {
+    // Ignore storage unavailability; fall back to in-memory dedupe.
+  }
+  if (lastPeriodicReportSignature === signature) return false;
+  lastPeriodicReportSignature = signature;
+  return true;
+}
 
 const empty: UpdateStatus = { revision: -1, ready: null, transfer: null };
 const canUpdate = () => isTauriEnvironment() && !isLinuxDesktop();
@@ -117,14 +165,25 @@ export function useUpdater() {
     const task = invoke<UpdateStatus>('check_and_download_update')
       .then((result): CheckUpdateResult => {
         receive(result);
-        if (inFlight(latest.current)) return 'downloading';
-        if (latest.current.ready) return 'ready';
-        if (latest.current.transfer?.stage === 'failed') return 'error';
+        if (inFlight(latest.current)) {
+          track('update_check', { outcome: 'downloading', trigger: 'manual' });
+          return 'downloading';
+        }
+        if (latest.current.ready) {
+          track('update_check', { outcome: 'ready', trigger: 'manual' });
+          return 'ready';
+        }
+        if (latest.current.transfer?.stage === 'failed') {
+          track('update_check', { outcome: 'failed', trigger: 'manual' });
+          return 'error';
+        }
         setAvailability({ kind: 'current' });
+        track('update_check', { outcome: 'up_to_date', trigger: 'manual' });
         return 'up-to-date';
       })
       .catch((): CheckUpdateResult => {
         if (!latest.current.ready && !latest.current.transfer) setAvailability({ kind: 'error' });
+        track('update_check', { outcome: 'error', trigger: 'manual' });
         return 'error';
       })
       .finally(() => {
@@ -188,9 +247,17 @@ export function useUpdater() {
             && !result.ready && !result.transfer) {
           setAvailability({ kind: 'current' });
         }
-        track('update_check');
+        const { outcome, version } = classifyPeriodicUpdateOutcome(latest.current);
+        if (shouldReportPeriodicUpdateCheck(outcome, version)) {
+          track('update_check', { outcome, trigger: 'periodic' });
+        }
       }).catch(err => {
-        if (err !== 'UPDATER_DISABLED_IN_DEVELOPMENT') console.error('[useUpdater] Periodic check failed:', err);
+        if (err !== 'UPDATER_DISABLED_IN_DEVELOPMENT') {
+          console.error('[useUpdater] Periodic check failed:', err);
+          if (shouldReportPeriodicUpdateCheck('error', null)) {
+            track('update_check', { outcome: 'error', trigger: 'periodic' });
+          }
+        }
       });
     }, 30 * 60 * 1000);
     return () => { ac.abort(); clearInterval(interval); };

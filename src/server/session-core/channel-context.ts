@@ -10,7 +10,6 @@ import {
   type ChannelContext,
   type ChannelFacts,
 } from "../../shared/channelContext";
-import { readChannelScope } from "../tools/channel-messaging";
 import type { TurnChannelDelivery } from "./channel-delivery";
 
 const channelSchema = z.object({
@@ -24,8 +23,9 @@ const channelSchema = z.object({
   ),
   mediaTypes: z.array(z.enum(["image", "file"])),
 });
-const scopeSchema = z.object({
+export const channelScopeSchema = z.object({
   isPrimarySession: z.boolean().optional(),
+  isTeamPrimary: z.boolean().optional(),
   primaryAgentId: z.string().min(1).optional(),
   primaryBindings: z.array(z.object({channelId: z.string(), sessionKey: z.string(), sourceId: z.string().optional()})).optional(),
   liveSiblingSessionIds: z.array(z.string()).optional(),
@@ -181,7 +181,7 @@ export type ChannelTurnSnapshot = {
   /** Only a real inbound message identifies the source. The default notification
    * target of a desktop or scheduled turn is never an authority. */
   inboundConversation?: { channelId: string; sessionKey: string };
-  scope: z.infer<typeof scopeSchema>;
+  scope: z.infer<typeof channelScopeSchema>;
   startedAt: string;
   timezone: string;
   askUserQuestion: AskUserQuestionHostCapability;
@@ -223,51 +223,6 @@ export function isSingleChannelText(inbound: ChannelInbound): boolean {
     && !data?.attachments.length && !data?.platformContext.length && !data?.history.length;
 }
 
-export async function captureChannelTurn(
-  askUserQuestion: AskUserQuestionHostCapability,
-  inbound?: ChannelInbound,
-  admitted?: AdmittedChannelOrigin,
-): Promise<ChannelTurnSnapshot | null> {
-  const scope = await readChannelScope(inbound?.originSessionKey
-    ? { originChannelId: inbound.channelId, originSessionKey: inbound.originSessionKey }
-    : undefined);
-  if (!scope) return null;
-  const parsed = scopeSchema.parse(scope);
-  // A rotation can remove the live route while a previously accepted input
-  // still owns its exact origin. Resolve the current primary role separately.
-  if (inbound?.originSessionKey && (!parsed.defaultTarget || parsed.conversationRef?.channelId !== inbound.channelId
-    || parsed.conversationRef?.sessionKey !== inbound.originSessionKey)) {
-    if (!admitted) throw new Error("channel_context_invalid: IM event and Session binding disagree");
-    const { channel, defaultTarget, conversationRef, sourceType, bindingName } = admitted;
-    if (!parsed.channels.some(candidate => candidate.channelId === channel.channelId)) {
-      parsed.channels.push(channel);
-    }
-    Object.assign(parsed, { defaultTarget, conversationRef, sourceType, bindingName });
-  }
-  if (!parsed.defaultTarget && !parsed.isPrimarySession) return null;
-  if (parsed.defaultTarget && !parsed.channels.some((channel) => channel.channelId === parsed.defaultTarget!.channelId))
-    throw new Error("channel_context_invalid: binding has no matching connection");
-  return {
-    scope: parsed,
-    ...(inbound?.originSessionKey ? { inboundConversation: {
-      channelId: inbound.channelId, sessionKey: inbound.originSessionKey,
-    } } : {}),
-    startedAt: new Date().toISOString(),
-    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-    askUserQuestion,
-  };
-}
-
-export async function admitChannelOrigin(inbound: ChannelInbound): Promise<AdmittedChannelOrigin | undefined> {
-  if (!inbound.originSessionKey) return undefined;
-  const snapshot = await captureChannelTurn("none", inbound);
-  if (!snapshot) return undefined;
-  const { channels, defaultTarget, conversationRef, sourceType, bindingName } = snapshot.scope;
-  const channel = channels.find(candidate => candidate.channelId === inbound.channelId);
-  if (!channel) throw new Error("channel_context_invalid: binding has no matching connection");
-  return { channel, defaultTarget, conversationRef, sourceType, bindingName };
-}
-
 export function effectiveChannelDelivery(
   snapshot: ChannelTurnSnapshot | null,
   owner: TurnChannelDelivery,
@@ -296,6 +251,11 @@ export function channelContextForInput(
       "channel_context_invalid: IM event and Session binding disagree",
     );
   const isIm = source === "im";
+  // One Channel can have several bound peers. Delivery mode belongs to
+  // the Channel, while names, peer IDs and send authority stay private.
+  const primaryChannels = scope.isPrimarySession && !isIm
+    ? new Set(scope.primaryBindings?.map(binding => binding.channelId))
+    : undefined;
   const group = scope.sourceType === "group";
   const facts: ChannelFacts = {
     connection: channel
@@ -373,7 +333,11 @@ export function channelContextForInput(
   return {
     facts,
     isPrimarySession: scope.isPrimarySession,
-    primaryFanout: scope.isPrimarySession && delivery.assistant !== 'none' && delivery.assistant !== 'reply-router'
+    bindingModes: primaryChannels && primaryChannels.size > 1
+      ? scope.channels.filter(item => primaryChannels.has(item.channelId))
+          .map(({ channelId, platform, mode }) => ({ channelId, platform, deliveryMode: mode }))
+      : undefined,
+    primaryFanout: scope.isPrimarySession && !scope.isTeamPrimary && delivery.assistant !== 'none' && delivery.assistant !== 'reply-router'
       ? delivery.assistant : undefined,
     data: isIm ? inbound!.data : emptyChannelContextData(),
     configuredInstructions: isIm ? inbound!.configuredInstructions : undefined,

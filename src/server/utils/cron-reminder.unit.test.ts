@@ -7,7 +7,7 @@ describe('buildCronTaskReminder', () => {
     const wrapped = buildCronTaskReminder({
       taskId: 'cron_123',
       prompt: 'Goal: polish the wiki',
-      aiCanExit: true,
+      aiCanExit: true, turn: 'turn-123',
       scheduleKind: 'cron',
       runMode: 'single_session',
       executionNumber: 2,
@@ -24,23 +24,40 @@ describe('buildCronTaskReminder', () => {
       'scheduleKind: cron',
       'runMode: single_session',
       'executionNumber: 2',
-        'intervalMinutes: 30',
         'allowExit: true',
+        'Recurring schedule. A tick is an opportunity to run. Check the existing Task before arranging another follow-up.',
         '',
         'Task collaboration:',
         '- Normal assistant output is not copied into the local Task timeline automatically.',
         '- If a result, issue, lesson, or question is worth preserving across Task Sessions, append an explicit local Task comment with:',
         '  myagents task comment --body-file <path>',
         '- Do not record every assistant response; use comments only for durable Task-level collaboration.',
+        'Check the latest user instructions before acting. Report unresolved work honestly when time or runs run out. Never extend your own budget.',
         '',
         'If this MyAgents scheduled task goal is complete and future executions should stop, run:',
-      '  myagents task exit --reason "<brief reason>"',
+      '  myagents task exit --turn turn-123 --reason "<brief reason>" --json',
       '',
       'The command is bound to the current cron execution context; do not pass a task id.',
       '</CRON_TASK>',
       '</system-reminder>',
       'Goal: polish the wiki',
     ].join('\n'));
+  });
+
+  it.each([
+    ['at', 15, false],
+    ['cron', 15, false],
+    ['every', 30, true],
+    ['every', undefined, false],
+    [undefined, undefined, false],
+  ] as const)('reports only real fixed intervals for %s / %s', (scheduleKind, intervalMinutes, showInterval) => {
+    const wrapped = buildCronTaskReminder({
+      taskId: 'task', prompt: 'Check status', aiCanExit: false, scheduleKind, intervalMinutes,
+    });
+    expect(wrapped.includes('intervalMinutes:')).toBe(showInterval);
+    if (showInterval) expect(wrapped).toContain('intervalMinutes: 30');
+    expect(wrapped.includes('One-shot schedule')).toBe(scheduleKind === 'at');
+    expect(wrapped.includes('Recurring schedule')).toBe(scheduleKind === 'every' || scheduleKind === 'cron');
   });
 
   it('nests escaped Detector handoff as untrusted data inside CRON_TASK', () => {

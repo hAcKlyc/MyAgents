@@ -2,6 +2,8 @@ import { useTranslation } from 'react-i18next';
 
 import type { AppearanceMode } from '@/theme';
 
+import './AppearanceModeControl.css';
+
 interface AppearanceModeControlProps {
   value: AppearanceMode;
   onChange: (mode: AppearanceMode) => void;
@@ -10,24 +12,21 @@ interface AppearanceModeControlProps {
 export function AppearanceModeControl({ value, onChange }: AppearanceModeControlProps) {
   const { t } = useTranslation('settings');
   return (
-    <div className="mt-4 flex items-center justify-between gap-4">
-      <div className="flex-1 pr-4">
-        <p className="text-sm font-medium text-[var(--ink)]">{t('general.appearanceModeTitle')}</p>
-        <p className="mt-0.5 text-xs text-[var(--ink-muted)]">{t('general.appearanceModeDescription')}</p>
-      </div>
-      <div className="flex shrink-0 gap-0.5 rounded-full bg-[var(--paper-inset)] p-0.5">
+    <div className="settings-row appearance-row">
+      <p className="settings-label">{t('general.appearanceModeTitle')}</p>
+      <div className="appearance-options" role="group" aria-label={t('general.appearanceModeTitle')}>
         {(['system', 'light', 'dark'] as const).map((mode) => (
           <button
             key={mode}
             type="button"
             aria-pressed={value === mode}
             onClick={() => onChange(mode)}
-            className={`rounded-full px-3 py-1 text-xs font-medium transition-all ${
-              value === mode
-                ? 'bg-[var(--paper-elevated)] text-[var(--ink)] shadow-sm'
-                : 'text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]'
-            }`}
+            className="flex min-w-0 flex-col items-center gap-2 rounded-lg text-xs text-[var(--ink-muted)] hover:text-[var(--ink)] aria-pressed:font-medium aria-pressed:text-[var(--ink)]"
           >
+            <span className="appearance-preview" aria-hidden="true">
+              {mode !== 'dark' && <span className="appearance-scene" />}
+              {mode !== 'light' && <span className="appearance-scene appearance-night" />}
+            </span>
             {t(`general.appearanceMode.${mode}`)}
           </button>
         ))}

@@ -2,7 +2,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   canResumeProviderHistoryForSwitch,
-  isExistingSessionSwitch,
   isPinnedProviderUnavailable,
   isResetSessionBirth,
   resolveBuiltinPermissionMode,
@@ -530,54 +529,6 @@ describe('session-load transition classification (#255)', () => {
     expect(isResetSessionBirth({
       resetBirthSessionId: 'new-session',
       sessionId: 'history-session',
-    })).toBe(false);
-  });
-
-  it('preserves reset birth after sendMessage clears the stale-event guard', () => {
-    const resetBirth = isResetSessionBirth({
-      resetBirthSessionId: 'new-session',
-      sessionId: 'new-session',
-    });
-    expect(resetBirth).toBe(true);
-    expect(isExistingSessionSwitch({
-      sessionChanged: true,
-      wasPendingSession: false,
-      isPendingSession: false,
-      isResetSessionBirth: resetBirth,
-    })).toBe(false);
-  });
-
-  it('treats persisted real-to-real transitions as existing-session switches', () => {
-    expect(isExistingSessionSwitch({
-      sessionChanged: true,
-      wasPendingSession: false,
-      isPendingSession: false,
-      isResetSessionBirth: false,
-    })).toBe(true);
-  });
-
-  it('treats initial null-to-persisted adoption as an existing-session load', () => {
-    expect(isExistingSessionSwitch({
-      sessionChanged: true,
-      wasPendingSession: false,
-      isPendingSession: false,
-      isResetSessionBirth: false,
-    })).toBe(true);
-  });
-
-  it('does not treat pending upgrades or reset births as history switches', () => {
-    expect(isExistingSessionSwitch({
-      sessionChanged: true,
-      wasPendingSession: true,
-      isPendingSession: false,
-      isResetSessionBirth: false,
-    })).toBe(false);
-
-    expect(isExistingSessionSwitch({
-      sessionChanged: true,
-      wasPendingSession: false,
-      isPendingSession: false,
-      isResetSessionBirth: true,
     })).toBe(false);
   });
 });

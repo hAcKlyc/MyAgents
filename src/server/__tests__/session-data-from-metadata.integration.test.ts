@@ -1,5 +1,6 @@
+import { createTestIndex, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 import { createLegacySession } from './fixtures/session-store';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -13,6 +14,7 @@ let store: SessionStoreModule;
 
 beforeAll(async () => {
   home = mkdtempSync(join(tmpdir(), 'myagents-session-data-from-metadata-'));
+  createTestIndex(home);
   originalHome = process.env.HOME;
   originalUserProfile = process.env.USERPROFILE;
   process.env.HOME = home;
@@ -41,9 +43,8 @@ describe('SessionStore bulk-read path', () => {
     const snapshot = await store.loadSessionTranscript(metadata.id);
     expect((await store.appendSessionMessages(metadata.id, snapshot.cursor, [message])).ok).toBe(true);
 
-    const sessionsPath = join(home, '.myagents', 'sessions.json');
-    const persistedIndex = readFileSync(sessionsPath, 'utf-8');
-    writeFileSync(sessionsPath, '[]', 'utf-8');
+    const persistedIndex = storedRows(home);
+    seedRows(home, []);
 
     expect((await store.getSessionData(metadata.id))).toBeNull();
     expect((await store.getSessionDataFromMetadata(metadata))).toMatchObject({
@@ -51,6 +52,6 @@ describe('SessionStore bulk-read path', () => {
       messages: [message],
     });
 
-    writeFileSync(sessionsPath, persistedIndex, 'utf-8');
+    seedRows(home, persistedIndex);
   });
 });

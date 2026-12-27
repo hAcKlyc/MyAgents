@@ -8,10 +8,12 @@ export type OriginKind =
 
 export type OriginSurface =
   | 'launcher_input'
+  | 'global_sidebar'
   | 'agent_card'
   | 'new_chat_button'
   | 'task_center'
   | 'assistant'
+  | 'space_tools'
   | 'agent_setup'
   | 'floating_ball'
   | 'session_fork'
@@ -70,10 +72,12 @@ const ORIGIN_KINDS: readonly OriginKind[] = [
 
 const ORIGIN_SURFACES: readonly OriginSurface[] = [
   'launcher_input',
+  'global_sidebar',
   'agent_card',
   'new_chat_button',
   'task_center',
   'assistant',
+  'space_tools',
   'agent_setup',
   'floating_ball',
   'session_fork',
@@ -154,9 +158,11 @@ export function originAnalyticsFields(origin: unknown): OriginAnalyticsFields {
 export function originFromDesktopSurface(surface: string | undefined | null): SessionOrigin {
   switch (surface) {
     case 'launcher_input':
+    case 'global_sidebar':
     case 'agent_card':
     case 'new_chat_button':
     case 'task_center':
+    case 'space_tools':
     case 'agent_setup':
     case 'floating_ball':
     case 'session_fork':

@@ -21,7 +21,7 @@ const alias = [
 //                 Target: < 5s, run on every save (`npm run test:unit`).
 //  - `integration`: credential-free stateful server tests. May touch module
 //                 globals, loopback ports, scratch HOME, or SessionStore, but
-//                 MUST NOT talk to real upstream network. Runs singleFork serial.
+//                 MUST NOT talk to real upstream network. Runs serially, isolated per file in CI.
 //  - `credentialed`: real SDK/provider/network smoke. Explicit only; not part
 //                 of default npm test or public CI.
 //
@@ -86,7 +86,11 @@ export default defineConfig({
           testTimeout: 120_000,
           hookTimeout: 120_000,
           pool: 'forks',
-          poolOptions: { forks: { singleFork: true } },
+          // Vitest 3 shares fileParallelism across all projects. When the
+          // runner is already serial, recycle the process between files so
+          // SDK module graphs cannot accumulate across integration suites.
+          // Keep mixed runs (watch, changed) serial within this project.
+          poolOptions: { forks: { singleFork: !process.argv.includes('--no-file-parallelism') } },
         },
       },
       {

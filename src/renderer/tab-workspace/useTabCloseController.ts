@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { TabBase } from '@/tab-workspace/contracts';
 import type { DetachTabResult, TabWorkspaceController } from '@/tab-workspace/useTabWorkspaceController';
 
-export type TabCloseAdmission = 'allow' | 'blocked';
+/** A prepared action may report success only once this exact Tab was detached. */
+export type TabCloseAdmission = 'allow' | 'blocked' | { onDetached: () => void };
 
 export interface TabLifecycleAdapter<TTab extends TabBase<string>, TReason extends string = string> {
   prepareClose?: (tab: TTab, reason: TReason) => TabCloseAdmission | Promise<TabCloseAdmission>;
@@ -72,7 +73,8 @@ export function useTabCloseController<
       const adapter = optionsRef.current.lifecycle[tab.view as TTab['view']] as
         | TabLifecycleAdapter<TTab, TReason>
         | undefined;
-      const detach = () => {
+      const detach = (admission: TabCloseAdmission) => {
+        if (admission === 'blocked') return;
         if (batch) {
           const current = workspace.getSnapshot().tabs;
           const live = current.find(candidate => candidate.id === tabId);
@@ -86,23 +88,23 @@ export function useTabCloseController<
         );
         if (result.kind !== 'detached') return;
         optionsRef.current.onDetached?.(result, closeReason);
-        if (!adapter?.afterDetach) return;
-        Promise.resolve(adapter.afterDetach(result.tab, closeReason)).catch((error) =>
-          optionsRef.current.onCleanupError?.(tab, error),
-        );
+        if (adapter?.afterDetach) {
+          Promise.resolve(adapter.afterDetach(result.tab, closeReason)).catch((error) =>
+            optionsRef.current.onCleanupError?.(tab, error),
+          );
+        }
+        if (typeof admission === 'object') admission.onDetached();
       };
 
       const admission = adapter?.prepareClose?.(tab, closeReason) ?? 'allow';
       if (!(admission instanceof Promise)) {
-        if (admission === 'allow') detach();
+        detach(admission);
         return;
       }
 
       inFlightRef.current.add(tabId);
       void admission
-        .then((result) => {
-          if (result === 'allow') detach();
-        })
+        .then(detach)
         .catch((error) => optionsRef.current.onCleanupError?.(tab, error))
         .finally(() => inFlightRef.current.delete(tabId));
     },

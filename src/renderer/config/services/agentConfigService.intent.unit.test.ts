@@ -2,6 +2,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppConfig, Project } from '../types';
 import { agentImSyncOffer, observeAgentImDefaults } from '../agentImSyncChanges';
+import { DEFAULT_MEMORY_AUTO_UPDATE_CONFIG } from '../../../shared/types/im';
+import { resolveAgentWorkspaceProjections } from '../../../shared/agentWorkspaceIdentity';
+import { persistInputOptionChange } from '../../api/persistInputOption';
 
 const state = vi.hoisted(() => ({
   config: undefined as unknown as AppConfig,
@@ -59,7 +62,7 @@ vi.mock('./projectService', () => ({
     }
     if (state.failProject) throw new Error('project disk full');
     state.project = { ...state.project, ...patch };
-    return { project: state.project, reconcileMode: false };
+    return { project: state.project, reconcileMode: 'purpose' in patch ? 'primary' : undefined };
   }),
 }));
 
@@ -81,6 +84,8 @@ vi.mock('@/utils/browserMock', () => ({
 vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 import {
+  configureMemoryAutoUpdateTaskForAgent,
+  configureMemoryEvolutionTasksForAgent,
   saveOrdinarySessionRuntimeDefault,
   patchAgentConfig,
   patchAgentProjectConfig,
@@ -131,6 +136,71 @@ describe('Agent/Project configuration intent ownership', () => {
     state.concurrentAgentName = undefined;
     state.events = [];
     invokeMock.mockClear();
+  });
+
+  it('checks the selected workspace inside the intent lock before writing a runtime choice', async () => {
+    const saved = await patchAgentConfig('agent-1', { runtime: 'codex' }, {
+      matchesTarget: (config, projects) => {
+        expect(state.events).toEqual(['intent:start', 'agent-disk']);
+        expect(config).toBe(state.config);
+        expect(projects).toEqual([state.project]);
+        return false;
+      },
+    });
+    expect(saved).toBeUndefined();
+    expect(state.events).toEqual(['intent:start', 'agent-disk', 'intent:end']);
+    expect(state.config.agents?.[0].runtime).toBeUndefined();
+  });
+
+  it.each([
+    { defaults: ['playwright', 'new-default'], enabled: true, expected: ['playwright', 'new-default', 'files'] },
+    { defaults: ['myagents-browser', 'files'], enabled: false, expected: ['myagents-browser'] },
+    { defaults: ['playwright', 'myagents-browser'], enabled: true, expected: ['playwright', 'myagents-browser', 'files'] },
+    { defaults: ['playwright', 'myagents-browser'], enabled: true, expected: ['playwright', 'myagents-browser', 'files'], single: true },
+  ])('preserves conflicts on either side of a tool click with locked defaults $defaults', async ({ defaults, enabled, expected, single = false }) => {
+    const files = { id: 'files', name: 'Files', type: 'stdio' as const, isBuiltin: false };
+    const pair = ['playwright', 'myagents-browser'];
+    const selected = [...(single ? ['playwright'] : pair), 'session-only', ...(enabled ? ['files'] : [])];
+    state.config.mcpServers = [files];
+    state.config.mcpEnabledServers = ['playwright', 'files'];
+    state.config.agents![0].mcpEnabledServers = pair;
+    state.project.mcpEnabledServers = pair;
+    const patchSnapshot = vi.fn(async () => {
+      // Defaults may have been repaired while the Session snapshot was saving.
+      state.config.agents![0].mcpEnabledServers = defaults;
+    });
+    const pushMcpToSidecar = vi.fn();
+    const result = await persistInputOptionChange({
+      workspaceId: state.project.id, agentId: 'agent-1', isExternalRuntime: false,
+      fields: { mcpEnabledServers: selected, mcpServerToggle: { serverId: 'files', enabled } },
+      snapshotWriteMode: 'required', patchSnapshot, patchProject: vi.fn(), patchAgentConfig, patchAgentProjectConfig,
+      getAllMcpServers: async () => [files, { ...files, id: 'playwright' }],
+      getGlobalMcpEnabled: async () => state.config.mcpEnabledServers!, pushMcpToSidecar,
+    });
+    expect(result.errors).toEqual([]);
+    expect(patchSnapshot).toHaveBeenCalledWith({ mcpEnabledServers: selected });
+    expect(pushMcpToSidecar).toHaveBeenCalledWith(single ? [files, { ...files, id: 'playwright' }] : enabled ? [files] : []);
+    const saved = state.config.agents![0];
+    expect(saved.mcpEnabledServers).toEqual(expected);
+    expect(state.project.mcpEnabledServers).toEqual(expected);
+    expect(state.project).not.toHaveProperty('mcpServerToggle');
+    const live = JSON.parse(saved.mcpServersJson ?? '[]') as { id: string }[];
+    expect(live.map(server => server.id).sort()).toEqual(
+      defaults.includes('myagents-browser') ? (enabled ? ['files'] : []) : ['files', 'playwright'],
+    );
+  });
+
+  it('accepts edits to a paused Agent but rejects restoring its pair after repair', async () => {
+    const pair = ['myagents-browser', 'playwright'];
+    state.config.agents![0].mcpEnabledServers = pair;
+    state.config.mcpEnabledServers = ['playwright'];
+    await patchAgentConfig('agent-1', { mcpEnabledServers: [...pair, 'custom'] });
+    expect(state.config.agents![0].mcpServersJson).toBeUndefined();
+    await patchAgentConfig('agent-1', { mcpEnabledServers: ['playwright'] });
+    await expect(patchAgentProjectConfig('agent-1', { mcpEnabledServers: pair }, 'project-1', { mcpEnabledServers: pair }))
+      .rejects.toThrow('Select either');
+    expect(state.config.agents![0].mcpEnabledServers).toEqual(['playwright']);
+    expect(state.project.mcpEnabledServers).toEqual(['playwright']);
   });
 
   it('uses the persisted primary to classify a click before the Renderer receives its new role', async () => {
@@ -337,6 +407,75 @@ describe('Agent/Project configuration intent ownership', () => {
     expect(invokeMock).toHaveBeenCalledWith('cmd_update_agent_config', {
       agentId: 'agent-1',
       patch: { enabled: false },
+    });
+  });
+
+  it.each([false, true])('leaves Team AI with personal mode=%s in one runtime update without resetting child settings', async enabled => {
+    state.project.purpose = 'team-ai';
+    const children = {
+      memoryAutoUpdate: { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, enabled: false, queryThreshold: 13 },
+      memoryEvolution: { enabled: true, lastMoltStatus: 'completed' as const },
+      heartbeat: { enabled: false, intervalMinutes: 95 },
+    };
+    Object.assign(state.config.agents![0], { ...children, enabled: !enabled });
+    await patchAgentProjectConfig('agent-1', { enabled }, 'project-1', { purpose: undefined },
+      { memoryAutoUpdateReconcileFailure: 'throw' });
+    expect(state.project.purpose).toBeUndefined();
+    expect(state.config.agents![0]).toMatchObject({ ...children, enabled });
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('cmd_update_agent_config', { agentId: 'agent-1', patch: { enabled } });
+    expect(state.events).toEqual(['intent:start', 'agent-disk', 'project-disk', 'intent:end', 'config-notify', 'live']);
+  });
+
+  it.each([
+    { team: true, personal: false, archived: false, update: undefined, evolution: undefined, expectUpdate: true, expectEvolution: true },
+    { team: true, personal: false, archived: false, update: false, evolution: true, expectUpdate: false, expectEvolution: true },
+    { team: true, personal: true, archived: false, update: true, evolution: false, expectUpdate: true, expectEvolution: false },
+    { team: true, personal: true, archived: true, update: true, evolution: true, expectUpdate: false, expectEvolution: false },
+    { team: false, personal: false, archived: false, update: true, evolution: true, expectUpdate: false, expectEvolution: false },
+    { team: false, personal: true, archived: false, update: true, evolution: true, expectUpdate: true, expectEvolution: true },
+  ])('reconciles startup memory tasks by workspace mode and explicit switches %#', async test => {
+    const agent = state.config.agents![0];
+    agent.enabled = test.personal;
+    if (test.team) state.project.purpose = 'team-ai';
+    if (test.archived) state.project.archivedAt = '2026-12-01T00:00:00Z';
+    if (test.update !== undefined) agent.memoryAutoUpdate = { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, enabled: test.update };
+    if (test.evolution !== undefined) agent.memoryEvolution = { enabled: test.evolution };
+    const [workspace] = resolveAgentWorkspaceProjections([state.project], [agent]).agentProjections;
+    await configureMemoryAutoUpdateTaskForAgent(workspace);
+    await configureMemoryEvolutionTasksForAgent(workspace);
+    const update = expect.objectContaining({ enabled: test.expectUpdate, intervalHours: 24 });
+    expect(invokeMock).toHaveBeenCalledWith('cmd_configure_memory_auto_update_task', {
+      request: expect.objectContaining({ agentId: agent.id, workspacePath: state.project.path, memoryAutoUpdate: update }),
+    });
+    expect(invokeMock).toHaveBeenCalledWith('cmd_configure_memory_evolution_tasks', {
+      request: expect.objectContaining({
+        agentId: agent.id, workspaceId: state.project.id, workspacePath: state.project.path,
+        enabled: test.expectEvolution, memoryAutoUpdate: update,
+      }),
+    });
+  });
+
+  it('applies memory field edits to latest task status and forwards one concrete patch to Rust', async () => {
+    state.project.purpose = 'team-ai';
+    const agent = state.config.agents![0];
+    agent.enabled = false;
+    agent.memoryAutoUpdate = { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, lastBatchSessionCount: 8, queryThreshold: 13 };
+    agent.memoryEvolution = { enabled: true, lastMoltStatus: 'completed' };
+    await patchAgentConfig(agent.id, { memoryAutoUpdatePatch: { intervalHours: 48 }, memoryEvolutionEnabled: false });
+    const updated = state.config.agents![0];
+    expect(updated).toMatchObject({
+      enabled: false,
+      memoryAutoUpdate: { enabled: true, intervalHours: 48, lastBatchSessionCount: 8, queryThreshold: 13 },
+      memoryEvolution: { enabled: false, lastMoltStatus: 'completed' },
+    });
+    expect(updated).not.toHaveProperty('memoryAutoUpdatePatch');
+    expect(updated).not.toHaveProperty('memoryEvolutionEnabled');
+    expect(invokeMock).toHaveBeenCalledExactlyOnceWith('cmd_update_agent_config', {
+      agentId: agent.id,
+      patch: {
+        memoryAutoUpdateConfigJson: JSON.stringify(updated.memoryAutoUpdate),
+        memoryEvolutionConfigJson: JSON.stringify(updated.memoryEvolution),
+      },
     });
   });
 

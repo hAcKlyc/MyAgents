@@ -48,6 +48,24 @@ function setTabTrackMetrics(track: HTMLElement, scrollWidth: number, clientWidth
 }
 
 describe('TabBar', () => {
+    it('shows the Team AI mark on its tab and overflow entry without changing selection or labelling', () => {
+        const props = renderTabBar({
+            tabs: [makeTab('tab-1', 'Session 1'), { id: 'team', view: 'teamai', title: 'Team AI' }],
+        });
+        const team = screen.getByRole('button', { name: 'Team AI' });
+        const mark = team.querySelector('.app-icon-team-ai')!;
+        expect(mark).toHaveAttribute('aria-hidden', 'true');
+        expect(screen.getByRole('button', { name: 'demo, Session 1' }).querySelector('.app-icon-team-ai')).toBeNull();
+        fireEvent.mouseDown(mark, { button: 0 });
+        expect(props.onSelectTab).toHaveBeenCalledWith('team');
+
+        const track = screen.getByLabelText('打开的标签页');
+        setTabTrackMetrics(track, 600, 240);
+        fireEvent.scroll(track);
+        fireEvent.click(screen.getByLabelText('所有标签页'));
+        expect(screen.getByRole('button', { name: '切换到 Team AI' }).querySelector('.app-icon-team-ai')).toBeInTheDocument();
+    });
+
     it('targets the right-clicked background tab without selecting it, and hides undo when empty', () => {
         const props = renderTabBar();
         const title = screen.getByText('Session 2');
@@ -242,13 +260,18 @@ describe('TabBar', () => {
         expect(sessionTitle.className).not.toContain('text-[var(--ink');
     });
 
-    it('uses the shared hover wash and proportional radius for the active tab', () => {
-        renderTabBar();
+    it('moves the elevated surface and pressed state with selection, without an accent underline', () => {
+        const { rerender, ...props } = renderTabBar();
 
         const activeTab = document.querySelector('[data-tab-id="tab-1"]') as HTMLElement;
-        expect(activeTab).toHaveClass('h-8', 'rounded-md', 'bg-[var(--hover-bg)]', 'text-[var(--ink)]');
-        expect(activeTab).not.toHaveClass('rounded-lg', 'bg-[var(--paper-inset)]', 'shadow-sm');
-        expect(activeTab.querySelector('[data-tab-active-indicator]')).toHaveClass('bg-[var(--accent)]/70');
+        expect(activeTab).toHaveClass('h-8', 'rounded-md', 'bg-[var(--paper-elevated)]', 'text-[var(--ink)]', 'shadow-xs');
+        expect(activeTab).not.toHaveClass('bg-[var(--hover-bg)]');
+        expect(document.querySelector('[data-tab-active-indicator]')).toBeNull();
+        expect(within(activeTab).getByRole('button', { pressed: true })).toHaveTextContent('Session 1');
+        rerender(<TabBar {...props} activeTabId="tab-2" />);
+        expect(activeTab).not.toHaveClass('bg-[var(--paper-elevated)]');
+        expect(document.querySelector('[data-tab-id="tab-2"]')).toHaveClass('bg-[var(--paper-elevated)]');
+        expect(screen.getByRole('button', { pressed: true })).toHaveTextContent('Session 2');
     });
 
     it('uses the shared hover wash for titlebar auxiliary actions', () => {

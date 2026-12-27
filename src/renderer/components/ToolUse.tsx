@@ -1,3 +1,4 @@
+import { browserResultPreview, isProductBrowserTool, PLAYWRIGHT_RESULT_SENTINEL } from '../../shared/browserTools';
 import type React from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -26,7 +27,7 @@ import TaskTodoTool from './tools/TaskTodoTool';
 import WebFetchTool from './tools/WebFetchTool';
 import WebSearchTool from './tools/WebSearchTool';
 import WriteTool from './tools/WriteTool';
-import { ExpandableContainer } from './tools/utils';
+import { ExpandableContainer, FilePath } from './tools/utils';
 import CronTaskCard from './scheduled-tasks/CronTaskCard';
 import { dshToolDisplayName } from '../../shared/toolDisplay/dshToolNames';
 
@@ -79,6 +80,24 @@ export default function ToolUse({ tool: rawTool }: ToolUseProps) {
   const toolWithInput = input === rawTool.parsedInput ? rawTool : { ...rawTool, parsedInput: input };
   const resultRef = toolWithInput.resultMeta?.largeValueRef;
   if (resultRef) return <ToolUseWithResultRef key={resultRef.id} tool={toolWithInput} resultRef={resultRef} t={t} />;
+  if (isProductBrowserTool(rawTool.name) && rawTool.result?.startsWith(PLAYWRIGHT_RESULT_SENTINEL)) {
+    const detail = browserResultPreview(rawTool.result).slice(PLAYWRIGHT_RESULT_SENTINEL.length).trim();
+    const messages: Record<string, string> = {
+      BROWSER_DELIVERY_UNCONFIRMED: 'delivery', BROWSER_CLEANUP_PENDING: 'cleanup',
+      BROWSER_OUTCOME_UNKNOWN: 'unknown', BROWSER_BUSY: 'busy', BROWSER_CAPACITY_BUSY: 'busy',
+      BROWSER_MANUAL: 'manual', BROWSER_PAGE_LOST: 'lost', BROWSER_CHECKPOINT_FAILED: 'saveFailed',
+      BROWSER_DISABLED: 'unavailable', BROWSER_MODE_CONFLICT: 'reopen', BROWSER_STALE_TARGET: 'changed',
+      BROWSER_STALE_REFERENCE: 'changed', BROWSER_CANCELLED: 'cancelled', BROWSER_FILE_ACCESS_DENIED: 'fileDenied',
+      BROWSER_RESOURCE_NOT_READY: 'install', BROWSER_RESOURCE_NOT_INSTALLED: 'install',
+      BROWSER_RESOURCE_UNSUPPORTED: 'unavailable', BROWSER_PAGE_NOT_OPEN: 'notOpen',
+    };
+    const fallback = rawTool.isStopped ? 'cancelled' : rawTool.isError || rawTool.isFailed ? 'failed' : 'completed';
+    const result = t(`managedBrowser.${messages[detail] ?? fallback}`);
+    const body = renderToolBody({ ...toolWithInput, result }, t);
+    return detail.startsWith('.myagents/browser-artifacts/')
+      ? <div className="space-y-2">{body}<FilePath path={detail} /></div>
+      : body;
+  }
   return renderToolBody(toolWithInput, t);
 }
 

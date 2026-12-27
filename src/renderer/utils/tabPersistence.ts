@@ -199,6 +199,19 @@ export function buildRestoredTabs(): {
   return hydratePersistedState(state);
 }
 
+/** Keep overflow/retry entries across another restart. Current tabs have
+ * priority over duplicate resources in the older offer. The cap applies
+ * when opening tabs, never when carrying unaccepted entries forward. */
+export function mergeRestoreCandidates(
+  live: ReturnType<typeof buildRestoredTabs>,
+  pending: ReturnType<typeof buildRestoredTabs>,
+): ReturnType<typeof buildRestoredTabs> {
+  if (!live) return pending;
+  if (!pending) return live;
+  const combined = serializeTabs([...live.tabs, ...pending.tabs], live.activeTabId ?? pending.activeTabId, Infinity);
+  return combined ? hydratePersistedState(combined) : null;
+}
+
 /** Decide whether the durable-handoff snapshot (fsync'd to disk right before an
  *  abrupt update-restart — see tabPersistenceDurable) should override the
  *  synchronous localStorage boot read.
@@ -246,7 +259,7 @@ export function planRestoreTabs(
   maxTabs: number = MAX_TABS,
 ): { tabs: Tab[]; activeTabId: string } | null {
   if (candidate.tabs.length === 0) return null;
-  const onlyPristineLauncher = prev.length === 1 && prev[0]?.view === 'launcher' && !prev[0].launcherWorkspacePath;
+  const onlyPristineLauncher = prev.length === 1 && prev[0]?.view === 'launcher' && prev[0].replaceOnRestore;
   const base = onlyPristineLauncher ? [] : prev;
   const openResources = new Set(base.map(restoreResourceIdentity).filter(Boolean));
   const openTabIds = new Set(base.map((tab) => tab.id));

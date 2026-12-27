@@ -1,7 +1,7 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { insertLegacyRow, openTestSessionStore } from './fixtures/session-store';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import visibilityFixture from '../../shared/fixtures/session-history-visibility.json';
 
@@ -11,7 +11,6 @@ type SessionStoreModule = typeof import('../SessionStore');
 type SessionMetadata = import('../types/session').SessionMetadata;
 
 let home: string;
-let originalHome: string | undefined;
 let store: SessionStoreModule;
 
 const sessionsDir = () => join(home, '.myagents', 'sessions');
@@ -48,16 +47,10 @@ function managedCodexMeta(id: string, patch: Partial<SessionMetadata> = {}): Ses
 }
 
 beforeAll(async () => {
-    home = mkdtempSync(join(tmpdir(), 'myagents-prequery-'));
-    originalHome = process.env.HOME;
-    process.env.HOME = home;
-    vi.resetModules();
-    store = await import('../SessionStore');
-});
-
-afterAll(() => {
-    process.env.HOME = originalHome;
-    rmSync(home, { recursive: true, force: true });
+    const fixture = await openTestSessionStore();
+    store = fixture.store;
+    home = fixture.home;
+    return fixture.dispose;
 });
 
 describe('pre-query session draft visibility', () => {
@@ -93,7 +86,7 @@ describe('pre-query session draft visibility', () => {
 
     it('commits a prepared session on the first real user turn without losing runtime identity', async () => {
         const id = '11111111-1111-4111-8111-111111111111';
-        await store.saveSessionMetadata(managedCodexMeta(id, {
+        await insertLegacyRow(managedCodexMeta(id, {
             materializationState: 'prepared',
             materializationSourceSessionId: 'pending-tab-a',
         }));

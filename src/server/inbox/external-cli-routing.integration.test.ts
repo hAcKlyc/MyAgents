@@ -1,3 +1,4 @@
+import { createTestIndex, seedRows } from '../../test/session-index-fixture.mjs';
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -22,6 +23,7 @@ let management: Server;
 let scratch: string;
 let cliBundle: string;
 let allowStartupNotification: () => void;
+let chatBinding: string | undefined;
 
 // Launch only with explicit fixture inputs; never inherit user credentials or
 // connect these production processes to the user's App/data directories.
@@ -53,6 +55,7 @@ async function startHost(
   bundle: string,
 ) {
   const home = join(scratch, role);
+  createTestIndex(home);
   const workspace = join(home, "workspace");
   const configDir = join(home, ".myagents");
   await mkdir(workspace, { recursive: true });
@@ -155,6 +158,7 @@ beforeAll(async () => {
   const serverBundle = join(scratch, "server.mjs");
   cliBundle = join(scratch, "myagents.cjs");
   await cp(resolve("src-tauri/resources/server-dist.js"), serverBundle);
+  await cp(resolve("src-tauri/resources/pdfjs"), join(scratch, "pdfjs"), { recursive: true });
   await cp(resolve("src-tauri/resources/cli/myagents.cjs"), cliBundle);
   const startupNotification = new Promise<void>(resolveNotification => {
     allowStartupNotification = resolveNotification;
@@ -180,12 +184,24 @@ beforeAll(async () => {
         JSON.stringify({ ok: true, allowed: body.token === externalToken,
           ...(body.token === 'fixture-disabled' ? { code: 'external_cli_disabled' } : {}) }),
       );
-    } else if (path === '/api/session/history-context' && body.targetTaskId) {
-      const binding = 'peer:' + 'f'.repeat(64);
-      response.end(JSON.stringify({ok:true, sessionId:'source-session', binding,
-        targetScope: body.targetTaskId === 'same-chat' ? binding : 'personal'}));
+    } else if (path === '/api/session/history-context' && chatBinding) {
+      response.end(JSON.stringify({ok:true, sessionId:'source-session', binding: chatBinding,
+        targetScope: body.targetTaskId === 'same-chat' ? chatBinding :
+          body.targetTaskId === 'legacy' ? null : body.targetTaskId === 'denied' ? 'deny' : 'personal'}));
+    } else if (path.startsWith('/api/task/list?')) {
+      response.end(JSON.stringify({ ok: true, tasks: [
+        { id: 'desktop', historyScope: 'personal' },
+        { id: 'member', historyScope: 'peer:' + 'f'.repeat(64) },
+        { id: 'team', historyScope: 'team:' + 'b'.repeat(64) },
+      ] }));
+    } else if (path === '/api/task/update') {
+      // This fixture has no active turn. The host rechecks the queue before editing.
+      response.end(JSON.stringify({ ok: false, code: 'TASK_SCOPE_DENIED', error: 'Task operation unavailable' }));
     } else if (path === '/api/agent-network/diagnose') {
-      response.end(JSON.stringify({ ok: true, data: { networks: [{ connectionId: body.network, data: { complete: true } }] } }));
+      response.end(JSON.stringify({ ok: true, data: { complete: false, networks: [{
+        connectionId: body.network, state: 'disconnected',
+        data: { complete: false, error: { stage: 'upgrade', code: 'NETWORK_TRANSPORT_FAILED' } },
+      }] } }));
     } else if (path === '/api/task/update-status') {
       response.end(JSON.stringify({ok:true,task:{id:body.id,status:body.status}}));
     } else if (path === '/api/session/text-page') {
@@ -303,7 +319,10 @@ describe("production external CLI Session collaboration routing", () => {
     };
     const { stdout } = await run(process.execPath, [cliBundle, 'agent', 'network-diagnose',
       '--network', 'office', '--cursor', 'next', '--limit', '3', '--json'], { env });
-    expect(JSON.parse(stdout).data.networks[0].connectionId).toBe('office');
+    expect(JSON.parse(stdout).data.networks[0]).toMatchObject({
+      connectionId: 'office', state: 'disconnected',
+      data: { complete: false, error: { stage: 'upgrade', code: 'NETWORK_TRANSPORT_FAILED' } },
+    });
     expect(calls.findLast(call => call.path === '/api/agent-network/diagnose')?.body)
       .toMatchObject({ network: 'office', cursor: 'next', limit: 3 });
   });
@@ -341,8 +360,8 @@ describe("production external CLI Session collaboration routing", () => {
     const id = 'session-with-tool-history';
     const endpoint = `http://127.0.0.1:${port}/api/admin/session/get`;
     const timestamp = '2026-12-09T00:00:00.000Z';
-    await writeFile(join(data, 'sessions.json'), JSON.stringify([{ id, agentDir: join(home, 'workspace'),
-      title: 'Fixture history', createdAt: timestamp, lastActiveAt: timestamp }]));
+    seedRows(home, [{ id, agentDir: join(home, 'workspace'),
+      title: 'Fixture history', createdAt: timestamp, lastActiveAt: timestamp }]);
     await mkdir(join(data, 'sessions'), { recursive: true });
     await writeFile(join(data, 'sessions', `${id}.jsonl`), [
       { id: 'ask', role: 'user', timestamp, content: 'Check the files.' },
@@ -588,6 +607,42 @@ describe("shipped channel CLI through the production Session router", () => {
     expect(output.data.text).not.toContain("send_channel_message");
   });
 
+  it.each(["internal", "external"])("keeps %s Task discovery consistent across help and readme", async caller => {
+    const internal = caller === "internal";
+    const { port, home } = internal ? hosts.session : hosts.global;
+    const env = { ...fixtureEnv(home), MYAGENTS_PORT: String(port),
+      ...(internal ? { MYAGENTS_SESSION_ID: "source-session", [INTERNAL_CLI_TOKEN_ENV]: internalToken }
+        : { MYAGENTS_API_TOKEN: externalToken }) };
+    const cli = async (...args: string[]) => (await run(process.execPath, [cliBundle, ...args], {env})).stdout;
+    const guides = [await cli("--help"), await cli("task","--help"), await cli("task","readme")];
+    for (const guide of guides) {
+      expect(guide).toContain("task create");
+      if (internal) expect(guide).toContain("wake");
+      else expect(guide).not.toMatch(/task (wake|reschedule|exit)\b|--session current/);
+    }
+    for (const action of ["create", "enable", "update", "stop", "list", "get", "rerun", "run", "start", "runs", "run-now", "check-now"]) {
+      const help = await cli("task", action, "--help");
+      expect(help).toContain("task " + action);
+      if (!internal) expect(help).not.toMatch(/task (wake|reschedule|exit)\b|--session current/);
+    }
+  });
+
+  it("serves automation help and rejects commands from another turn before management", async () => {
+    const env = { ...fixtureEnv(hosts.session.home), MYAGENTS_PORT: String(hosts.session.port),
+      MYAGENTS_SESSION_ID: "source-session", [INTERNAL_CLI_TOKEN_ENV]: internalToken };
+    const before = calls.length;
+    for (const action of ["wake","create","enable","get","list","update","rerun","stop","reschedule","exit"]) {
+      const { stdout } = await run(process.execPath, [cliBundle, "task", action, "--help", "--json"], { env });
+      expect(JSON.parse(stdout).data.text).toContain("task " + action);
+    }
+    for (const args of [["reschedule","--after","10m"], ["exit","--reason","finished"]]) {
+      const receipt = await run(process.execPath, [cliBundle, "task", ...args, "--turn", "stale", "--json"], {env})
+        .catch((error: { stdout:string }) => error);
+      expect(JSON.parse(receipt.stdout)).toMatchObject({success:false,code:"TASK_TURN_INVALID"});
+    }
+    expect(calls).toHaveLength(before);
+  });
+
   it("serves send-message leaf help without sending or requiring message input", async () => {
     const before = calls.length;
     const { stdout } = await run(process.execPath, [cliBundle, "im", "send-message", "--help", "--json"], {
@@ -651,27 +706,77 @@ describe("shipped channel CLI through the production Session router", () => {
     ] } });
     expect(calls.filter(call => call.path === "/api/im/send-message")).toHaveLength(before + 1);
   });
-  it('checks a chat before changing a recurring Task to running, preserving stop', async () => {
-    const {port,home} = hosts.session;
-    await writeFile(join(home,'.myagents','sessions.json'), JSON.stringify([{
-      id:'source-session', agentDir:join(home,'workspace'), historyScope:'peer:' + 'f'.repeat(64),
+  async function taskRequest(route: string, body: Record<string, unknown>) {
+    const response = await fetch(`http://127.0.0.1:${hosts.session.port}/api/admin/${route}`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', [INTERNAL_CLI_TOKEN_HEADER]: internalToken },
+      body: JSON.stringify(body),
+    });
+    return response.json();
+  }
+  const denied = {
+    success: false, code: 'TASK_SCOPE_DENIED',
+    recoveryHint: { message: expect.stringContaining('Task Center') },
+  };
+  it('rejects unverified creation before forwarding even if the caller supplies a scope', async () => {
+    const start = calls.length;
+    for (const route of ['task/create-direct', 'task/create', 'task/wake', 'cron/add']) {
+      expect(await taskRequest(route, { name: 'sample', historyScope: 'personal' })).toMatchObject(denied);
+    }
+    expect(calls.slice(start).filter(c => c.path.startsWith('/api/task/') || c.path.startsWith('/api/cron/'))).toEqual([]);
+  });
+  it('retains authorized app-wide Task access outside a model Session', async () => {
+    const response = await fetch(`http://127.0.0.1:${hosts.global.port}/api/admin/task/list`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${externalToken}` },
+      body: JSON.stringify({ workspaceId: 'target-project', visibilityScope: 'deny' }),
+    });
+    expect(await response.json()).toMatchObject({ success: true, data: [
+      { id: 'desktop' }, { id: 'member' }, { id: 'team' },
+    ] });
+  });
+  it('checks chat ownership before stopping, editing or revealing the state of a recurring Task', async ({ onTestFinished }) => {
+    const {home} = hosts.session;
+    chatBinding = 'peer:' + 'f'.repeat(64);
+    onTestFinished(() => { chatBinding = undefined; });
+    seedRows(home, [{
+      id:'source-session', agentDir:join(home,'workspace'), historyScope:chatBinding,
       title:'Task trigger', createdAt:'t',lastActiveAt:'t',
-    }]));
-    const update = async (id: string, status: unknown) => {
-      const response = await fetch(`http://127.0.0.1:${port}/api/admin/task/update-status`, {
-        method:'POST',headers:{'Content-Type':'application/json',[INTERNAL_CLI_TOKEN_HEADER]:internalToken},
-        body:JSON.stringify({id,status}),
-      });
-      return response.json();
-    };
+    }]);
+    const update = (id: string, status: unknown) => taskRequest('task/update-status', { id, status });
     const start = calls.length;
     for (const status of [undefined, null, 1, [], {}]) {
       expect(await update('personal', status)).toMatchObject({success:false, code:'INVALID_TASK_STATUS'});
     }
-    expect(await update('personal','running')).toMatchObject({success:false,code:'SESSION_HISTORY_UNAVAILABLE'});
+    for (const id of ['personal', 'denied', 'legacy']) {
+      for (const route of ['task/stop', 'task/start', 'task/enable', 'cron/stop', 'cron/start', 'cron/update']) {
+        expect(await taskRequest(route, { taskId: id })).toMatchObject(denied);
+      }
+      for (const route of ['task/run', 'task/rerun', 'task/update', 'task/get']) {
+        expect(await taskRequest(route, { id })).toMatchObject(denied);
+      }
+    }
+    expect(await taskRequest('task/update', { id: 'personal', taskId: '' })).toMatchObject({ code: 'TASK_ID_INVALID' });
+    expect(await update('personal','running')).toMatchObject(denied);
+    expect(await update('personal','stopped')).toMatchObject(denied);
+    expect(calls.slice(start).filter(c => c.path.startsWith('/api/task/') || c.path.startsWith('/api/cron/'))).toEqual([]);
+    expect(await taskRequest('task/update', { id: 'same-chat', name: 'renamed' })).toMatchObject(denied);
+    expect(calls.findLast(c => c.path === '/api/task/update')?.body.notificationContext).toMatchObject({
+      historyScope: chatBinding, queueId: '',
+    });
+    for (const route of ['cron/list', 'cron/status']) {
+      await taskRequest(route, { visibilityScope: 'personal' });
+      const url = calls.findLast(c => c.path.startsWith(`/api/${route}?`))!.path;
+      expect(new URLSearchParams(url.split('?')[1]).get('visibilityScope')).toBe(chatBinding);
+    }
+    expect(await taskRequest('task/list', { workspaceId: 'target-project', visibilityScope: 'personal' }))
+      .toMatchObject({ success: true, data: [{ id: 'member' }] });
+    await taskRequest('task/get', { idempotencyKey: 'reminder', workspaceId: 'target-project', visibilityScope: 'personal' });
+    const lookup = calls.findLast(c => c.path.startsWith('/api/task/get?'))!.path;
+    const query = new URLSearchParams(lookup.split('?')[1]);
+    expect(query.get('keyDigest')).toBeTruthy();
+    expect(query.get('visibilityScope')).toBe(chatBinding);
     expect(await update('same-chat','running')).toMatchObject({success:true});
-    expect(await update('personal','stopped')).toMatchObject({success:true});
+    expect(await update('same-chat','stopped')).toMatchObject({success:true});
     expect(calls.slice(start).filter(c => c.path === '/api/task/update-status').map(c => c.body.id))
-      .toEqual(['same-chat','personal']);
+      .toEqual(['same-chat','same-chat']);
   });
 });

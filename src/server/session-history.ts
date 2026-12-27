@@ -1,6 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
 import { isNetworkReference, sessionSearchResultSchema } from '@myagents/agent-network-protocol';
-import { isAgentHistorySource, isCliProductSessionId } from '../shared/cli-session-scope';
+import { peer, teamScope, readable } from './session-history-visibility';
+export { canObserveSession } from './session-history-visibility';
+import { isCliProductSessionId } from '../shared/cli-session-scope';
 import { isProjectVisibleToUser } from '../shared/config-types';
 import { historyRead, historySearch, type HistorySearch } from '../shared/sessionHistoryQuery';
 import { workspacePathsEqual } from '../shared/workspacePath';
@@ -9,13 +11,11 @@ import {
   getActiveSessionTranscript,
   getAllSessionMetadata,
   getSessionMetadata,
-  isHistoryVisibleSession,
   updateSessionMetadata,
   withSessionReadSource,
 } from './SessionStore';
 import type { DispatchGuard } from './session-core/turn-queue';
 import { getSessionEngine } from './session-engine/selector';
-import type { SessionMetadata } from './types/session';
 import { resolvePersistedAgentWorkspaceRegistry } from './utils/agent-workspace-identity';
 import { managementApi } from './utils/management-api-client';
 import { sessionBelongsToWorkspace } from './utils/session-workspace-directories';
@@ -23,11 +23,11 @@ import { sessionBelongsToWorkspace } from './utils/session-workspace-directories
 type Authority = {
   owner: string;
   scope: string;
-  delegation?: string;
   current?: string;
   executing?: boolean;
   remote?: boolean;
 };
+type LocalAuthority = Authority & { delegation: string; taskScope: string };
 type Response = Record<string, unknown>;
 type Search = (HistorySearch | { cursor: string }) & { agentId?: string; sessionId?: string };
 const unavailable = { success: false, code: 'SESSION_NOT_FOUND', error: 'Session not available.' };
@@ -52,9 +52,6 @@ const expired = {
   error: 'Search expired. Repeat the initial query.',
 };
 const hash = (parts: unknown[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
-const peer = (value: unknown): value is string =>
-  typeof value === 'string' && /^peer:[0-9a-f]{64}$/.test(value);
-
 const bound = (value: unknown): value is string =>
   typeof value === 'string' && /^bound:[^:]+:[0-9a-f]{64}$/.test(value);
 
@@ -62,7 +59,7 @@ export function intersectHistoryScopes(scopes: unknown[]): string {
   let result = 'personal';
   for (const scope of scopes) {
     if (scope === 'personal') continue;
-    if ((!peer(scope) && !bound(scope)) || (result !== 'personal' && result !== scope)) return 'deny';
+    if ((!peer(scope) && !bound(scope) && !teamScope(scope)) || (result !== 'personal' && result !== scope)) return 'deny';
     result = scope;
   }
   return result;
@@ -122,8 +119,12 @@ export async function recordChatOwnership(id: string, channelId: string, session
 /** A peer may not see a worker's earlier transcript after another origin
  * contributes to it. This transition is monotonic across concurrent drains. */
 export async function guardHistoryMix(id: string, incoming?: string) {
-  const previous = getSessionMetadata(id)?.historyScope;
-  if (!peer(previous) || previous === incoming) return;
+  const meta = getSessionMetadata(id);
+  const previous = meta?.historyScope;
+  // The desktop main chat is never readable by another team Session. Its
+  // workers and Tasks, like peer workers, lose read eligibility on a mix.
+  const teamWork = teamScope(previous) && (meta?.workerOrigin || meta?.origin?.kind === 'automation');
+  if ((!peer(previous) && !teamWork) || previous === incoming) return;
   const saved = await updateSessionMetadata(id, { historyScope: 'deny' }, current => current.historyScope === previous);
   if (!saved && getSessionMetadata(id)?.historyScope !== 'deny') {
     throw new Error('Could not isolate mixed Session history');
@@ -148,9 +149,11 @@ export function historyDispatchGuard(id: string, incoming?: string, preceding?: 
   return guard;
 }
 
-export async function historyAuthority(caller: AdminCaller, credential?: string, targetTaskId?: string): Promise<Authority> {
-  if (caller.kind === 'external-cli') return { scope: 'personal', owner: hash(['external', credential]) };
-  const reject = { scope: 'deny', owner: '' };
+export async function historyAuthority(caller: AdminCaller, credential?: string, targetTaskId?: string): Promise<LocalAuthority> {
+  if (caller.kind === 'external-cli') {
+    return { scope: 'personal', delegation: 'personal', taskScope: 'personal', owner: hash(['external', credential]) };
+  }
+  const reject = { scope: 'deny', delegation: 'deny', taskScope: 'deny', owner: '' };
   const engine = getSessionEngine();
   const { sessionId: current, sessionMeta } = engine.getCurrentSessionContext();
   if (!current || !isCliProductSessionId(current) || process.env.MYAGENTS_SIDECAR_ROLE !== 'session')
@@ -177,12 +180,17 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
   const meta = getSessionMetadata(current) ?? sessionMeta;
   if (!meta || original !== meta.historyScope || meta.id !== current || meta.origin?.kind === 'registered-agent') return reject;
   const binding = result.binding;
+  let primaryGrant: string | undefined;
   if (binding === 'primary') {
-    if (peer(meta.historyScope) || meta.historyScope === 'deny') return reject;
+    if (teamScope(meta.historyScope) || peer(meta.historyScope) || meta.historyScope === 'deny') return reject;
     if (conversation) {
-      if (!bound(result.grant)) return reject;
-      restrictions.push(result.grant);
+      if (!queueId || !bound(result.grant) || !result.grant.startsWith(`bound:${current}:`)) return reject;
+      primaryGrant = result.grant;
     }
+  } else if (teamScope(binding)) {
+    // The host owns the live role. A persisted scope alone never grants it.
+    if (conversation || meta.historyScope !== binding) return reject;
+    restrictions.push(binding);
   } else if (peer(binding)) {
     if (meta.historyScope && meta.historyScope !== binding && meta.historyScope !== 'deny') return reject;
     restrictions.push(binding);
@@ -210,23 +218,43 @@ export async function historyAuthority(caller: AdminCaller, credential?: string,
       meta.cronTaskId && !meta.historyScope && !restrictions.length)
     return reject;
   if (task) restrictions.push(typeof result.taskScope === 'string' ? result.taskScope : 'deny');
-  const delegation = intersectHistoryScopes(restrictions);
-  if (targetTaskId && delegation !== 'personal' && result.targetScope !== delegation) return reject;
+  // A verified primary DM manages tasks like the desktop. Keep its revocable
+  // grant for handoffs and never discard restrictions inherited from other work.
+  const taskScope = intersectHistoryScopes(restrictions);
+  const delegation = primaryGrant ? intersectHistoryScopes([taskScope, primaryGrant]) : taskScope;
+  if (taskScope === 'personal' && (teamScope(result.targetScope) || peer(result.targetScope))) return reject;
+  if (delegation === 'deny' || (targetTaskId && taskScope !== 'personal' && result.targetScope !== taskScope)) return reject;
   return {
     owner: hash(['session', current, process.env.MYAGENTS_SIDECAR_GENERATION, delegation, queueId]),
     delegation,
+    taskScope,
     current,
     scope: bound(delegation) ? 'personal' : delegation,
     executing,
   };
 }
 
-function readable(meta: SessionMetadata, auth: Authority, get = false) {
-  return (
-    isAgentHistorySource(meta) &&
-    (auth.scope === 'personal' || (peer(auth.scope) && auth.scope === meta.historyScope)) &&
-    (isHistoryVisibleSession(meta) || (get && meta.materializationState === 'prepared'))
-  );
+// Check live channel membership again while draining the target queue.
+export async function taskTargetStillVisible(id: string, task: string, queue: string, scope: string) {
+  const meta = getSessionMetadata(id);
+  if (!meta || scope === 'deny') return false;
+  const live = await hostContext(undefined, task, queue, [scope]);
+  if (!live.ok || live.sessionId !== id || live.taskScope !== scope) return false;
+  // A mixed peer transcript is unreadable. The fixed task may still run
+  // in that exact chat while its queue, task owner and binding agree.
+  if (peer(live.binding)) return live.binding === scope &&
+    (!meta.historyScope || meta.historyScope === scope || meta.historyScope === 'deny');
+  if (meta.historyScope === 'deny') return false;
+  if (teamScope(scope) || teamScope(meta.historyScope) || teamScope(live.binding))
+    return meta.historyScope === scope && (live.binding === null || live.binding === scope);
+  if (peer(scope)) return meta.historyScope === scope && meta.origin?.kind !== 'agent-channel';
+  return !peer(meta.historyScope);
+}
+
+export function canBindTaskSession(id: string, auth: LocalAuthority) {
+  if (auth.taskScope === 'deny') return false;
+  const meta = getSessionMetadata(id);
+  return !!meta && (id === auth.current || readable(meta, { ...auth, scope: auth.taskScope }, true));
 }
 
 /** A desktop selection identifies the evidence. It never expands the

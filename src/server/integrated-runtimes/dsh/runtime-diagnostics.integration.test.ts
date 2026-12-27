@@ -15,7 +15,7 @@ const fixture = vi.hoisted(() => ({ home: '', phase: '', revision: '', host: und
 vi.mock('../../utils/platform', async original => ({ ...await original<typeof import('../../utils/platform')>(), getHomeDir: () => fixture.home }));
 vi.mock('../../utils/runtime', () => ({ getBundledNodePath: () => join(fixture.home, 'node') }));
 vi.mock('../../utils/shell', () => ({ ensureShellPath: async () => '' }));
-vi.mock('../../session-core/sidecar-port', () => ({ getSidecarPort: () => 12345 }));
+vi.mock('../../utils/sidecar-port', () => ({ getSidecarPort: () => 12345 }));
 vi.mock('../../SessionStore', () => ({ getSessionMetadata: () => ({ providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-flash' } }) }));
 vi.mock('../../utils/admin-config', () => ({
   loadConfig: () => ({}), findProjectAgentByWorkspacePath: () => undefined,

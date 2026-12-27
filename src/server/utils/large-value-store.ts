@@ -10,8 +10,8 @@
  * Lifecycle:
  *   - Each ref has a TTL (default 1h) and a `sessionId` tag.
  *   - `clearExpiredRefs()` runs periodically (60s) to evict TTL-expired entries.
- *   - `clearSessionRefs(sessionId)` is called on session-end / reset to release
- *     refs owned by that session early.
+ *   - A reset alone cannot prove the last preview reader has released a
+ *     ref. Only an interaction owner can release its own ref early.
  *
  * On-disk layout (under `~/.myagents/refs/`):
  *   <id>            — the actual bytes (Uint8Array | utf-8 text)
@@ -395,68 +395,77 @@ async function deleteRef(dir: string, id: string): Promise<void> {
   await fsp.rm(metaPath(dir, id), { force: true }).catch(() => undefined);
 }
 
-/**
- * GC entry point. Iterates all refs and removes those whose `expiresAt` is in
- * the past. Cheap enough to run every 60s; failures are swallowed.
- */
-export async function clearExpiredRefs(): Promise<void> {
+// All Sidecars share this directory. Bound open descriptors even when a
+// reset overlaps the Global sweep. Failed reads never prove corruption.
+async function scanRefs(sessionId?: string): Promise<void> {
   const dir = getRefsDir();
-  if (!existsSync(dir)) return;
-  let entries: string[] = [];
-  try {
-    entries = await fsp.readdir(dir);
-  } catch {
-    return;
-  }
-  const metaNames = new Set<string>();
-  await Promise.all(
-    entries
-      .filter((name) => name.endsWith(".meta.json"))
-      .map(async (name) => {
-        metaNames.add(name);
+  const skipped = { handles: 0, permission: 0, io: 0, shortRead: 0 };
+  const readFailed = (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return;
+    if (error.code === "EMFILE" || error.code === "ENFILE") skipped.handles++;
+    else if (error.code === "EACCES" || error.code === "EPERM") skipped.permission++;
+    else skipped.io++;
+  };
+  const entries = await fsp.readdir(dir).catch(error => { readFailed(error); return []; });
+  const names = new Set(entries);
+  let next = 0;
+  async function worker() {
+    while (next < entries.length) {
+      const name = entries[next++];
+      const path = join(dir, name);
+      if (name.endsWith(".meta.json")) {
         const id = name.slice(0, -".meta.json".length);
+        if (!REF_ID_RE.test(id)) continue;
+        const raw = await fsp.readFile(path, "utf-8").catch(error => { readFailed(error); return null; });
+        if (raw === null) continue;
+        let meta: RefMeta | null;
         try {
-          const raw = await fsp.readFile(join(dir, name), "utf-8");
-          const meta = JSON.parse(raw) as RefMeta;
-          if (isExpired(meta.expiresAt)) {
-            await deleteRef(dir, id);
-          }
+          meta = JSON.parse(raw);
         } catch {
-          // Corrupt meta — drop it.
+          // Only a complete read can establish corrupt JSON. On an uncertain
+          // short read or stat failure, leave the pair for another sweep.
+          const stat = await fsp.stat(path).catch(() => null);
+          if (!stat || stat.size !== Buffer.byteLength(raw)) { skipped.shortRead++; continue; }
+          meta = null;
+        }
+        if (sessionId ? meta?.sessionId === sessionId : isExpired(meta?.expiresAt)) {
           await deleteRef(dir, id);
         }
-      }),
-  );
-
-  // Sweep stale body-without-meta and commit temp files. Young files survive
-  // because another Sidecar may currently own the exclusive `.part` claim.
-  await Promise.all(
-    entries
-      .filter((name) => !name.endsWith(".meta.json"))
-      .map(async (name) => {
-        const isBodyOrphan =
-          REF_ID_RE.test(name) && !metaNames.has(`${name}.meta.json`);
-        const isBodyPart = BODY_PART_RE.test(name);
-        const isMetaPart = META_PART_RE.test(name);
-        if (!isBodyOrphan && !isBodyPart && !isMetaPart) return;
-        const fullPath = join(dir, name);
-        try {
-          const st = await fsp.stat(fullPath);
-          const ageMs = Date.now() - st.mtimeMs;
-          if (ageMs > 60 * 60 * 1000) {
-            await fsp.rm(fullPath, { force: true }).catch(() => undefined);
+        continue;
+      }
+      if (sessionId) continue;
+      const body = REF_ID_RE.test(name);
+      if (body ? names.has(name + ".meta.json") : !BODY_PART_RE.test(name) && !META_PART_RE.test(name)) continue;
+      try {
+        const st = await fsp.lstat(path);
+        if (!st.isFile() || Date.now() - st.mtimeMs <= 60 * 60 * 1000) continue;
+        // The owner may have published metadata after readdir.
+        if (body) {
+          try {
+            await fsp.lstat(metaPath(dir, name));
+            continue;
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
           }
-        } catch {
-          /* ignore */
         }
-      }),
-  );
+        // A different writer may have reclaimed an abandoned name.
+        const current = await fsp.lstat(path);
+        if (!current.isFile() || st.dev !== current.dev || st.ino !== current.ino ||
+            st.size !== current.size || st.mtimeMs !== current.mtimeMs) continue;
+        await fsp.rm(path, { force: true });
+      } catch {
+        // Retry on the next sweep.
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(entries.length, 8) }, worker));
+  if (Object.values(skipped).some(Boolean)) console.warn("[refs] sweep deferred reads", skipped);
 }
 
-/**
- * Evict refs tagged with `sessionId`. Called from session-end / reset so refs
- * created during a session don't outlive their consumer.
- */
+export async function clearExpiredRefs(): Promise<void> {
+  await scanRefs();
+}
+
 /** Release a ref when its existing interaction owner settles. */
 export async function releaseLargeValueRef(id: string): Promise<void> {
   if (!REF_ID_RE.test(id)) throw new Error('Invalid large-value reference id');
@@ -464,31 +473,7 @@ export async function releaseLargeValueRef(id: string): Promise<void> {
 }
 
 export async function clearSessionRefs(sessionId: string): Promise<void> {
-  if (!sessionId) return;
-  const dir = getRefsDir();
-  if (!existsSync(dir)) return;
-  let entries: string[] = [];
-  try {
-    entries = await fsp.readdir(dir);
-  } catch {
-    return;
-  }
-  await Promise.all(
-    entries
-      .filter((name) => name.endsWith(".meta.json"))
-      .map(async (name) => {
-        const id = name.slice(0, -".meta.json".length);
-        try {
-          const raw = await fsp.readFile(join(dir, name), "utf-8");
-          const meta = JSON.parse(raw) as RefMeta;
-          if (meta.sessionId === sessionId) {
-            await deleteRef(dir, id);
-          }
-        } catch {
-          /* ignore */
-        }
-      }),
-  );
+  if (sessionId) await scanRefs(sessionId);
 }
 
 /**
@@ -500,8 +485,11 @@ export async function clearSessionRefs(sessionId: string): Promise<void> {
 let gcTimer: ReturnType<typeof setInterval> | undefined;
 export function startRefsGc(intervalMs = 60_000): () => void {
   if (gcTimer) return () => stopRefsGc();
+  let running = false;
   gcTimer = setInterval(() => {
-    void clearExpiredRefs();
+    if (running) return;
+    running = true;
+    void clearExpiredRefs().finally(() => { running = false; });
   }, intervalMs);
   gcTimer.unref?.();
   return () => stopRefsGc();

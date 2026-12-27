@@ -23,6 +23,7 @@ import { resolveProviderForModel } from '../shared/provider-model-routing';
 import { findEffectiveProvider, loadConfig as loadProviderConfig } from './utils/admin-config';
 import {
   classifySubscriptionVerifyFailureKind,
+  type ProviderVerifyErrorCategory,
   type SubscriptionStatus,
   type SubscriptionVerifyFailureKind,
   type SubscriptionVerifyResult,
@@ -41,17 +42,15 @@ import {
 
 const CLAUDE_CODE_KEYCHAIN_SERVICE = 'Claude Code-credentials';
 
-function claudeCredentialsFilePath(): string {
-  return join(homedir(), '.claude', '.credentials.json');
-}
-
 function keychainAccount(): string | null {
   return process.env.USER || process.env.LOGNAME || basename(homedir()) || null;
 }
 
 function hasClaudeCodeOAuthCredentialsStored(): boolean {
-  if (existsSync(claudeCredentialsFilePath())) return true;
-  if (process.platform !== 'darwin') return false;
+  const configDir = process.env.CLAUDE_CONFIG_DIR;
+  if (existsSync(join(configDir || join(homedir(), '.claude'), '.credentials.json'))) return true;
+  // The default Keychain item belongs only to the default Claude Code profile.
+  if (process.platform !== 'darwin' || configDir) return false;
 
   const account = keychainAccount();
   if (!account) return false;
@@ -81,15 +80,17 @@ function parseSubscriptionError(errorText: string, originalText?: string): Verif
   const failureKind = classifySubscriptionVerifyFailureKind(originalText ?? errorText);
   const lower = errorText.toLowerCase();
   if (failureKind === 'auth_required') {
-    return { error: '登录已过期，请重新登录 (claude auth login)', detail: raw, failureKind };
+    return { error: '登录已过期，请重新登录 (claude auth login)', detail: raw, failureKind, errorCategory: 'auth_failed' };
   } else if (failureKind === 'entitlement_required') {
-    return { error: '账号权限不足，请确认 Claude 订阅状态后重试', detail: raw, failureKind };
+    return { error: '账号权限不足，请确认 Claude 订阅状态后重试', detail: raw, failureKind, errorCategory: 'auth_failed' };
   } else if (lower.includes('rate limit') || lower.includes('429')) {
-    return { error: '请求频率限制，请稍后再试', detail: raw, failureKind };
+    return { error: '请求频率限制，请稍后再试', detail: raw, failureKind, errorCategory: 'rate_limited' };
+  } else if (lower.includes('timeout') || lower.includes('timed out')) {
+    return { error: '网络连接失败', detail: raw, failureKind, errorCategory: 'timeout' };
   } else if (lower.includes('network') || lower.includes('connect')) {
-    return { error: '网络连接失败', detail: raw, failureKind };
+    return { error: '网络连接失败', detail: raw, failureKind, errorCategory: 'network' };
   }
-  return { error: errorText.slice(0, 100) || '验证失败', detail: raw, failureKind };
+  return { error: errorText.slice(0, 100) || '验证失败', detail: raw, failureKind, errorCategory: 'unknown' };
 }
 
 /**
@@ -139,6 +140,7 @@ async function verifyViaSdk(
   detail?: string;
   failureKind?: SubscriptionVerifyFailureKind;
   retryable?: boolean;
+  errorCategory?: ProviderVerifyErrorCategory;
 }> {
   const TIMEOUT_MS = 30_000;
   const startTime = Date.now();
@@ -159,7 +161,7 @@ async function verifyViaSdk(
   // `detail` via the pure composers.
   const buildTimeoutLikeFailure = async (
     reason: 'timeout' | 'no_result',
-  ): Promise<{ success: false; error: string; detail: string }> => {
+  ): Promise<{ success: false; error: string; detail: string; errorCategory: ProviderVerifyErrorCategory }> => {
     // Bridge errors are ONLY meaningful for OpenAI providers (the only path that
     // routes through the bridge). Subscription / direct-Anthropic providers don't
     // touch the bridge, so any in-window bridge error there belongs to a DIFFERENT
@@ -205,7 +207,14 @@ async function verifyViaSdk(
       scopedBridgeError,
       timeoutMs: TIMEOUT_MS,
     });
-    return { success: false, error, detail };
+    let errorCategory: ProviderVerifyErrorCategory = reason === 'timeout' ? 'timeout' : 'unknown';
+    if (scopedBridgeError) {
+      const bridgeCategory = parseProviderError(scopedBridgeError).errorCategory;
+      if (bridgeCategory && bridgeCategory !== 'unknown') {
+        errorCategory = bridgeCategory;
+      }
+    }
+    return { success: false, error, detail, errorCategory };
   };
   // Collect the first real API error seen during the verify window.
   // If the SDK retries internally (e.g. 429) and our timeout fires first,
@@ -277,7 +286,14 @@ async function verifyViaSdk(
       },
     }));
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<{ success: false; error: string; detail?: string }>((resolve) => {
+    const timeoutPromise = new Promise<{
+      success: false;
+      error: string;
+      detail?: string;
+      failureKind?: SubscriptionVerifyFailureKind;
+      retryable?: boolean;
+      errorCategory?: ProviderVerifyErrorCategory;
+    }>((resolve) => {
       timeoutId = setTimeout(() => {
         // Priority: real API error collected (already has detail) > composed
         // failure (honest copy + always-present detail: bridge signal, lazy
@@ -305,7 +321,9 @@ async function verifyViaSdk(
       success: boolean;
       error?: string;
       detail?: string;
+      failureKind?: SubscriptionVerifyFailureKind;
       retryable?: boolean;
+      errorCategory?: ProviderVerifyErrorCategory;
     }> => {
       for await (const message of testQuery) {
         if (message.type === 'system') continue;
@@ -372,6 +390,7 @@ async function verifyViaSdk(
             error: parsed.error + stderrHint,
             detail: parsed.detail,
             retryable: parsed.retryable,
+            errorCategory: parsed.errorCategory,
           };
         }
       }
@@ -396,7 +415,7 @@ async function verifyViaSdk(
     console.error(`[${logPrefix}] SDK exception: ${errorMsg}`);
     const sdkLaunchMessage = sdkSubprocessUserMessage(error, stderrMessages);
     if (sdkLaunchMessage) {
-      return { success: false, error: sdkLaunchMessage, detail: errorMsg };
+      return { success: false, error: sdkLaunchMessage, detail: errorMsg, errorCategory: 'unknown' };
     }
     const parsed = parseError(errorMsg);
     const stderrHint = stderrMessages.length > 0
@@ -407,6 +426,7 @@ async function verifyViaSdk(
       error: parsed.error + stderrHint,
       detail: parsed.detail,
       retryable: parsed.retryable,
+      errorCategory: parsed.errorCategory,
     };
   }
 }
@@ -427,15 +447,21 @@ export async function verifyProviderViaSdk(
   upstreamFormat?: 'chat_completions' | 'responses',
   credentialSource?: import('../shared/config-types').ManagedProviderCredential,
   managedVerification?: { expectedLineage: string },
-): Promise<{ success: boolean; error?: string; detail?: string; retryable?: boolean }> {
+): Promise<{
+  success: boolean;
+  error?: string;
+  detail?: string;
+  retryable?: boolean;
+  errorCategory?: ProviderVerifyErrorCategory;
+}> {
   if (isRetiredProviderId(providerId)) {
-    return { success: false, error: RETIRED_PROVIDER_MESSAGE };
+    return { success: false, error: RETIRED_PROVIDER_MESSAGE, errorCategory: 'invalid_config' };
   }
   if (providerId === TOKENDANCE_PROVIDER_ID || providerId === OPENCODE_GO_PROVIDER_ID) {
     try {
       const config = loadProviderConfig();
       const registered = findEffectiveProvider(providerId, config) as unknown as Provider | null;
-      if (!registered) return { success: false, error: `Provider '${providerId}' is unavailable.` };
+      if (!registered) return { success: false, error: `Provider '${providerId}' is unavailable.`, errorCategory: 'invalid_config' };
       model ??= (config.providerPrimaryModels as Record<string, string> | undefined)?.[providerId] ?? registered.primaryModel;
       const effective = resolveProviderForModel(registered, model);
       baseUrl = effective.config.baseUrl!;
@@ -445,7 +471,7 @@ export async function verifyProviderViaSdk(
       maxOutputTokens = effective.maxOutputTokens;
       maxOutputTokensParamName = effective.maxOutputTokensParamName;
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return { success: false, error: error instanceof Error ? error.message : String(error), errorCategory: 'invalid_config' };
     }
   }
   console.log(`[provider/verify] Starting SDK verification for ${baseUrl}, model=${model ?? 'default'}, authType=${authType}, apiProtocol=${apiProtocol ?? 'anthropic'}, maxOutputTokens=${maxOutputTokens ?? 'none'}`);
@@ -504,7 +530,13 @@ export async function verifyProviderViaSdk(
         diagnostic: summarizeProbeOutcome(probe),
       });
       console.log(`[provider/verify] OpenAI Layer-1 short-circuit: HTTP ${probe.status} → ${parsed.error}`);
-      return { success: false, error: parsed.error, detail, retryable: parsed.retryable };
+      return {
+        success: false,
+        error: parsed.error,
+        detail,
+        retryable: parsed.retryable,
+        errorCategory: parsed.errorCategory,
+      };
     }
     console.log(`[provider/verify] OpenAI Layer-1 inconclusive (${summarizeProbeOutcome(probe) ?? 'no response'}) → SDK verify`);
   }
@@ -623,7 +655,7 @@ export async function fetchSdkSupportedModels(): Promise<Array<{ value: string; 
  *      `claude auth login`" case where the JSON cache hasn't been seeded yet
  */
 export function checkAnthropicSubscription(): SubscriptionStatus {
-  const claudeJsonPath = join(homedir(), '.claude.json');
+  const claudeJsonPath = join(process.env.CLAUDE_CONFIG_DIR || homedir(), '.claude.json');
 
   if (existsSync(claudeJsonPath)) {
     try {

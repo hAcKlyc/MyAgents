@@ -7,7 +7,19 @@
 // header still shows the live "思考中…" indicator. This test guards against the
 // auto-expand reappearing.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, screen, fireEvent } from '@testing-library/react';
+import { cleanup, screen, fireEvent, waitFor } from '@testing-library/react';
+import { i18n } from '@/i18n';
+import { downloadMarkdown } from '@/utils/markdownExport';
+
+const exportToast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }));
+vi.mock('@/components/Toast', async importOriginal => ({
+  ...await importOriginal<typeof import('@/components/Toast')>(),
+  useToastOptional: () => exportToast,
+}));
+vi.mock('@/utils/markdownExport', async importOriginal => ({
+  ...await importOriginal<typeof import('@/utils/markdownExport')>(),
+  downloadMarkdown: vi.fn(),
+}));
 
 import { renderWithTheme as render } from '@/test/renderWithTheme';
 
@@ -43,6 +55,17 @@ describe('ProcessRow thinking block expand behaviour', () => {
     expect(screen.queryByText(new RegExp(REASONING, 'i'))).toBeNull();
     // … but the live "thinking" indicator is still shown.
     expect(screen.getByText(/思考中/)).toBeTruthy();
+  });
+
+  it('reports thinking export failure and allows a retry', async () => {
+    vi.mocked(downloadMarkdown).mockRejectedValueOnce(new Error('disk full')).mockResolvedValueOnce('saved');
+    render(<ProcessRow block={thinkingBlock({ isComplete: true })} index={0} totalBlocks={1} />);
+    fireEvent.click(screen.getByRole('button'));
+    const button = screen.getByRole('button', { name: i18n.t('chat:shell.toolChrome.thinking.exportAria') });
+    fireEvent.click(button);
+    await waitFor(() => expect(exportToast.error).toHaveBeenCalledWith(i18n.t('app:sessionExport.failed')));
+    fireEvent.click(button);
+    await waitFor(() => expect(exportToast.success).toHaveBeenCalledWith('saved'));
   });
 
   it('expands only when the user clicks the row', () => {

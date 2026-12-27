@@ -9,6 +9,7 @@ type SseClient = {
   id: string;
   send: (event: string, data: unknown) => void;
   close: () => void;
+  backlog: () => { count: number; bytes: number; ageMs: number };
 };
 
 const encoder = new TextEncoder();
@@ -22,67 +23,23 @@ const encoder = new TextEncoder();
 // chunk in memory forever. A long streaming session against a paused tab
 // would OOM the sidecar.
 //
-// Three priority tiers:
-//   - 'critical'    → must reach the client even under pressure (errors,
-//                     completions, init events). Wait briefly, then enqueue
-//                     anyway and emit a slow-client warning. NEVER dropped.
-//   - 'coalescible' → chunk-style deltas. When the queue is over the high-water
-//                     mark, the newest entry of the same event type replaces
-//                     the previous queued entry of the same type (we're going
-//                     to emit a tail-of-stream snapshot anyway).
-//   - 'droppable'   → telemetry, logs. Drop silently and bump a counter.
-//
-// Per-client bounded queue (`MAX_QUEUE_PER_CLIENT`) is a hard ceiling — once
-// the queue is full of critical entries, further critical entries still go
-// in (we'd rather burn memory than drop a completion event), but the slow
-// client is logged so operators can spot the wedge.
-// ──────────────────────────────────────────────────────────────────────────
-
-export type SseEventPriority = 'critical' | 'coalescible' | 'droppable';
-
-/**
- * Default priority used when an event isn't listed in `SSE_EVENT_PRIORITIES`.
- *
- * Codex M9 fix: defaulting unknown events to 'coalescible' silently dropped
- * unregistered structural / control events (`chat:tool-use-start`,
- * `chat:content-block-stop`, `chat:message-sdk-uuid`, queue events…) under
- * backpressure — invisible data loss for anything someone forgot to
- * register. We now fail closed: unregistered events take the same priority
- * as critical events and emit a one-shot warning with the event name so the
- * regression is loud. Existing registered streaming deltas keep their
- * 'coalescible' priority via SSE_EVENT_PRIORITIES below.
- */
+// Only unnumbered diagnostics may be discarded. Once a revision is assigned
+// even a snapshot must occupy its original position in the stream.
+export type SseEventPriority = 'critical' | 'droppable';
 const DEFAULT_PRIORITY: SseEventPriority = 'critical';
 const unknownEventWarned = new Set<string>();
 
-/**
- * Data-driven priority table. Each callsite of `broadcast(event, ...)` picks
- * up its priority from this map — adding a new event type to the codebase
- * only requires registering it here, not threading priority through callers.
- *
- * Conventions:
- *   - chunk/delta-style streaming events                   → 'coalescible'
- *   - completion / error / init / permission gate events   → 'critical'
- *   - log / telemetry chatter                              → 'droppable'
- */
 export const SSE_EVENT_PRIORITIES: Readonly<Record<string, SseEventPriority>> = Object.freeze({
-  // Streaming deltas — coalescible (replace same-key tail under pressure).
-  'chat:message-chunk': 'coalescible',
-  'chat:thinking-chunk': 'coalescible',
-  'chat:tool-input-delta': 'coalescible',
-  'chat:tool-result-delta': 'coalescible',
-  'chat:subagent-tool-input-delta': 'coalescible',
-  'chat:subagent-tool-result-delta': 'coalescible',
-  // PRD 0.2.32 — context-usage indicator snapshot. A latest-wins value
-  // (renderer only does setContextUsage(latest)) broadcast at Codex sub-turn
-  // frequency; under backpressure superseded snapshots MUST collapse to the
-  // newest rather than queue, so it is coalescible (NOT critical — the default
-  // for unregistered events, which would never coalesce and spam a one-shot
-  // [sse] missing-from-priorities warning per process).
-  'chat:context-usage': 'coalescible',
-  'chat:agent-plan-update': 'coalescible',
-  'chat:runtime-tool-catalog': 'coalescible',
-  'chat:mcp-effective-snapshot': 'coalescible',
+  'chat:message-chunk': 'critical',
+  'chat:thinking-chunk': 'critical',
+  'chat:tool-input-delta': 'critical',
+  'chat:tool-result-delta': 'critical',
+  'chat:subagent-tool-input-delta': 'critical',
+  'chat:subagent-tool-result-delta': 'critical',
+  'chat:context-usage': 'critical',
+  'chat:agent-plan-update': 'critical',
+  'chat:runtime-tool-catalog': 'critical',
+  'chat:mcp-effective-snapshot': 'critical',
   // (Phase E PRD 0.2.7: `workspace:files-changed` SSE event removed; the
   // renderer subscribes to the Rust workspace_files watcher via Tauri
   // events instead, so this whitelist no longer needs the entry.)
@@ -164,9 +121,6 @@ function resolvePriority(event: string): SseEventPriority {
 }
 
 const MAX_QUEUE_PER_CLIENT = 1000;
-/** Highwater for coalesce trigger — once queue depth exceeds this, coalescible
- *  events start replacing same-type tails instead of appending. */
-const COALESCE_HIGH_WATER = 256;
 /** OOM defense — beyond this, even critical events get the slow client
  *  force-closed rather than enqueued. PRD §2.3.2 contract: critical never
  *  drops on the normal path, but a wedged renderer + buggy plugin emitting
@@ -174,12 +128,6 @@ const COALESCE_HIGH_WATER = 256;
  *  to grow Node memory unboundedly. 10x MAX_QUEUE_PER_CLIENT gives plenty of
  *  headroom for a recoverable burst while bounding the worst case. */
 const MAX_QUEUE_HARD_LIMIT = 10 * MAX_QUEUE_PER_CLIENT;
-/** How long a 'critical' enqueue waits for desiredSize to recover before
- *  forcing through with a slow-client warning. PRD §2.3.2: "wait briefly,
- *  then enqueue anyway". Used by the dispatch path to give downstream a
- *  chance to drain before we bypass the soft cap. */
-const _CRITICAL_BACKOFF_MS = 100;
-
 interface SseMetrics {
   /** Total dropped events broken down by event type. */
   dropped: Record<string, number>;
@@ -198,10 +146,12 @@ const sseMetrics: SseMetrics =
     coalesceReplace: 0,
   } as SseMetrics);
 
-export function getSseMetrics(): Readonly<SseMetrics> {
+export function getSseMetrics() {
+  const backlogs = Array.from(clients, client => client.backlog()).filter(queue => queue.count > 0);
   // Shallow copy — exported for /api/admin diagnostics. The dropped table is
   // a fresh object so callers can JSON.stringify without holding a live ref.
   return {
+    backlogs,
     dropped: { ...sseMetrics.dropped },
     slowConsumerEnqueue: sseMetrics.slowConsumerEnqueue,
     coalesceReplace: sseMetrics.coalesceReplace,
@@ -523,7 +473,8 @@ export function createSseClient(onClose: (client: SseClient) => void): {
   // Reserve queue order synchronously; only the head may perform async ref IO.
   type QueueEntry = { event: string; priority: SseEventPriority; chunk: Uint8Array | null; data?: string; spilling?: boolean };
   let closing = false;
-  const queue: QueueEntry[] = [];
+  const queue: (QueueEntry & { queuedAt: number; bytes: number })[] = [];
+  let queuedBytes = 0;
   let slowConsumerLogged = false;
   let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -540,15 +491,16 @@ export function createSseClient(onClose: (client: SseClient) => void): {
   const abort = (error: unknown): void => {
     closing = true;
     queue.length = 0;
+    queuedBytes = 0;
     controller?.error(error);
     controller = null;
     detach();
   };
 
-  const drainQueue = (force = closing): void => {
+  const drainQueue = (): void => {
     if (!controller) return;
     while (queue.length > 0) {
-      if (!force && (controller.desiredSize ?? 0) <= 0) break;
+      if ((controller.desiredSize ?? 0) <= 0) break;
       const entry = queue[0];
       if (!entry.chunk) {
         if (!entry.spilling) {
@@ -566,6 +518,8 @@ export function createSseClient(onClose: (client: SseClient) => void): {
             const envelope: SsePayloadRef = { kind: 'sse-payload-ref', ref };
             entry.chunk = formatSse(entry.event, envelope);
             entry.data = undefined;
+            queuedBytes += entry.chunk.byteLength - entry.bytes;
+            entry.bytes = entry.chunk.byteLength;
             drainQueue();
           }).catch(error => {
             if (controller && queue[0] === entry) abort(error);
@@ -574,6 +528,7 @@ export function createSseClient(onClose: (client: SseClient) => void): {
         return;
       }
       queue.shift();
+      queuedBytes -= entry.bytes;
       try { controller.enqueue(entry.chunk); }
       catch (error) { abort(error); return; }
     }
@@ -589,13 +544,14 @@ export function createSseClient(onClose: (client: SseClient) => void): {
 
     },
     pull() {
-      // Downstream consumed; try to flush any backlog we coalesced/queued.
+      // Downstream consumed; try to flush any queued backlog.
       drainQueue();
     },
     cancel() {
       controller = null;
       closing = true;
       queue.length = 0;
+      queuedBytes = 0;
       detach();
     }
 
@@ -624,22 +580,9 @@ export function createSseClient(onClose: (client: SseClient) => void): {
       }
     }
 
-    // Either we already have a backlog, or downstream is paused. Time for
-    // priority-aware dispositions.
-
-    // Coalescible: if queue is hot, replace the previous same-type tail entry
-    // rather than letting the queue grow unbounded with stale chunks.
-    if (priority === 'coalescible' && queue.length >= COALESCE_HIGH_WATER) {
-      // Find the most recent same-event entry and replace its chunk in place.
-      for (let i = queue.length - 1; i >= 0; i--) {
-        if (queue[i].event === event) {
-          queue[i] = entry;
-          sseMetrics.coalesceReplace += 1;
-          drainQueue();
-          return true;
-        }
-      }
-      // No prior same-type entry — fall through to normal append.
+    if (priority === 'droppable' && ((desired ?? 1) <= 0 || queue.length >= MAX_QUEUE_PER_CLIENT)) {
+      bumpDropped(event);
+      return false;
     }
 
     // Hard ceiling check.
@@ -661,58 +604,27 @@ export function createSseClient(onClose: (client: SseClient) => void): {
       return false;
     }
 
-    if (queue.length >= MAX_QUEUE_PER_CLIENT) {
-      if (priority === 'critical') {
-        sseMetrics.slowConsumerEnqueue += 1;
-        if (!slowConsumerLogged) {
-          slowConsumerLogged = true;
-          console.warn(
-            `[sse] slow client ${client?.id ?? 'unknown'}: forcing critical ${event} through (queue=${queue.length})`,
-          );
-        }
-        // fall through to push
-      } else {
-        bumpDropped(event);
-        return false;
+    // Count the full UTF-8 payload until a spill replaces it with a ref.
+    const bytes = entry.chunk?.byteLength ?? Buffer.byteLength(entry.data!);
+    queuedBytes += bytes;
+    queue.push({ ...entry, queuedAt: Date.now(), bytes });
+    if (queue.length > MAX_QUEUE_PER_CLIENT) {
+      sseMetrics.slowConsumerEnqueue++;
+      if (!slowConsumerLogged) {
+        slowConsumerLogged = true;
+        console.warn('[sse] slow client', client?.id, queue.length, queuedBytes);
       }
     }
-
-    if (priority === 'droppable' && (desired !== null && desired <= 0)) {
-      bumpDropped(event);
-      return false;
-    }
-
-    queue.push(entry);
-
-    if (priority === 'critical' && (desired === null || desired > 0)) {
-      drainQueue();
-      return true;
-    }
-
-    if (priority === 'critical') {
-      // Fix #6: PRD §2.3.2 contract — when a critical event sees
-      // desiredSize<=0, "wait briefly" before forcing through. We can't
-      // synchronously await here (would block other broadcasts), but we
-      // schedule a deferred drainQueue() for ~CRITICAL_BACKOFF_MS in case
-      // downstream recovers. The event is already enqueued so it'll be
-      // delivered as soon as the controller has room (either via this
-      // timer's drain attempt, or via pull() if downstream consumes
-      // sooner). The slow-client log fires above when the queue actually
-      // fills.
-      const backoffTimer = setTimeout(() => {
-        try { drainQueue(); } catch { /* ignore */ }
-      }, _CRITICAL_BACKOFF_MS);
-      backoffTimer.unref?.();
-      drainQueue();
-      return true;
-    }
-
+    // pull() resumes a stalled reader. Never schedule one timer per event.
     drainQueue();
     return true;
   };
 
   client = {
     id: randomUUID(),
+    backlog: () => ({
+      count: queue.length, bytes: queuedBytes, ageMs: queue.length ? Date.now() - queue[0].queuedAt : 0,
+    }),
     send: (event, data) => {
       if (closing || !controller) return;
       try {
@@ -722,7 +634,7 @@ export function createSseClient(onClose: (client: SseClient) => void): {
         const spill = (event === 'chat:init' || event === 'chat:message-replay' || event === 'chat:transcript-operation')
           && chunk.byteLength > SSE_PAYLOAD_INLINE_MAX_BYTES;
         dispatchWithBackpressure({
-          event, priority: resolvePriority(event), chunk: spill ? null : chunk,
+          event, priority: isLiveRevisionEnvelope(data) ? 'critical' : resolvePriority(event), chunk: spill ? null : chunk,
           ...(spill ? { data: JSON.stringify(data) } : {}),
         });
       } catch (error) { abort(error); }
@@ -732,7 +644,7 @@ export function createSseClient(onClose: (client: SseClient) => void): {
       closing = true;
       detach();
       // Preserve queued criticals through async spill completion before EOF.
-      drainQueue(true);
+      drainQueue();
     }
 
   };

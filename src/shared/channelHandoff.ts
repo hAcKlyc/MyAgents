@@ -20,6 +20,7 @@ export const channelWorldRefSchema = z.strictObject({
 
 export const channelHandoffSchema = z.strictObject({
   source: channelWorldRefSchema.optional(),
+  teamPrimarySource: z.string().min(1).optional(),
   target: channelWorldRefSchema,
   context: z.string().trim().min(1),
   attachments: z.array(z.strictObject({

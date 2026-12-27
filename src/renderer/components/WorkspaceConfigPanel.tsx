@@ -1,7 +1,7 @@
 import { useOverlayOwnerActive } from '@/context/OverlayOwnerActiveContext';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
 import { CloseIcon, ChevronLeftIcon, GridIcon, ClockIcon, HeartPulseIcon, DocumentIcon, CapabilitiesIcon, BookIcon, SidebarIcon, AlertIcon } from '@/components/icons';
-import { useCallback, useEffect, useLayoutEffect, useState, useRef } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useState, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
 
@@ -40,6 +40,8 @@ interface WorkspaceConfigPanelProps {
     agentDir: string;
     projectId?: string;
     onClose: () => void;
+    /** Ask the panel to close through its unsaved-edit guard if its owner disappears. */
+    requestClose?: boolean;
     /** External refresh key from parent - when changed, triggers list refresh */
     refreshKey?: number;
     /** Initial tab to show when opening */
@@ -109,7 +111,7 @@ function FileHelp({ page }: { page: 'system-prompts' | 'introduction' }) {
     </>;
 }
 
-export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId, onClose, refreshKey: externalRefreshKey = 0, initialTab, initialSelect, onRequestInit, initialAddChannelPlatform, onInitialAddChannelPlatformConsumed }: WorkspaceConfigPanelProps) {
+export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId, onClose, requestClose, refreshKey: externalRefreshKey = 0, initialTab, initialSelect, onRequestInit, initialAddChannelPlatform, onInitialAddChannelPlatformConsumed }: WorkspaceConfigPanelProps) {
     const ownerActive = useOverlayOwnerActive();
     const { t } = useTranslation('settings');
     const toast = useToast();
@@ -118,7 +120,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     const { project, agent, config, mode, identityError } = useWorkspaceSettingsTarget(openingPath, stableProjectId);
     if (!stableProjectId && project) setOpeningProjectId(project.id);
     const agentDir = project?.path ?? openingPath;
-    const assistant = mode === 'personal-proactive';
+    const hasHeartbeat = mode !== 'standard';
     const runtime = resolveAgentRuntimeSelection(agent, config.defaultIntegratedRuntime);
     const showPlugins = !!project && !identityError && (runtime === 'builtin' || runtime === 'dsh' || agentUsesManagedCodexProvider(agent))
         && config.plugins?.some(plugin => config.enabledPlugins?.[plugin.id] === true);
@@ -152,7 +154,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
     // Map legacy 'agent' tab to 'general' for backward compat (Settings page passes 'agent')
     const resolvedInitialTab: Tab | 'tasks' = initialTab === 'agent' ? 'general' : (initialTab ?? 'general');
     const [tab, setActiveTab] = useState<Page>(initialSelect?.scope === 'project' ? 'skills' : resolvedInitialTab);
-    const activeTab = tab === 'memory' && !assistant ? 'general' : tab;
+    const activeTab = tab === 'memory' && !hasHeartbeat ? 'general' : tab;
     if (activeTab !== tab) setActiveTab(activeTab);
     // Lazy-init from initialSelect — overlay re-mounts on each open, so first-mount
     // capture is enough; the user cannot trigger a second "设置" while the overlay
@@ -208,6 +210,10 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
         }
         onClose();
     }, [isAnyEditing, onClose, t]);
+    const closeIfClean = useEffectEvent(handleClose);
+    useEffect(() => {
+        if (requestClose) closeIfClean();
+    }, [requestClose]);
 
     // Handle back with editing check
     const handleBackFromDetail = useCallback(() => {
@@ -337,7 +343,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
                         {navItem('general')}
                         <h3 className="px-3 pt-5 pb-1 text-xs font-medium text-[var(--ink-muted)]">{t('agentSettings.panel.proactive')}</h3>
                         {navItem('tasks')}
-                        {assistant && navItem('memory')}
+                        {hasHeartbeat && navItem('memory')}
                         <h3 className="px-3 pt-5 pb-1 text-xs font-medium text-[var(--ink-muted)]">{t('agentSettings.panel.content')}</h3>
                         {navItem('system-prompts')}
                         <div ref={setFileSlot} />

@@ -9,6 +9,7 @@ pub mod browser;
 pub mod browser_identity_store;
 pub mod browser_resource;
 pub mod browser_runtime_authority;
+mod chat_export;
 pub mod cli;
 mod commands;
 mod system_cli_update;
@@ -69,6 +70,7 @@ mod runtime_distribution_policy;
 pub mod runtime_launch_guard;
 pub mod search;
 pub mod session_goal;
+mod session_index;
 pub mod session_metadata;
 pub mod session_tags;
 pub mod session_transcript;
@@ -82,6 +84,7 @@ mod speech_model_pack_manager;
 pub mod speech_recognition;
 mod sse_proxy;
 pub mod system_binary;
+mod system_power;
 pub mod task;
 pub mod task_application;
 pub mod task_execution;
@@ -302,6 +305,7 @@ pub fn run() {
     // instance is launched (which would kill the running app's sidecar processes).
     // The single-instance plugin exits the second process before .setup() is called.
 
+    let main_renderer_state = main_renderer::MainRendererState::at_startup();
     // Create managed sidecar state (now supports multiple instances)
     let sidecar_state = create_sidecar_state(app_dirs::global_sidecar_port_file());
     let agent_network_state = agent_network::registry::NetworkRegistry::new();
@@ -444,7 +448,7 @@ pub fn run() {
         .manage(sidecar_state)
         .manage(agent_network_state)
         .manage(sse_proxy_state)
-        .manage(main_renderer::MainRendererState::default())
+        .manage(main_renderer_state)
         .manage(proxy_spill_state)
         .manage(im_bot_state)
         .manage(agent_state)
@@ -583,6 +587,7 @@ pub fn run() {
             cron_task::commands::cmd_update_cron_task_fields,
             // Session owner reconciliation
             sidecar::commands::cmd_reconcile_session_tab_activation,
+            sidecar::commands::cmd_sidebar_session_activity,
             sidecar::hibernate::cmd_publish_tab_focus,
             sidecar::hibernate::cmd_hibernate_tab_sidecar,
             // Session Inbox cross-sidecar delivery (PRD 0.2.18)
@@ -597,7 +602,7 @@ pub fn run() {
             sidecar::session_lifecycle::cmd_session_has_persistent_owners,
             sidecar::session_lifecycle::cmd_delete_session_if_unowned,
             sidecar::session_lifecycle::cmd_release_tab_session,
-            sidecar::runtime_identity::cmd_can_restore_session,
+            sidecar::runtime_identity::cmd_can_restore_sessions,
             // Background session completion
             sidecar::background::cmd_start_background_completion,
             sidecar::background::cmd_cancel_background_completion,
@@ -639,7 +644,9 @@ pub fn run() {
             floating_ball::cmd_fb_open_desktop_pet_settings,
             // OS notification + click-to-foreground deep-link (v0.2.14)
             notification::cmd_show_notification,
+            notification::cmd_get_notification_permission,
             notification::cmd_request_notification_permission,
+            notification::cmd_open_notification_settings,
             notification_badge::cmd_set_notification_badge,
             app_route::cmd_take_pending_app_route,
             space_cloud::notifications::cmd_notification_get_snapshot,
@@ -712,8 +719,6 @@ pub fn run() {
             browser::cmd_browser_close,
             // File utility commands
             commands::cmd_read_workspace_file,
-            commands::cmd_write_workspace_file,
-            commands::cmd_delete_workspace_file,
             commands::cmd_read_file_base64,
             commands::cmd_open_file,
             config_io::cmd_fsync_path,
@@ -753,6 +758,7 @@ pub fn run() {
             workspace_files::read_preview::cmd_read_local_preview,
             workspace_files::read_preview::cmd_workspace_resolve_preview_path,
             workspace_files::read_preview::cmd_resolve_local_preview_path,
+            chat_export::cmd_save_chat_export,
             workspace_files::download::cmd_workspace_download_file,
             workspace_files::download::cmd_workspace_download_bytes,
             workspace_files::download::cmd_download_local_file,
@@ -760,6 +766,8 @@ pub fn run() {
             workspace_files::attachment_export::cmd_export_tool_attachment,
             workspace_files::attachment_export::cmd_read_tool_attachment_bytes,
             workspace_files::save_file::cmd_workspace_save_file,
+            workspace_files::save_file::cmd_workspace_save_settings_file,
+            workspace_files::save_file::cmd_workspace_delete_introduction,
             workspace_files::claude_md::cmd_workspace_read_claude_md,
             workspace_files::claude_md::cmd_workspace_write_claude_md,
             workspace_files::crud::cmd_workspace_new_file,
@@ -902,6 +910,7 @@ pub fn run() {
             wake_lock::cmd_set_force_wake_lock,
         ])
         .setup(move |app| {
+            let session_startup = session_index::begin_startup();
             // Initialize logging before acquire_lock() and cleanup_stale_sidecars()
             // because those paths need a logger backend for log::warn!/info! calls.
             use tauri_plugin_log::{Target, TargetKind};
@@ -1009,6 +1018,7 @@ pub fn run() {
                     }
                 }
             });
+            let session_upgrade_window = session_index::startup(app, session_startup);
             // Only users who completed the explicit first install have opted
             // into Browser resources. Future app-locked revisions maintain
             // themselves in the background; a never-installed app stays idle.
@@ -1195,6 +1205,10 @@ pub fn run() {
                     ulog_error!("[App] Failed to build main window: {}", e);
                     e
                 })?;
+
+            if let Some(window) = session_upgrade_window {
+                let _ = window.destroy();
+            }
 
             // x=15 gives the native cluster a conventional leading inset and
             // leaves the same optical gap before the fixed toggle slot. The
@@ -1916,6 +1930,7 @@ pub fn run() {
                             false
                         }
                     };
+                    let writers = sidecar::shutdown::session_writer_pids(&sidecar_state_for_exit);
                     if let Some(manager) = document_processing::global() {
                         if let Err(error) = manager.shutdown() {
                             ulog_error!(
@@ -1961,12 +1976,15 @@ pub fn run() {
                     // Clean up browser webviews
                     let bs = browser_state_for_exit.clone();
                     tauri::async_runtime::block_on(browser::close_all_browsers(&bs, _app_handle));
+                    if creation_gate_ok && sidecar_cleanup_ok {
+                        sidecar::shutdown::publish_session_snapshot_on_exit(writers);
+                    }
                     app_dirs::release_lock();
-                    ulog_info!(
-                        "[App] app_lifecycle event=cleanup_complete reason={} creation_gate_ok={} sidecars_ok={}",
-                        shutdown_reason,
-                        creation_gate_ok,
-                        sidecar_cleanup_ok
+                    logger::persist_lifecycle(
+                        logger::LogLevel::Info,
+                        format!(
+                            "[App] app_lifecycle event=cleanup_complete reason={shutdown_reason} creation_gate_ok={creation_gate_ok} sidecars_ok={sidecar_cleanup_ok}"
+                        ),
                     );
                 }
             }
@@ -2148,6 +2166,7 @@ mod nav_guard_tests {
             "signal_all_bots_shutdown(",
             "close_all_terminals(",
             "close_all_browsers(",
+            "publish_session_snapshot_on_exit(",
             "release_lock()",
         ] {
             assert!(
@@ -2161,11 +2180,22 @@ mod nav_guard_tests {
             .and_then(|(_, tail)| tail.split_once("// Handle Dock icon click on macOS"))
             .map(|(handler, _)| handler)
             .expect("app exit handler source");
-        assert!(exit_handler.contains("stop_all_sidecars("));
         assert!(exit_handler.contains("&sidecar_state_for_exit"));
-        assert!(exit_handler.contains("begin_app_exit_shutdown()"));
-        assert!(exit_handler.contains("process_cmd::settle_pending_tree_terminations()"));
-        assert!(exit_handler.contains("app_dirs::release_lock()"));
+        let mut remaining = exit_handler;
+        for step in [
+            "begin_app_exit_shutdown()",
+            "session_writer_pids(",
+            "stop_all_sidecars(",
+            "process_cmd::settle_pending_tree_terminations()",
+            "if creation_gate_ok && sidecar_cleanup_ok",
+            "publish_session_snapshot_on_exit(",
+            "app_dirs::release_lock()",
+        ] {
+            remaining = remaining
+                .split_once(step)
+                .unwrap_or_else(|| panic!("missing or out-of-order exit step: {step}"))
+                .1;
+        }
 
         let updater = include_str!("updater.rs");
         let restart_command = updater

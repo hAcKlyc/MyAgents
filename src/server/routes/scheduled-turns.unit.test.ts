@@ -95,6 +95,22 @@ describe('scheduled turn HTTP handlers', () => {
     );
   });
 
+  it.each([false, true, undefined])('requires explicit non-dispatch to report startup failure (dispatched %s)', async turnDispatched => {
+    const startupFailure = { phase: 'session/new', reason: 'timeout', startedAtMs: 1, elapsedMs: 95_370, timeoutMs: 60_000 } as const;
+    const response = await handleTaskExecuteSyncRoute(
+      request('/cron/execute-sync', { taskId: 'task-1', queueId: 'queue-1', sessionId: 'session-1', prompt: 'work' }),
+      {
+        getEngine: () => engine(),
+        getWorkspacePath: () => '/workspace',
+        taskOrchestrator: {
+          runScheduledTurn: vi.fn(async () => ({ success: false, turnDispatched, startupFailure, status: 503 })),
+        },
+      },
+    );
+    expect(response.status).toBe(503);
+    expect((await response.json()).startupFailure).toEqual(turnDispatched === false ? startupFailure : undefined);
+  });
+
   it('preserves Task conflict codes and unconfirmed termination', async () => {
     const response = await handleTaskExecuteSyncRoute(
       request('/cron/execute-sync', {

@@ -57,6 +57,16 @@ use crate::ulog_error;
 use crate::utils::bom::strip_bom;
 use crate::{ulog_debug, ulog_info, ulog_warn};
 
+/// OS authorization is independent of the user's in-app notification preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum NotificationPermission {
+    NotDetermined,
+    Denied,
+    Granted,
+    Unknown,
+}
+
 /// Delivered macOS banners can remain in Notification Center for days. Bound
 /// ignored/dismissed routes by both age and count while retaining long-lived
 /// click behavior for banners the user opens later.
@@ -81,17 +91,23 @@ static MAC_NOTIFICATION_ROUTES: LazyLock<Mutex<HashMap<String, MacNotificationRo
 #[cfg(target_os = "macos")]
 mod macos_notifications {
     use core::ffi::c_void;
+    use core::ptr::NonNull;
 
     use objc2::ffi::{objc_setAssociatedObject, OBJC_ASSOCIATION_RETAIN_NONATOMIC};
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, Bool, ProtocolObject};
     use objc2::{define_class, msg_send, DefinedClass, MainThreadOnly};
-    use objc2_foundation::{MainThreadMarker, NSError, NSObject, NSObjectProtocol, NSString};
-    use objc2_user_notifications::{
-        UNAuthorizationOptions, UNMutableNotificationContent,
-        UNNotificationDefaultActionIdentifier, UNNotificationRequest, UNNotificationResponse,
-        UNNotificationSound, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{
+        MainThreadMarker, NSError, NSObject, NSObjectProtocol, NSString, NSURL,
     };
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNAuthorizationStatus, UNMutableNotificationContent,
+        UNNotificationDefaultActionIdentifier, UNNotificationRequest, UNNotificationResponse,
+        UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
+        UNUserNotificationCenterDelegate,
+    };
+    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -165,30 +181,91 @@ mod macos_notifications {
             );
         }
         if read_notification_prefs().os_notifications {
-            request_authorization(&center);
+            request_authorization(&center, None);
         }
         Ok(())
     }
 
-    pub(super) fn request_permission() {
-        request_authorization(&UNUserNotificationCenter::currentNotificationCenter());
+    impl From<UNAuthorizationStatus> for NotificationPermission {
+        fn from(status: UNAuthorizationStatus) -> Self {
+            match status {
+                UNAuthorizationStatus::NotDetermined => Self::NotDetermined,
+                UNAuthorizationStatus::Denied => Self::Denied,
+                UNAuthorizationStatus::Authorized
+                | UNAuthorizationStatus::Provisional
+                | UNAuthorizationStatus::Ephemeral => Self::Granted,
+                _ => Self::Unknown,
+            }
+        }
     }
 
-    fn request_authorization(center: &UNUserNotificationCenter) {
-        let completion = block2::RcBlock::new(|granted: Bool, error: *mut NSError| {
-            if !error.is_null() {
+    pub(super) async fn permission() -> NotificationPermission {
+        let (tx, mut rx) = mpsc::channel(1);
+        {
+            let completion =
+                block2::RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+                    // SAFETY: The system owns this non-null settings object for the callback.
+                    let status = unsafe { settings.as_ref() }.authorizationStatus();
+                    let _ = tx.try_send(NotificationPermission::from(status));
+                });
+            UNUserNotificationCenter::currentNotificationCenter()
+                .getNotificationSettingsWithCompletionHandler(&completion);
+        }
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(NotificationPermission::Unknown)
+    }
+
+    pub(super) async fn request_permission() -> NotificationPermission {
+        let (tx, mut rx) = mpsc::channel(1);
+        request_authorization(
+            &UNUserNotificationCenter::currentNotificationCenter(),
+            Some(tx),
+        );
+        // The user may leave the system prompt open. Don't time out their decision.
+        rx.recv().await.unwrap_or(NotificationPermission::Unknown)
+    }
+
+    fn request_authorization(
+        center: &UNUserNotificationCenter,
+        reply: Option<mpsc::Sender<NotificationPermission>>,
+    ) {
+        let completion = block2::RcBlock::new(move |granted: Bool, error: *mut NSError| {
+            let permission = if !error.is_null() {
                 ulog_warn!("[Notification] macOS authorization request failed");
+                NotificationPermission::Unknown
             } else {
                 ulog_info!(
                     "[Notification] macOS authorization granted={}",
                     granted.as_bool()
                 );
+                if granted.as_bool() {
+                    NotificationPermission::Granted
+                } else {
+                    NotificationPermission::Denied
+                }
+            };
+            if let Some(reply) = &reply {
+                let _ = reply.try_send(permission);
             }
         });
         center.requestAuthorizationWithOptions_completionHandler(
             UNAuthorizationOptions::Alert | UNAuthorizationOptions::Sound,
             &completion,
         );
+    }
+
+    pub(super) fn open_settings() -> Result<(), String> {
+        let target = NSString::from_str(
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
+        );
+        let url = NSURL::URLWithString(&target).ok_or("Invalid notification settings URL")?;
+        NSWorkspace::sharedWorkspace()
+            .openURL(&url)
+            .then_some(())
+            .ok_or_else(|| "Failed to open notification settings".to_owned())
     }
 
     pub(super) fn show(
@@ -873,10 +950,27 @@ pub fn install_macos_notification_delegate(app: &AppHandle) -> Result<(), String
 }
 
 #[tauri::command]
-pub fn cmd_request_notification_permission() -> Result<(), String> {
+pub async fn cmd_get_notification_permission() -> NotificationPermission {
     #[cfg(target_os = "macos")]
-    macos_notifications::request_permission();
-    Ok(())
+    return macos_notifications::permission().await;
+    #[cfg(not(target_os = "macos"))]
+    NotificationPermission::Unknown
+}
+
+#[tauri::command]
+pub async fn cmd_request_notification_permission() -> NotificationPermission {
+    #[cfg(target_os = "macos")]
+    return macos_notifications::request_permission().await;
+    #[cfg(not(target_os = "macos"))]
+    NotificationPermission::Unknown
+}
+
+#[tauri::command]
+pub fn cmd_open_notification_settings() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return macos_notifications::open_settings();
+    #[cfg(not(target_os = "macos"))]
+    Err("Notification settings are unavailable on this platform".to_owned())
 }
 
 fn emit_click<R: Runtime>(app: &AppHandle<R>, navigation: Option<NotificationNavigation>) {
@@ -951,6 +1045,22 @@ pub fn cmd_show_notification<R: Runtime>(
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_notification_authorization_maps_to_settings_wire_values() {
+        use objc2_user_notifications::UNAuthorizationStatus as Status;
+        for (status, expected) in [
+            (Status::NotDetermined, "notDetermined"),
+            (Status::Denied, "denied"),
+            (Status::Authorized, "granted"),
+            (Status::Provisional, "granted"),
+            (Status::Ephemeral, "granted"),
+            (Status(99), "unknown"),
+        ] {
+            let permission = NotificationPermission::from(status);
+            assert_eq!(serde_json::to_value(permission).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn mac_registry_correlates_stacked_toasts_by_exact_identifier() {

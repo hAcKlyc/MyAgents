@@ -83,6 +83,8 @@ Subscription 仅表示产品计费模式，执行 Runtime 与凭据归属由 Pro
 
 复用 Claude Code 原生 OAuth 与系统钥匙串：不经 MyAgents `getOAuthToken` 注入、不重定向 `CLAUDE_CONFIG_DIR`、清空继承的第三方路由与认证变量，并跳过 `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST` 标记。MyAgents 仍管理 Session、权限、代理范围与工具面，但不接管 OAuth 刷新。
 
+「退出」须明确提示会同步退出共用登录的本机 Claude Code CLI，并可能清除 Claude Code 保存的 MCP 登录与插件密钥。用户确认后，Global Sidecar 通过内置 Claude Code 执行 `auth logout`，与登录共用可执行文件和订阅环境。命令成功后在配置锁内清除 `anthropic-sub` 的验证记录、重算可用供应商并通知应用刷新。登录状态仍由 Claude Code 管理，应用或 CLI 重新登录后均可再次检测。
+
 ### Grok 订阅（`xai-sub`）
 
 `src-tauri/src/grok_auth/` 的单例 `GrokAuthManager` 管理设备登录、原子凭据存储、刷新闸门、凭据版本与隔离（quarantine）：

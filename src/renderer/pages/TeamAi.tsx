@@ -1,14 +1,15 @@
 import { OverlayOwnerActiveContext } from '@/context/OverlayOwnerActiveContext';
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useConfigData } from '@/config/useConfigData';
 import { useConfigActions } from '@/config/useConfigActions';
-import { isProjectVisibleToUser, isProjectArchived, type Project } from '@/config/types';
+import { isProjectActiveForUser, type Project } from '@/config/types';
+import { navigationDeferred, subscribeNavigationGuard } from '@/utils/closeLayer';
 import { startAndEnableAgentChannel } from '@/config/services/agentConfigService';
 import type { TeamAction, TeamActionResult } from '@/../shared/teamAi';
 import { teamAction, reviewTeamGroup } from '@/features/team-ai/client';
 import type { TeamAiBinding } from '@/features/team-ai/tabModule';
-import { buildPeerRows, peerRowKey, type PeerRow } from '@/features/team-ai/model';
+import { buildPeerRows, matchesPeer, peerRowKey, type PeerRow, type TeamPeerFilter } from '@/features/team-ai/model';
 import { useTeamAiData } from '@/features/team-ai/useTeamAiData';
 import { PeerList } from '@/features/team-ai/PeerList';
 import {
@@ -16,7 +17,6 @@ import {
   ghostButton,
   primaryButton,
   secondaryButton,
-  type ConfirmRequest,
   type TeamNote,
   type TeamPending,
 } from '@/features/team-ai/PeerDetail';
@@ -26,7 +26,8 @@ import { orderWorkspaceSelectorProjects } from '@/components/launcher/WorkspaceS
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Popover } from '@/components/ui/Popover';
-import { AtIcon, CheckIcon, ChevronDownIcon, CloseIcon, FolderIcon, FolderOpenIcon, MessageIcon, PlusIcon, SettingsIcon } from '@/components/icons';
+import { heartbeatOnTeamEntry, teamMemorySettings } from '../../shared/proactiveAgentPolicy';
+import { TeamAiIcon, CheckIcon, ChevronDownIcon, CloseIcon, FolderIcon, FolderOpenIcon, MessageIcon, PlusIcon, SettingsIcon } from '@/components/icons';
 import { ChannelOverlay, type ChannelOverlayEntry } from '@/components/AgentSettings/sections/AgentChannelsSection';
 import { getAgentById } from '@/config/services/agentConfigService';
 import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
@@ -63,17 +64,20 @@ export default function TeamAi({
   isActive,
   onCreate,
   onOpenSession,
+  onOpenPrimarySession,
   projectId,
+  filter,
   onSelectProject,
 }: Omit<TeamAiBinding, 'onSelectProject'> & {
   isActive: boolean;
   projectId?: string;
-  onSelectProject: (id: string) => void;
+  filter?: TeamPeerFilter;
+  onSelectProject: (id: string, filter?: TeamPeerFilter) => void;
 }) {
   const { t } = useTranslation('app');
   const { projects, config } = useConfigData();
   const { patchProject, refreshConfig } = useConfigActions();
-  const visible = useMemo(() => projects.filter(p => isProjectVisibleToUser(p) && !isProjectArchived(p) && p.agentId), [projects]);
+  const visible = useMemo(() => projects.filter(p => isProjectActiveForUser(p) && p.agentId), [projects]);
   const teams = useMemo(() => visible.filter(p => p.purpose === 'team-ai'), [visible]);
   const candidates = useMemo(
     () => orderWorkspaceSelectorProjects(visible.filter(p => p.purpose !== 'team-ai'), config.defaultWorkspacePath),
@@ -84,16 +88,30 @@ export default function TeamAi({
   const agent = agentId ? getAgentById(config, agentId) : undefined;
   const path = project?.path;
 
-  const { channels, sessions, states, loaded, error, setError, refresh, reflectGroupReview } = useTeamAiData(agentId, path, isActive);
+  // Workspace settings can open from this page or from the global sidebar.
+  const covered = useSyncExternalStore(subscribeNavigationGuard, navigationDeferred);
+  const { channels, sessions, states, loaded, error, setError, refresh, reflectGroupReview } = useTeamAiData(agentId, path, isActive && !covered);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
   const [pending, setPending] = useState<TeamPending | null>(null);
   const [note, setNote] = useState<{ key: string; note: TeamNote } | null>(null);
-  const [confirmation, setConfirmation] = useState<ConfirmRequest | null>(null);
-  const [joining, setJoining] = useState(false);
+  const [leavingProjectId, setLeavingProjectId] = useState<string>();
+  const [joining, setJoining] = useState<{
+    project?: Project;
+    saving?: boolean;
+    error?: { action: 'join' | 'open'; text: string };
+  }>();
+  // A purpose write may have committed before runtime reconciliation failed.
+  // Keep an exact retry available for that same, still-visible Agent.
+  const joiningProject = joining?.saving ? joining.project : visible.find(candidate =>
+    candidate.id === joining?.project?.id && candidate.agentId === joining.project.agentId
+      && (candidate.purpose === joining.project.purpose
+        || (joining.error?.action === 'join' && candidate.purpose === 'team-ai')));
   // Agent settings opens the whole settings panel; a Bot or "add Channel" opens only that Channel page.
   // One overlay at a time, so a Channel page can never stack over (and later reveal) the settings panel.
-  const [overlay, setOverlay] = useState<{ kind: 'settings' } | { kind: 'channel'; entry: ChannelOverlayEntry } | null>(null);
+  const [overlay, setOverlay] = useState<
+    { kind: 'settings'; projectId: string; path: string } | { kind: 'channel'; entry: ChannelOverlayEntry } | null
+  >(null);
   const setChannelPage = (entry: ChannelOverlayEntry) => setOverlay({ kind: 'channel', entry });
   const { openPathExternal } = useWorkspaceFileService(null);
   const actionGeneration = useRef(0);
@@ -108,8 +126,23 @@ export default function TeamAi({
 
   useEffect(() => () => clearTimeout(noteTimer.current), []);
 
-  const rows = useMemo(() => buildPeerRows(channels, sessions, states), [channels, sessions, states]);
-  const selected = rows.find(row => peerRowKey(row.channel.channelId, row.peer.id) === selectedKey);
+  // A deleted or demoted workspace can fall back to the next team. Its
+  // channel IDs and selections must never inherit the original scope.
+  const scope = projectId === project?.id ? filter : undefined;
+  useEffect(() => {
+    setSelectedKey(null);
+    setShowDetail(false);
+  }, [agentId, scope]);
+  const rows = useMemo(() => {
+    const all = buildPeerRows(channels, sessions, states);
+    return scope ? all.filter(({ channel, peer }) =>
+      (!scope.channelId || channel.channelId === scope.channelId) && matchesPeer(peer, scope.kind)) : all;
+  }, [channels, sessions, states, scope]);
+  const selected = rows.find(row => peerRowKey(row.channel.channelId, row.peer.id) === selectedKey)
+    ?? (scope && !selectedKey && rows.length === 1 ? rows[0] : undefined);
+  const visibleKey = selected ? peerRowKey(selected.channel.channelId, selected.peer.id) : null;
+  // A reviewed group or cleared profile can leave the filtered list.
+  const detailVisible = showDetail && !!selected;
 
   const showNote = useCallback((key: string, next: TeamNote) => {
     clearTimeout(noteTimer.current);
@@ -122,6 +155,7 @@ export default function TeamAi({
     actionBusy.current = true;
     const epoch = actionGeneration.current;
     const key = peerRowKey(row.channel.channelId, row.peer.id);
+    if (action.kind === 'clearProfile') setSelectedKey(key);
     const scope = action.kind === 'updateConfig' || action.kind === 'clearProfile' ? 'config' : 'sessions';
     setPending({ key, kind: action.kind, sessionId: action.kind === 'setPrimary' ? action.sessionId : undefined });
     setNote(null);
@@ -146,6 +180,9 @@ export default function TeamAi({
     actionBusy.current = true;
     const epoch = actionGeneration.current;
     const key = peerRowKey(row.channel.channelId, row.peer.id);
+    // Keep the result tied to this group even when it was the sole match
+    // and its detail opened automatically.
+    setSelectedKey(key);
     setPending({ key, kind: decision === 'approve' ? 'approveGroup' : 'rejectGroup' });
     setNote(null);
     try {
@@ -153,7 +190,9 @@ export default function TeamAi({
       if (epoch !== actionGeneration.current) return;
       reflectGroupReview(row.channel.channelId, row.peer.sourceId, decision);
       await refresh();
-      if (epoch === actionGeneration.current && decision === 'reject') showNote(key, { tone: 'ok', scope: 'access', text: t('teamAi.access.rejected') });
+      if (epoch === actionGeneration.current && (decision === 'reject' || scope?.kind === 'pending')) {
+        showNote(key, { tone: 'ok', scope: 'access', text: t(decision === 'approve' ? 'teamAi.access.approved' : 'teamAi.access.rejected') });
+      }
     } catch (failure) {
       if (epoch === actionGeneration.current) showNote(key, { tone: 'err', scope: 'access', text: errorText(failure) });
     } finally {
@@ -168,47 +207,75 @@ export default function TeamAi({
   };
 
   const join = async (target: Project) => {
+    setJoining({ project: target, saving: true });
     try {
-      await patchProject(target.id, { purpose: 'team-ai' });
+      await patchProject(target.id, { purpose: 'team-ai' }, { agentId: target.agentId, purpose: target.purpose });
+      setJoining(undefined);
       selectProject(target.id);
     } catch (failure) {
-      setError(errorText(failure));
+      setJoining({ project: target, error: { action: 'join', text: errorText(failure) } });
     }
   };
 
-  const leave = () => {
-    if (!project) return;
-    setConfirmation({
-      title: t('teamAi.leaveTitle', { name: project.displayName || project.name }),
-      message: t('teamAi.leaveMessage'),
-      confirmText: t('teamAi.leaveConfirm'),
-      onConfirm: () => {
-        void patchProject(project.id, { purpose: undefined })
-          .then(() => selectProject(teams.find(p => p.id !== project.id)?.id ?? ''))
-          .catch(failure => setError(errorText(failure)));
-      },
-    });
-  };
-
-  const picker = joining && (
+  const joiningAgent = joiningProject?.agentId ? getAgentById(config, joiningProject.agentId) : undefined;
+  const heartbeat = joiningAgent && heartbeatOnTeamEntry(joiningAgent);
+  const memory = teamMemorySettings(joiningAgent);
+  const picker = joining && joiningProject ? (
+    <ConfirmDialog
+      title={t('teamAi.joinTitle', { name: joiningProject.displayName || joiningProject.name })}
+      message={<>{t('teamAi.joinMessage')} {' '}
+        {heartbeat?.enabled ? t('teamAi.heartbeatOn', { minutes: heartbeat.intervalMinutes }) : t('teamAi.heartbeatOff')}
+        {heartbeat?.enabled && heartbeat.activeHours && ` ${heartbeat.activeHours.start}–${heartbeat.activeHours.end} (${heartbeat.activeHours.timezone})`}
+        <br />
+        {t(memory.memoryAutoUpdate.enabled ? 'teamAi.memoryUpdateOn' : 'teamAi.memoryUpdateOff')}{' '}
+        {t(memory.memoryEvolution.enabled ? 'teamAi.memoryEvolutionOn' : 'teamAi.memoryEvolutionOff')}
+        <br />
+        <button className="text-[var(--accent)] underline" disabled={joining.saving} onClick={() => {
+          void openPathExternal({ fullPath: joiningProject.path, workspace: joiningProject.path }).catch(failure => {
+            setJoining(current => current === joining ? { ...joining, error: { action: 'open', text: errorText(failure) } } : current);
+          });
+        }}>{t('teamAi.reviewChecklist')}</button>
+        {joining.error && <span role="alert" className="mt-2 block text-[var(--error)]">{joining.error.text}</span>}
+      </>}
+      loading={joining.saving}
+      confirmText={t(joining.error?.action === 'join' ? 'teamAi.retry' : 'teamAi.join')}
+      confirmVariant="primary"
+      onConfirm={() => { void join(joiningProject); }}
+      onCancel={() => setJoining(undefined)}
+    />
+  ) : joining && (
     <AgentWorkspacePickerDialog
       projects={candidates}
       title={t('teamAi.selectWorkspaceTitle')}
       description={t('teamAi.selectWorkspaceDescription')}
       emptyLabel={t('teamAi.noCandidates')}
-      onClose={() => setJoining(false)}
-      onSelect={target => {
-        setJoining(false);
-        void join(target);
-      }}
+      onClose={() => setJoining(undefined)}
+      onSelect={target => setJoining({ project: target })}
     />
   );
 
+  // The list may fall back to a different team while the operator changes
+  // workspace mode. Keep the original editor mounted, even for the last team.
+  const settingsProject = overlay?.kind === 'settings' && visible.find(item => item.id === overlay.projectId);
+  const settingsPanel = overlay?.kind === 'settings' && (
+    <Suspense key={overlay.projectId} fallback={null}>
+      <OverlayOwnerActiveContext.Provider value={isActive}>
+        <WorkspaceConfigPanel
+          agentDir={settingsProject ? settingsProject.path : overlay.path}
+          projectId={overlay.projectId}
+          initialTab="general"
+          requestClose={!settingsProject}
+          onClose={() => setOverlay(null)}
+        />
+      </OverlayOwnerActiveContext.Provider>
+    </Suspense>
+  );
   if (!project) {
     return (
       <div className="h-full overflow-y-auto bg-[var(--paper)] text-[var(--ink)]" data-testid="team-ai-page">
-        <Onboarding onCreate={onCreate} onJoin={() => setJoining(true)} />
+        <Onboarding onCreate={onCreate} onJoin={() => setJoining({})} />
         {picker}
+        {settingsPanel}
       </div>
     );
   }
@@ -222,10 +289,14 @@ export default function TeamAi({
           current={project}
           onSelect={selectProject}
           onCreate={onCreate}
-          onJoin={() => setJoining(true)}
+          onJoin={() => setJoining({})}
         />
         <div className="flex-1" />
-        <button className={ghostButton} aria-label={t('teamAi.agentSettings')} title={t('teamAi.agentSettings')} onClick={() => setOverlay({ kind: 'settings' })}>
+        <button className={ghostButton} aria-label={t('teamAi.primary')} title={t('teamAi.primary')} onClick={() => onOpenPrimarySession?.(project)}>
+          <MessageIcon className="h-4 w-4" />
+          <span className="hidden @[560px]/team-ai:inline">{t('teamAi.primary')}</span>
+        </button>
+        <button className={ghostButton} aria-label={t('teamAi.agentSettings')} title={t('teamAi.agentSettings')} onClick={() => setOverlay({ kind: 'settings', projectId: project.id, path: project.path })}>
           <SettingsIcon className="h-4 w-4" />
           <span className="hidden @[560px]/team-ai:inline">{t('teamAi.agentSettings')}</span>
         </button>
@@ -237,7 +308,7 @@ export default function TeamAi({
               { icon: <FolderOpenIcon className="h-4 w-4" />, label: t('teamAi.openFolder'), onClick: () => { void openPathExternal({ fullPath: project.path, workspace: project.path }).catch(failure => setError(errorText(failure))); } },
               { icon: <PlusIcon className="h-4 w-4" />, label: t('teamAi.connectBot'), onClick: () => setChannelPage({ view: 'add' }) },
             ] },
-            { items: [{ icon: <CloseIcon className="h-4 w-4" />, label: t('teamAi.leave'), onClick: leave }] },
+            { items: [{ icon: <CloseIcon className="h-4 w-4" />, label: t('teamAi.leave'), onClick: () => setLeavingProjectId(project.id) }] },
           ]}
         />
       </header>
@@ -247,6 +318,10 @@ export default function TeamAi({
           <span className="min-w-0 flex-1">{error}</span>
           <button className="shrink-0 font-medium underline-offset-2 hover:underline" onClick={() => { void refresh(); }}>{t('teamAi.retry')}</button>
         </div>
+      )}
+
+      {!selected && note && note.key === selectedKey && (
+        <p role="status" className="mx-4 mt-3 text-sm text-[var(--ink-muted)]">{note.note.text}</p>
       )}
 
       {noChannels ? (
@@ -263,7 +338,7 @@ export default function TeamAi({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1">
-          <div className={`${showDetail ? 'hidden' : 'flex'} min-h-0 w-full flex-col @[720px]/team-ai:flex @[720px]/team-ai:w-[300px] @[720px]/team-ai:shrink-0 @[720px]/team-ai:border-r @[720px]/team-ai:border-[var(--line)]`}>
+          <div className={`${detailVisible ? 'hidden' : 'flex'} min-h-0 w-full flex-col @[720px]/team-ai:flex @[720px]/team-ai:w-[300px] @[720px]/team-ai:shrink-0 @[720px]/team-ai:border-r @[720px]/team-ai:border-[var(--line)]`}>
             {!loaded ? (
               <div className="space-y-2 p-3" aria-label={t('teamAi.loading')}>
                 {[0, 1, 2, 3].map(i => <div key={i} className="h-[52px] animate-pulse rounded-[var(--radius-md)] bg-[var(--paper-inset)]" />)}
@@ -272,30 +347,32 @@ export default function TeamAi({
               <PeerList
                 rows={rows}
                 channels={channels}
+                filter={scope}
+                onFilter={next => onSelectProject(project.id, next)}
                 onOpenChannel={channelId => setChannelPage({ view: 'detail', channelId })}
                 onAddChannel={() => setChannelPage({ view: 'add' })}
-                selectedKey={selectedKey}
-                onSelect={row => {
+                selectedKey={visibleKey}
+                onSelect={(row, openDetail) => {
                   setSelectedKey(peerRowKey(row.channel.channelId, row.peer.id));
-                  setShowDetail(true);
+                  setShowDetail(openDetail);
                 }}
                 onRetry={() => { void refresh(); }}
               />
             )}
           </div>
-          <main className={`${showDetail ? 'block' : 'hidden'} min-w-0 flex-1 overflow-y-auto @[720px]/team-ai:block`}>
+          <main className={`${detailVisible ? 'block' : 'hidden'} min-w-0 flex-1 overflow-y-auto @[720px]/team-ai:block`}>
             {selected && agentId ? (
               <PeerDetail
-                key={selectedKey}
+                key={visibleKey}
                 agentId={agentId}
                 row={selected}
                 sessions={sessions}
                 states={states}
-                pending={pending?.key === selectedKey ? pending : null}
-                note={note?.key === selectedKey ? note.note : null}
+                writesBusy={pending !== null}
+                pending={pending?.key === visibleKey ? pending : null}
+                note={note?.key === visibleKey ? note.note : null}
                 run={(action, done) => run(selected, action, done)}
                 review={decision => { void review(selected, decision); }}
-                confirm={setConfirmation}
                 onOpen={session => onOpenSession(session, project)}
                 onEnable={() => {
                   void startAndEnableAgentChannel(agentId, selected.channel.channelId)
@@ -307,9 +384,7 @@ export default function TeamAi({
             ) : (
               <div className="flex h-full flex-col items-center justify-center gap-3 text-sm text-[var(--ink-muted)]">
                 <MessageIcon className="h-7 w-7 text-[var(--ink-subtle)]" />
-                {note?.key === selectedKey && note.note.scope === 'access' && <p role="status">{note.note.text}</p>}
-                {t('teamAi.selectPeer')}
-                <div className="@[720px]/team-ai:hidden"><button className={ghostButton} onClick={() => setShowDetail(false)}>{t('teamAi.back')}</button></div>
+                {rows.length > 0 && t('teamAi.selectPeer')}
               </div>
             )}
           </main>
@@ -317,33 +392,23 @@ export default function TeamAi({
       )}
 
       {picker}
-      {confirmation && (
+      {leavingProjectId === project.id && (
         <ConfirmDialog
-          title={confirmation.title}
-          message={confirmation.message}
-          confirmText={confirmation.confirmText}
+          title={t('teamAi.leaveTitle', { name: project.displayName || project.name })}
+          message={t('teamAi.leaveMessage', {
+            mode: t(agent?.enabled ? 'agentSettings.general.modes.personal-proactive' : 'agentSettings.general.modes.standard', { ns: 'settings' }),
+          })}
+          confirmText={t('teamAi.leaveConfirm')}
           onConfirm={() => {
-            const request = confirmation;
-            setConfirmation(null);
-            request.onConfirm();
+            setLeavingProjectId(undefined);
+            void patchProject(project.id, { purpose: undefined })
+              .then(() => selectProject(teams.find(p => p.id !== project.id)?.id ?? ''))
+              .catch(failure => setError(errorText(failure)));
           }}
-          onCancel={() => setConfirmation(null)}
+          onCancel={() => setLeavingProjectId(undefined)}
         />
       )}
-      {overlay?.kind === 'settings' && (
-        <Suspense fallback={null}>
-          <OverlayOwnerActiveContext.Provider value={isActive}>
-          <WorkspaceConfigPanel
-            agentDir={project.path}
-            initialTab="general"
-            onClose={() => {
-              setOverlay(null);
-              void refresh();
-            }}
-          />
-        </OverlayOwnerActiveContext.Provider>
-        </Suspense>
-      )}
+      {settingsPanel}
       {overlay?.kind === 'channel' && agent && (
         <ChannelOverlay
           key={JSON.stringify(overlay.entry)}
@@ -414,7 +479,7 @@ function Onboarding({ onCreate, onJoin }: { onCreate: () => void; onJoin: () => 
   return (
     <div className="mx-auto flex max-w-[640px] flex-col items-center px-6 py-20 text-center">
       <span className="mb-5 flex h-[52px] w-[52px] items-center justify-center rounded-[14px] bg-[var(--accent-warm-subtle)] text-[var(--accent-warm)]">
-        <AtIcon className="h-6 w-6" />
+        <TeamAiIcon className="h-6 w-6" />
       </span>
       <h1 className="text-2xl font-semibold tracking-tight">{t('teamAi.onboarding.title')}</h1>
       <p className="mt-3 max-w-[480px] text-sm leading-relaxed text-[var(--ink-muted)]">{t('teamAi.onboarding.body')}</p>

@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::im::types::{HeartbeatConfig, MemoryAutoUpdateConfig};
+use crate::im::types::{AgentWorkspaceMode, HeartbeatConfig, MemoryAutoUpdateConfig};
 use crate::task::{
     self, NotificationConfig, TaskCreateDirectInput, TaskEndConditions, TaskExecutionMode,
     TaskExecutor, TaskLastExecution, TaskListFilter, TaskRunMode, TaskStatus, TaskUpdateInput,
@@ -51,43 +51,59 @@ pub struct MemoryEvolutionLastRun {
     pub success: bool,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub struct MemoryEvolutionStatus {
+    gardener: Option<MemoryEvolutionLastRun>,
+    molt: Option<MemoryEvolutionLastRun>,
+}
+
+impl MemoryEvolutionStatus {
+    fn record(&mut self, kind: &str, run: &TaskLastExecution) {
+        let last = match kind {
+            MANAGED_KIND_MEMORY_GARDENER => &mut self.gardener,
+            MANAGED_KIND_MEMORY_MOLT => &mut self.molt,
+            _ => return,
+        };
+        if last
+            .as_ref()
+            .is_none_or(|previous| previous.executed_at < run.at)
+        {
+            *last = Some(MemoryEvolutionLastRun {
+                executed_at: run.at,
+                success: run.success,
+            });
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn cmd_get_memory_evolution_status(
+    agent_id: String,
     workspace_path: String,
-) -> Result<Option<MemoryEvolutionLastRun>, String> {
+) -> Result<MemoryEvolutionStatus, String> {
     let Some(store) = task::get_task_store() else {
         return Err("task store not initialized".to_string());
     };
+    let workspace_id = crate::im::config_store::project_id_for_agent(&agent_id).unwrap_or(agent_id);
     let normalized_workspace = crate::cron_task::normalize_path(&workspace_path);
-    let records = store
+    let tasks = store
         .list(TaskListFilter {
             include_deleted: Some(false),
             include_managed: Some(true),
             ..Default::default()
         })
-        .await
-        .into_iter()
-        .filter(|task| {
-            matches!(
-                task.managed_kind.as_deref(),
-                Some(MANAGED_KIND_MEMORY_GARDENER | MANAGED_KIND_MEMORY_MOLT)
-            ) && crate::cron_task::normalize_path(&task.workspace_path) == normalized_workspace
-        })
-        .filter_map(|task| task.last_execution);
-
-    Ok(latest_run(records))
-}
-
-fn latest_run(
-    records: impl IntoIterator<Item = TaskLastExecution>,
-) -> Option<MemoryEvolutionLastRun> {
-    records
-        .into_iter()
-        .max_by_key(|record| record.at)
-        .map(|record| MemoryEvolutionLastRun {
-            executed_at: record.at,
-            success: record.success,
-        })
+        .await;
+    let mut status = MemoryEvolutionStatus::default();
+    for task in tasks {
+        if task.workspace_id == workspace_id
+            && crate::cron_task::normalize_path(&task.workspace_path) == normalized_workspace
+        {
+            if let (Some(kind), Some(run)) = (&task.managed_kind, &task.last_execution) {
+                status.record(kind, run);
+            }
+        }
+    }
+    Ok(status)
 }
 
 fn memory_evolution_notification() -> NotificationConfig {
@@ -114,23 +130,26 @@ pub async fn cmd_configure_memory_evolution_tasks(
 }
 
 pub async fn configure_memory_evolution_tasks(
-    request: ConfigureMemoryEvolutionTasksRequest,
+    mut request: ConfigureMemoryEvolutionTasksRequest,
 ) -> Result<ConfigureMemoryEvolutionTasksResult, String> {
     let _lifecycle = CONFIGURE_LIFECYCLES.acquire(&[&request.agent_id]).await;
-    if request.enabled && !memory_evolution_enable_is_current(&request) {
+    // A renderer startup snapshot can arrive after a more recent mode or
+    // preference change. Re-read both directions under the Agent lifecycle lock.
+    let Some(mode) = refresh_evolution_settings(&mut request) else {
         return Ok(ConfigureMemoryEvolutionTasksResult {
             enabled: false,
             gardener_task_id: None,
             molt_task_id: None,
         });
-    }
+    };
     let Some(store) = task::get_task_store() else {
         return Err("task store not initialized".to_string());
     };
 
     if request.enabled {
-        crate::workspace_files::memory_rules::ensure_memory_rule_substrate_for_workspace(
+        crate::workspace_files::memory_rules::ensure_memory_rules_for_mode(
             &request.workspace_path,
+            mode,
         )?;
     }
 
@@ -160,8 +179,10 @@ pub async fn configure_memory_evolution_tasks(
         });
     }
 
-    let gardener_task_id = ensure_job_running(store, &request, &gardener).await?;
-    let molt_task_id = ensure_job_running(store, &request, &molt).await?;
+    // An in-flight Gardener may reject an edit. Molt has an independent timer.
+    let gardener_task_id = ensure_job_running(store, &request, &gardener).await;
+    let molt_task_id = ensure_job_running(store, &request, &molt).await;
+    let (gardener_task_id, molt_task_id) = (gardener_task_id?, molt_task_id?);
     backfill_and_log_system_maintenance_session_markers(&request.workspace_path).await;
 
     crate::ulog_info!(
@@ -178,16 +199,30 @@ pub async fn configure_memory_evolution_tasks(
     })
 }
 
-fn memory_evolution_enable_is_current(request: &ConfigureMemoryEvolutionTasksRequest) -> bool {
-    use crate::im::config_store::{is_agent_workspace_archived, project_id_for_agent, read_agent_configs_from_disk};
+fn refresh_evolution_settings(
+    request: &mut ConfigureMemoryEvolutionTasksRequest,
+) -> Option<AgentWorkspaceMode> {
+    use crate::im::config_store::{
+        is_agent_workspace_archived, project_id_for_agent, read_agent_configs_from_disk,
+    };
     let workspace_id = project_id_for_agent(&request.agent_id).unwrap_or_else(|| request.agent_id.clone());
-    workspace_id == request.workspace_id && read_agent_configs_from_disk().into_iter().any(|agent| {
-        agent.id == request.agent_id
-            && agent.enabled
-            && agent.memory_evolution.as_ref().is_some_and(|config| config.enabled)
-            && crate::cron_task::normalize_path(&agent.resolved_workspace_path) == crate::cron_task::normalize_path(&request.workspace_path)
-            && !is_agent_workspace_archived(&agent)
-    })
+    if workspace_id != request.workspace_id {
+        return None;
+    }
+    let agent = read_agent_configs_from_disk()
+        .into_iter()
+        .find(|agent| agent.id == request.agent_id)?;
+    let mode = crate::im::primary_session::effective_mode(&agent.id, agent.enabled);
+    if crate::cron_task::normalize_path(&agent.resolved_workspace_path)
+        != crate::cron_task::normalize_path(&request.workspace_path)
+    {
+        return None;
+    }
+    request.enabled =
+        agent.memory_evolution_enabled_for(mode) && !is_agent_workspace_archived(&agent);
+    request.memory_auto_update = agent.memory_auto_update_for(mode);
+    request.heartbeat = agent.heartbeat;
+    Some(mode)
 }
 
 async fn backfill_and_log_system_maintenance_session_markers(workspace_path: &str) {
@@ -227,8 +262,11 @@ fn job_spec(
 
 fn maintenance_prompt(skill_name: &str, workspace_path: &str) -> String {
     format!(
-        "Use the {} skill to maintain long-term memory for this workspace.\n\nWorkspace: `{}`\n\nConstraints:\n- Only inspect and edit memory-related files unless the skill explicitly requires a small supporting read.\n- If this workspace is a git repository, commit only the memory-related files changed by this run.\n- Do not push.\n- First understand this workspace's existing memory architecture and follow its file roles and paths. Create missing files when necessary for the work, consistent with that architecture; different naming or layering does not require the MyAgents default file set.",
-        skill_name, workspace_path
+        "Use the {skill_name} skill to maintain long-term memory for this workspace.\n\nWorkspace: `{workspace_path}`\n\nConstraints:\n\
+         - Read UPDATE_MEMORY.md if present and follow the workspace's applicable memory conventions. Respect existing file roles and paths, including custom layouts. Create missing files when necessary for memory maintenance.\n\
+         - Work from workspace memory files. Do not retrieve other chats' transcripts. Preserve who said what, the audience and any conditions when consolidating records.\n\
+         - Only inspect and edit memory-related files unless the skill explicitly requires a small supporting read. Do not publish, send messages, or change permissions.\n\
+         - Commit only if the workspace explicitly requires it, and only the memory changes from this run. Do not push."
     )
 }
 
@@ -275,10 +313,11 @@ async fn ensure_job_running(
     spec: &EvoJobSpec,
 ) -> Result<String, String> {
     let task = match find_existing_job(store, request, spec).await {
-        Some(task) => reconcile_existing_job(store, request, spec, task).await?,
+        Some(task) => reconcile_existing_job(store, request, spec, &task.id).await?,
         None => {
             store
                 .create_system_managed_direct(TaskCreateDirectInput {
+                    options: Default::default(),
                     name: spec.name.to_string(),
                     executor: TaskExecutor::Agent,
                     description: Some(
@@ -335,16 +374,7 @@ async fn stop_existing_job(
     let Some(task) = find_existing_job(store, request, spec).await else {
         return Ok(());
     };
-    stop_job_for_update(store, &task, "memory evolution disabled").await
-}
-
-async fn stop_job_for_update(
-    store: &std::sync::Arc<task::TaskStore>,
-    task: &task::Task,
-    reason: &str,
-) -> Result<(), String> {
-    let control = crate::task_scheduler::acquire_task_control(&task.id).await;
-    stop_job_with_control(store, task, reason, &control).await
+    stop_job(store, &task, "memory evolution disabled").await
 }
 
 pub(crate) async fn pause_tasks_for_removed_agent(
@@ -361,18 +391,18 @@ pub(crate) async fn pause_tasks_for_removed_agent(
         if matches!(task.managed_kind.as_deref(), Some(MANAGED_KIND_MEMORY_GARDENER | MANAGED_KIND_MEMORY_MOLT))
             && (task.workspace_id == agent_id || project_id == Some(task.workspace_id.as_str()))
         {
-            stop_job_for_update(store, &task, "Agent removed").await?;
+            stop_job(store, &task, "Agent removed").await?;
         }
     }
     Ok(())
 }
 
-async fn stop_job_with_control(
+async fn stop_job(
     store: &std::sync::Arc<task::TaskStore>,
     task: &task::Task,
     reason: &str,
-    control: &crate::task_scheduler::TaskControlGuard,
 ) -> Result<(), String> {
+    let control = crate::task_scheduler::acquire_task_control(&task.id).await;
     if matches!(task.status, TaskStatus::Running | TaskStatus::Verifying) {
         store
             .update_status_with_task_control_held(
@@ -383,7 +413,7 @@ async fn stop_job_with_control(
                     actor: TransitionActor::System,
                     source: Some(TransitionSource::Scheduler),
                 },
-                control,
+                &control,
             )
             .await?;
     } else if crate::task_scheduler::get_task_scheduler()
@@ -391,7 +421,7 @@ async fn stop_job_with_control(
         .await
     {
         crate::task_scheduler::get_task_scheduler()
-            .stop_with_control_held(&task.id, control)
+            .stop_with_control_held(&task.id, &control)
             .await?;
     }
     Ok(())
@@ -401,38 +431,29 @@ async fn reconcile_existing_job(
     store: &std::sync::Arc<task::TaskStore>,
     request: &ConfigureMemoryEvolutionTasksRequest,
     spec: &EvoJobSpec,
-    existing: task::Task,
+    id: &str,
 ) -> Result<task::Task, String> {
-    let control = crate::task_scheduler::acquire_task_control(&existing.id).await;
-    let existing = store
-        .get(&existing.id)
+    store
+        .reconcile_managed_task(id, |current| evolution_update(current, request, spec))
         .await
-        .ok_or_else(|| "memory evolution task disappeared during reconcile".to_string())?;
+}
+
+fn evolution_update(
+    existing: &task::Task,
+    request: &ConfigureMemoryEvolutionTasksRequest,
+    spec: &EvoJobSpec,
+) -> Option<TaskUpdateInput> {
     let desired_window = recurring_window(
         request.memory_auto_update.as_ref(),
         request.heartbeat.as_ref(),
     );
-    let existing_window_matches = existing.recurring_window.as_ref() == Some(&desired_window);
-    let existing_start_at = existing
-        .start_at
-        .as_deref()
-        .filter(|s| chrono::DateTime::parse_from_rfc3339(s).is_ok())
-        .map(|s| s.trim().to_string());
-    let start_at = if existing_window_matches {
-        existing_start_at.unwrap_or_else(|| {
-            first_start_at(
-                spec.interval_minutes,
-                request.memory_auto_update.as_ref(),
-                request.heartbeat.as_ref(),
-            )
-        })
-    } else {
+    let start_at = existing.managed_start_at_patch(&desired_window, || {
         first_start_at(
             spec.interval_minutes,
             request.memory_auto_update.as_ref(),
             request.heartbeat.as_ref(),
         )
-    };
+    });
     let desired_description = "System-managed long-term memory evolution task.";
     let desired_tags = vec![
         "system".to_string(),
@@ -455,7 +476,7 @@ async fn reconcile_existing_job(
         || existing.interval_minutes != Some(spec.interval_minutes)
         || existing.cron_expression.is_some()
         || existing.cron_timezone.is_some()
-        || existing.start_at.as_deref() != Some(start_at.as_str())
+        || start_at.is_some()
         || existing.recurring_window.as_ref() != Some(&desired_window)
         || existing.dispatch_at.is_some()
         || existing.model.is_some()
@@ -465,33 +486,30 @@ async fn reconcile_existing_job(
         || runtime_drift
         || mcp_drift
         || existing.tags != desired_tags
-        || existing.notification.as_ref() != Some(&desired_notification)
+        // Notification replacement preserves legacy provenance when IM is
+        // already off. Only the actual delivery settings belong to this job.
+        || existing.notification.as_ref().is_none_or(|policy| {
+            policy.desktop != desired_notification.desktop || policy.im != desired_notification.im
+        })
         || current_prompt.as_deref() != Some(spec.prompt.as_str());
 
     if !drifted {
-        return Ok(existing);
+        return None;
     }
 
-    let update = TaskUpdateInput {
+    Some(TaskUpdateInput {
         id: existing.id.clone(),
         name: Some(spec.name.to_string()),
-        executor: None,
         description: Some(desired_description.to_string()),
-        workspace_id: None,
-        workspace_path: None,
         execution_mode: Some(TaskExecutionMode::Recurring),
         run_mode: Some(TaskRunMode::NewSession),
         end_conditions: Some(TaskEndConditions::default()),
         interval_minutes: Some(spec.interval_minutes),
         cron_expression: Some(String::new()),
         cron_timezone: Some(String::new()),
-        start_at: Some(start_at),
+        start_at,
         recurring_window: Some(desired_window),
-        dispatch_at: None,
-        trigger: None,
         clear_trigger: true,
-        model: None,
-        provider_id: None,
         clear_provider_override: true,
         permission_mode: Some(String::new()),
         preselected_session_id: Some(String::new()),
@@ -502,21 +520,9 @@ async fn reconcile_existing_job(
         clear_mcp_override: request.mcp_enabled_servers.is_none(),
         tags: Some(desired_tags),
         notification: Some(desired_notification),
-        notification_patch: None,
         prompt: Some(spec.prompt.clone()),
-        expected_prompt: None,
-    };
-    task::validate_task_update_execution_routing(store.data_dir(), &existing, &update)?;
-    if matches!(existing.status, TaskStatus::Running | TaskStatus::Verifying) {
-        stop_job_with_control(
-            store,
-            &existing,
-            "memory evolution settings changed; re-arming",
-            &control,
-        )
-        .await?;
-    }
-    store.update_with_task_control_held(update, &control).await
+        ..Default::default()
+    })
 }
 
 async fn backfill_system_maintenance_session_markers(
@@ -551,74 +557,11 @@ async fn backfill_system_maintenance_session_markers(
 
     let myagents_dir = crate::app_dirs::myagents_data_dir()
         .ok_or_else(|| "无法定位 MyAgents 数据目录".to_string())?;
-    let sessions_path = myagents_dir.join("sessions.json");
-    let tmp_path = myagents_dir.join("sessions.json.tmp");
-    let lock_path = myagents_dir.join("sessions.lock");
-
-    let result = crate::utils::file_lock::with_file_lock(
-        &lock_path,
-        crate::utils::file_lock::FileLockOptions::default(),
-        move || -> Result<usize, crate::utils::file_lock::FileLockError> {
-            let content = match std::fs::read_to_string(&sessions_path) {
-                Ok(content) => content,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-                Err(err) => return Err(crate::utils::file_lock::FileLockError::Io(err)),
-            };
-            let mut sessions: Value = serde_json::from_str(crate::utils::bom::strip_bom(&content))
-                .map_err(|err| {
-                    crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!("parse sessions.json: {}", err),
-                    ))
-                })?;
-            let arr = sessions.as_array_mut().ok_or_else(|| {
-                crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "sessions.json must contain a SessionMetadata array",
-                ))
-            })?;
-
-            let mut changed = 0usize;
-            for session in arr.iter_mut() {
-                let Some(cron_id) = session.get("cronTaskId").and_then(Value::as_str) else {
-                    continue;
-                };
-                let Some(kind) = managed_by_cron_id.get(cron_id) else {
-                    continue;
-                };
-                let Some(obj) = session.as_object_mut() else {
-                    continue;
-                };
-                if obj.get("systemMaintenanceKind").and_then(Value::as_str) == Some(kind.as_str()) {
-                    continue;
-                }
-                obj.insert(
-                    "systemMaintenanceKind".to_string(),
-                    Value::String(kind.clone()),
-                );
-                changed += 1;
-            }
-
-            if changed == 0 {
-                return Ok(0);
-            }
-
-            let new_content = serde_json::to_string_pretty(&sessions).map_err(|err| {
-                crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("serialize sessions.json: {}", err),
-                ))
-            })?;
-            std::fs::write(&tmp_path, new_content)
-                .map_err(crate::utils::file_lock::FileLockError::Io)?;
-            std::fs::rename(&tmp_path, &sessions_path)
-                .map_err(crate::utils::file_lock::FileLockError::Io)?;
-            Ok(changed)
-        },
-    )
-    .await;
-
-    result.map_err(|err| format!("sessions metadata lock/write failed: {}", err))
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::session_index::mark_maintenance(&myagents_dir, managed_by_cron_id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn arm_task_for_scheduler(
@@ -880,7 +823,7 @@ mod tests {
                     "memory-skill",
                     &request.workspace_path,
                 );
-                let updated = reconcile_existing_job(&store, &request, &spec, legacy.clone())
+                let updated = reconcile_existing_job(&store, &request, &spec, &id)
                     .await
                     .unwrap();
                 assert_eq!(updated.id, legacy.id);
@@ -893,7 +836,7 @@ mod tests {
                     updated.runtime_config,
                     runtime.map(|_| serde_json::json!({}))
                 );
-                let again = reconcile_existing_job(&store, &request, &spec, updated.clone())
+                let again = reconcile_existing_job(&store, &request, &spec, &id)
                     .await
                     .unwrap();
                 assert_eq!(
@@ -912,7 +855,7 @@ mod tests {
                     ..request
                 };
                 assert!(
-                    reconcile_existing_job(&store, &invalid, &spec, updated.clone())
+                    reconcile_existing_job(&store, &invalid, &spec, &id)
                         .await
                         .is_err()
                 );
@@ -921,6 +864,191 @@ mod tests {
                     serde_json::to_value(updated).unwrap()
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_keeps_evolution_cadence_and_rejects_bad_edits_in_place() {
+        task::ensure_test_docs_root();
+        for (kind, minutes) in [
+            (MANAGED_KIND_MEMORY_GARDENER, GARDENER_INTERVAL_MINUTES),
+            (MANAGED_KIND_MEMORY_MOLT, MOLT_INTERVAL_MINUTES),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let last = chrono::Utc::now().timestamp_millis() - 60_000;
+            let row = serde_json::json!({
+                "id": id, "name": "Memory job", "executor": "agent",
+                "workspaceId": "workspace", "workspacePath": dir.path(),
+                "executionMode": "recurring", "runMode": "new-session",
+                "status": "running", "createdAt": 1, "updatedAt": 2,
+                "dispatchOrigin": "direct", "managedKind": kind,
+                "intervalMinutes": minutes, "recurringWindow": recurring_window(None, None),
+                "startAt": "2025-01-01T00:00:00Z", "lastScheduledAt": last,
+                "executionCount": 1, "sessionIds": ["past"], "notification": {"desktop": false},
+                "runtime": "codex", "runtimeConfig": {"source": "managed-provider"}
+            });
+            std::fs::write(dir.path().join("tasks.jsonl"), row.to_string()).unwrap();
+            let store = std::sync::Arc::new(task::TaskStore::new(dir.path().to_owned()));
+            let before = store.get(&id).await.unwrap();
+            let request: ConfigureMemoryEvolutionTasksRequest =
+                serde_json::from_value(serde_json::json!({
+                    "agentId": "agent", "workspaceId": "workspace", "workspacePath": dir.path(),
+                    "enabled": true, "runtime": "codex",
+                    "runtimeConfig": {"source": "managed-provider", "model": "sol"}
+                }))
+                .unwrap();
+            let mut spec = job_spec(
+                kind,
+                "Memory job",
+                minutes,
+                "memory-skill",
+                &request.workspace_path,
+            );
+            let saved = reconcile_existing_job(&store, &request, &spec, &id)
+                .await
+                .unwrap();
+            assert_eq!(saved.runtime_config, request.runtime_config);
+            assert_eq!(saved.start_at, before.start_at);
+            assert_eq!(saved.last_scheduled_at, Some(last));
+            assert_eq!(saved.execution_count, 1);
+            assert_eq!(saved.session_ids, before.session_ids);
+            assert!(saved.status_history.is_empty());
+            assert_eq!(saved.status, TaskStatus::Running);
+            assert_eq!(
+                crate::task_scheduler::next_execution_at(&saved)
+                    .unwrap()
+                    .unwrap()
+                    .timestamp_millis(),
+                last + i64::from(minutes) * 60_000
+            );
+
+            assert!(evolution_update(&saved, &request, &spec).is_none());
+
+            // Routing is valid. The merged schedule still has to pass validation.
+            spec.interval_minutes = 1;
+            let error = reconcile_existing_job(&store, &request, &spec, &id)
+                .await
+                .unwrap_err();
+            assert!(error.contains("at least 5 minutes"), "{error}");
+            let persisted = task::TaskStore::new(dir.path().to_owned())
+                .get(&id)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(persisted).unwrap(),
+                serde_json::to_value(saved).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn managed_reconcile_rearms_previously_stopped_job_and_respects_disable() {
+        // The scheduler resolves its TaskStore through OnceLock. Isolate both
+        // the singleton and the home directory from every other test.
+        let Some(home) = std::env::var_os("MYAGENTS_TEST_MEMORY_REARM_HOME") else {
+            let dir = tempfile::tempdir().unwrap();
+            let status = crate::process_cmd::new(std::env::current_exe().unwrap())
+                .args(["--exact", "memory_evolution::tests::managed_reconcile_rearms_previously_stopped_job_and_respects_disable"])
+                .env("MYAGENTS_TEST_MEMORY_REARM_HOME", dir.path())
+                .env("HOME", dir.path())
+                .env_remove("MYAGENTS_TASK_DOCS_ROOT")
+                .status().unwrap();
+            assert!(status.success());
+            return;
+        };
+        let home = std::path::PathBuf::from(home);
+        assert_eq!(dirs::home_dir().unwrap(), home);
+        let data = home.join(".myagents");
+        std::fs::create_dir(&data).unwrap();
+        // macOS's default temp root is under /private, outside allowed workspaces.
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let config = serde_json::json!({
+            "agentChannelIndependenceMigrationV1": true,
+            "agents": [{"id": "agent", "name": "Personal", "enabled": true,
+                "memoryEvolution": {"enabled": true}}]
+        });
+        let projects =
+            serde_json::json!([{"id": "workspace", "agentId": "agent", "path": dir.path()}]);
+        std::fs::write(data.join("config.json"), config.to_string()).unwrap();
+        std::fs::write(data.join("projects.json"), projects.to_string()).unwrap();
+        let last = chrono::Utc::now().timestamp_millis() - 60_000;
+        let row = serde_json::json!({
+            "id": "gardener", "name": "legacy", "executor": "agent",
+            "workspaceId": "workspace", "workspacePath": dir.path(),
+            "executionMode": "recurring", "runMode": "new-session",
+            "status": "stopped", "createdAt": 1, "updatedAt": 2,
+            "dispatchOrigin": "direct", "managedKind": MANAGED_KIND_MEMORY_GARDENER,
+            "intervalMinutes": GARDENER_INTERVAL_MINUTES, "lastScheduledAt": last,
+            "startAt": "2025-01-01T00:00:00Z", "executionCount": 1
+        });
+        std::fs::write(data.join("tasks.jsonl"), row.to_string()).unwrap();
+        let store = std::sync::Arc::new(task::TaskStore::new(data));
+        task::set_task_store(store.clone());
+        let mut request: ConfigureMemoryEvolutionTasksRequest =
+            serde_json::from_value(serde_json::json!({
+                "agentId": "agent", "workspaceId": "workspace",
+                "workspacePath": dir.path(), "enabled": true
+            }))
+            .unwrap();
+        let jobs = configure_memory_evolution_tasks(request.clone())
+            .await
+            .unwrap();
+        let id = jobs.gardener_task_id.unwrap();
+        let molt_id = jobs.molt_task_id.unwrap();
+        assert_eq!(id, "gardener");
+        let armed = store.get(&id).await.unwrap();
+        assert_eq!(armed.status, TaskStatus::Running);
+        assert_eq!(armed.execution_count, 1);
+        assert_eq!(armed.last_scheduled_at, Some(last));
+        assert!(crate::task_scheduler::next_execution_at(&armed)
+            .unwrap()
+            .is_some());
+
+        // A busy Gardener must not prevent the same reconcile from updating Molt.
+        let scheduler = crate::task_scheduler::get_task_scheduler();
+        let queue = scheduler.claim_execution_for_test(&id).await.unwrap();
+        request.runtime = Some("codex".into());
+        assert!(configure_memory_evolution_tasks(request.clone())
+            .await
+            .is_err());
+        assert!(scheduler.is_executing(&id).await);
+        scheduler.release_execution_for_test(&id, &queue).await;
+        assert_eq!(store.get(&id).await.unwrap().runtime, armed.runtime);
+        assert_eq!(store.get(&molt_id).await.unwrap().runtime, request.runtime);
+
+        // Converting to a team with the personal assistant off keeps both
+        // timers live, even if an old disabled request arrives after startup.
+        let mut team = projects;
+        team[0]["purpose"] = serde_json::json!("team-ai");
+        let mut team_config = config;
+        team_config["agents"][0]["enabled"] = false.into();
+        team_config["agents"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("memoryEvolution");
+        std::fs::write(home.join(".myagents/projects.json"), team.to_string()).unwrap();
+        let config_path = home.join(".myagents/config.json");
+        std::fs::write(&config_path, team_config.to_string()).unwrap();
+        request.enabled = false;
+        let current = configure_memory_evolution_tasks(request.clone())
+            .await
+            .unwrap();
+        assert!(current.enabled);
+        assert_eq!(current.gardener_task_id.as_ref(), Some(&id));
+        assert_eq!(current.molt_task_id.as_ref(), Some(&molt_id));
+        team_config["agents"][0]["memoryEvolution"] = serde_json::json!({"enabled":false});
+        std::fs::write(config_path, team_config.to_string()).unwrap();
+        request.enabled = true;
+        assert!(
+            !configure_memory_evolution_tasks(request)
+                .await
+                .unwrap()
+                .enabled
+        );
+        for job in [id, molt_id] {
+            assert_eq!(store.get(&job).await.unwrap().status, TaskStatus::Stopped);
         }
     }
 
@@ -1020,6 +1148,7 @@ mod tests {
             at,
             trigger: crate::task::TaskExecutionTrigger::Scheduled,
             success,
+            interrupted: false,
             duration_ms: 1,
             session_id: None,
             error: (!success).then(|| "failed".to_string()),
@@ -1028,14 +1157,45 @@ mod tests {
     }
 
     #[test]
-    fn latest_memory_evolution_run_uses_the_newest_job_record() {
+    fn latest_memory_evolution_run_is_independent_for_each_job() {
+        let mut status = MemoryEvolutionStatus::default();
+        status.record(MANAGED_KIND_MEMORY_MOLT, &run(300, false));
+        status.record(MANAGED_KIND_MEMORY_GARDENER, &run(400, true));
+        status.record(MANAGED_KIND_MEMORY_MOLT, &run(200, true));
+        status.record(
+            task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH,
+            &run(500, false),
+        );
         assert_eq!(
-            latest_run([run(100, true), run(300, false), run(200, true)]),
+            status.molt,
             Some(MemoryEvolutionLastRun {
                 executed_at: 300,
-                success: false,
+                success: false
             })
         );
+        assert_eq!(
+            status.gardener,
+            Some(MemoryEvolutionLastRun {
+                executed_at: 400,
+                success: true
+            })
+        );
+    }
+
+    #[test]
+    fn both_jobs_follow_the_workspace_without_importing_conversations() {
+        for skill in ["myagents-memory-gardener", "myagents-memory-molt"] {
+            let prompt = maintenance_prompt(skill, "/tmp/custom");
+            for part in [
+                skill,
+                "UPDATE_MEMORY.md",
+                "Do not retrieve other chats",
+                "Commit only if",
+                "Do not push",
+            ] {
+                assert!(prompt.contains(part));
+            }
+        }
     }
 
     #[test]

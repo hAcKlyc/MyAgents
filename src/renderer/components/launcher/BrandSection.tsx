@@ -78,6 +78,7 @@ import type {
 import { useResolvedTheme } from '@/theme';
 
 interface BrandSectionProps {
+  onFilesDropped?: () => void;
   // Workspace
   projects: Project[];
   selectedProject: Project | null;
@@ -96,6 +97,7 @@ interface BrandSectionProps {
     images?: ImageAttachment[],
     cron?: import('@/types/tab').InitialMessageCron,
     context?: import('../../../shared/agentMentions').QueryMentionContext,
+    readDraft?: import('@/api/cronTaskClient').ReadCronDraft,
   ) => boolean | void | Promise<boolean | void>;
   onStartRecording: () => void | Promise<void>;
   onOpenRecord: (recordId: string) => void;
@@ -121,6 +123,7 @@ interface BrandSectionProps {
   // MCP
   workspaceMcpEnabled?: string[];
   globalMcpEnabled?: string[];
+  managedBrowserReady?: boolean;
   mcpServers?: Array<{ id: string; name: string; description?: string }>;
   onWorkspaceMcpToggle?: (serverId: string, enabled: boolean) => void;
   officialTools?: readonly OfficialToolDefinition[];
@@ -141,6 +144,8 @@ interface BrandSectionProps {
   onWorkspacePluginToggle?: (pluginId: string, enabled: boolean) => void;
   // Navigation
   onGoToSettings?: () => void;
+  onChooseRuntime?: () => void;
+  guideOpen?: boolean;
   // Runtime (external runtimes adapt model/permission selectors)
   runtime?: RuntimeType;
   usesExternalRuntimeControls?: boolean;
@@ -173,6 +178,7 @@ interface BrandSectionProps {
 const LAUNCHER_INPUT_DROP_ZONE_ID = 'launcher-input';
 
 export default memo(function BrandSection({
+  onFilesDropped,
   projects,
   selectedProject,
   defaultWorkspacePath,
@@ -200,6 +206,7 @@ export default memo(function BrandSection({
   providerVerifyStatus,
   workspaceMcpEnabled,
   globalMcpEnabled,
+  managedBrowserReady,
   mcpServers,
   onWorkspaceMcpToggle,
   officialTools,
@@ -211,6 +218,8 @@ export default memo(function BrandSection({
   workspaceEnabledPlugins,
   onWorkspacePluginToggle,
   onGoToSettings,
+  onChooseRuntime,
+  guideOpen,
   runtime,
   usesExternalRuntimeControls,
   runtimeModels,
@@ -271,6 +280,9 @@ export default memo(function BrandSection({
   // Keeps "user closed launcher mid-edit → no orphan cron" the default.
   const [showCronSettings, setShowCronSettings] = useState(false);
   const [stagedCron, setStagedCron] = useState<CronSettingsResult | null>(null);
+  // Only an explicit cancel or replacement withdraws a submitted schedule.
+  // Losing the view after that action must not erase the withdrawal.
+  const pendingSchedule = useRef<AbortController | null>(null);
   const [cronOpenPreset, setCronOpenPreset] =
     useState<CronInitialConfig | null>(null);
   // Bumped after each successful thoughtCreate so the Recent Thoughts strip
@@ -349,14 +361,17 @@ export default memo(function BrandSection({
   const inputRef = useRef<SimpleChatInputHandle>(null);
   const thoughtInputRef = useRef<ThoughtInputHandle>(null);
   const inputDropZoneRef = useRef<HTMLDivElement>(null);
-  const chatInputActive = isActive && mode === 'chat';
+  const chatInputActive = isActive && !guideOpen && mode === 'chat';
 
   const handleDroppedFiles = useCallback((files: File[]) => {
+    onFilesDropped?.();
     void inputRef.current?.processDroppedFiles(files);
-  }, []);
+  }, [onFilesDropped]);
   const handleDroppedFilePaths = useCallback((paths: string[]) => {
+    // Native Tauri drops bypass React pointer and input events.
+    onFilesDropped?.();
     void inputRef.current?.processDroppedFilePaths?.(paths);
-  }, []);
+  }, [onFilesDropped]);
   const {
     isDragActive: isHtmlFileDragActive,
     dragHandlers: htmlFileDragHandlers,
@@ -424,17 +439,19 @@ export default memo(function BrandSection({
   // Running in an effect keeps it out of the click-handler frame — no
   // touchpad-tap race.
   useEffect(() => {
+    if (!isActive || guideOpen) return;
     if (mode === 'record') {
       thoughtInputRef.current?.focus();
     } else {
       inputRef.current?.focus();
     }
-  }, [mode]);
+  }, [mode, guideOpen, isActive]);
 
   // Keep free text, but never transfer quotes, uploads or their schedule
   // to another destination. Two workspaces can share a directory.
   const clearWorkspaceDraft = useEffectEvent(() => {
     const result = inputRef.current?.clearWorkspaceBoundDraft();
+    pendingSchedule.current = null;
     if (stagedCron) setStagedCron(null);
     if (result?.strippedReferences || result?.clearedImages || stagedCron) {
       toast.info(t('toasts.workspaceAttachmentsCleared'));
@@ -483,9 +500,16 @@ export default memo(function BrandSection({
             executionTarget: stagedCron.executionTarget,
           }
         : undefined;
-      const result = onSend(text, images, cron, context);
-      if (cron?.taskKind !== 'cron' || cron.executionTarget !== 'new_task') return result;
+      if (cron?.taskKind !== 'cron' || cron.executionTarget !== 'new_task') return onSend(text, images, cron, context);
+      const attempt = new AbortController();
+      pendingSchedule.current = attempt;
+      const result = onSend(text, images, cron, context, () => {
+        if (attempt.signal.aborted) return 'canceled';
+        if (!inputRef.current || pendingSchedule.current !== attempt) return 'detached';
+        return 'active';
+      });
       return Promise.resolve(result).then(accepted => {
+        if (pendingSchedule.current === attempt) pendingSchedule.current = null;
         if (accepted === true) setStagedCron(current => current === stagedCron ? null : current);
         return accepted;
       });
@@ -519,11 +543,12 @@ export default memo(function BrandSection({
 
   const handleConfirmCronSettings = useCallback(
     (config: CronSettingsResult) => {
-      // A scheduled task stores only its prompt. Never silently drop a quote.
+      // Scheduled tasks cannot replay a conversation quote.
       if (config.taskKind === 'cron' && inputRef.current?.getQueryContext().sessionQuotes?.length) {
         toastRef.current.warning(tRef.current('toasts.quoteWithSchedule'));
         return;
       }
+      pendingSchedule.current?.abort();
       setStagedCron(config);
       setShowCronSettings(false);
       setCronOpenPreset(null);
@@ -537,6 +562,7 @@ export default memo(function BrandSection({
   );
 
   const handleCancelCronDraft = useCallback(() => {
+    pendingSchedule.current?.abort();
     setStagedCron(null);
   }, []);
 
@@ -641,15 +667,15 @@ export default memo(function BrandSection({
     );
   }, [providers, apiKeys, providerVerifyStatus]);
 
-  const providerSettingsPrompt = !hasAnyProvider ? (
+  const providerSettingsPrompt = !hasAnyProvider && !usesExternalRuntimeControls && activeRuntime !== 'managed-codex' ? (
     <p className="text-center text-sm text-[var(--ink-muted)]">
-      {t('brand.providerPrompt.prefix')}
+      {!onChooseRuntime && t('brand.providerPrompt.prefix')}
       <button
         type="button"
-        onClick={() => onGoToSettings?.()}
+        onClick={onChooseRuntime ?? onGoToSettings}
         className="ml-1 rounded-md px-1 py-0.5 text-[var(--accent-warm)] transition-colors hover:bg-[var(--accent-warm-subtle)] hover:text-[var(--accent-warm-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-warm-muted)]"
       >
-        {t('brand.providerPrompt.configure')}
+        {onChooseRuntime ? t('guide.title') : t('brand.providerPrompt.configure')}
       </button>
     </p>
   ) : null;
@@ -751,6 +777,7 @@ export default memo(function BrandSection({
                 providerVerifyStatus={providerVerifyStatus}
                 workspaceMcpEnabled={workspaceMcpEnabled}
                 globalMcpEnabled={globalMcpEnabled}
+                managedBrowserReady={managedBrowserReady}
                 mcpServers={mcpServers}
                 onWorkspaceMcpToggle={onWorkspaceMcpToggle}
                 officialTools={officialTools}
@@ -802,7 +829,6 @@ export default memo(function BrandSection({
                 onOpenRecords={openRecords}
                 onOpenRecord={onOpenRecord}
               />
-              {providerSettingsPrompt}
             </div>
           )}
           {/* PRD 0.2.7 Phase F: launcher-only chip row that surfaces

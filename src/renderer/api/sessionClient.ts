@@ -198,6 +198,7 @@ function sortSessionsByLastActive(data: SessionMetadata[]): SessionMetadata[] {
  * Read Session metadata globally, by workspace, or for known Session IDs.
  */
 export async function getSessions(agentDir?: string, sessionIds?: readonly string[]): Promise<SessionMetadata[]> {
+    if (sessionIds?.length === 0) return [];
     if (isTauri()) {
         try {
             const { invoke } = await import('@tauri-apps/api/core');
@@ -211,9 +212,11 @@ export async function getSessions(agentDir?: string, sessionIds?: readonly strin
         }
     }
 
-    const endpoint = agentDir
-        ? `/sessions?agentDir=${encodeURIComponent(agentDir)}`
-        : '/sessions';
+    const params = new URLSearchParams();
+    if (agentDir) params.set('agentDir', agentDir);
+    for (const id of new Set(sessionIds)) params.append('sessionId', id);
+    const query = params.toString();
+    const endpoint = query ? '/sessions?' + query : '/sessions';
     const result = await apiGetJson<{ success: boolean; sessions: SessionMetadata[] }>(endpoint);
     const sessions = result.sessions ?? [];
     return sortSessionsByLastActive(sessionIds ? sessions.filter(session => sessionIds.includes(session.id)) : sessions);

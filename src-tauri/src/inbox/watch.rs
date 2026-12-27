@@ -154,11 +154,16 @@ pub async fn register_session_watch(
             &manager,
             &req.target_session_id,
         );
+        let (state, delivery) = match exists {
+            Ok(true) => ("idle", "already_idle"),
+            Ok(false) => ("idle", "not_found"),
+            Err(_) => ("unknown", "error"),
+        };
         return SessionWatchResult {
             watch_id: req.watch_id,
             target_session_id: req.target_session_id,
-            target_state_at_registration: "idle".to_string(),
-            delivery: if exists { "already_idle" } else { "not_found" }.to_string(),
+            target_state_at_registration: state.to_string(),
+            delivery: delivery.to_string(),
             final_state: None,
             terminal_reason: None,
             latest_result: None,

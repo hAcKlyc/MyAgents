@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use tauri::{AppHandle, Manager};
@@ -6,7 +5,7 @@ use uuid::Uuid;
 
 use crate::sidecar::{
     execute_cron_task, release_session_sidecar, CronExecutePayload, ManagedSidecarManager,
-    SessionLifecycleGuard, SidecarOwner,
+    SidecarOwner, TaskSidecarAccess,
 };
 use crate::task::{Task, TaskExecutionMode, TaskRunMode, TaskStatus};
 use crate::session_metadata::{current_project_workspace, persisted_session_workspace, SessionWorkspace};
@@ -16,6 +15,7 @@ use crate::{ulog_error, ulog_warn};
 pub struct TaskExecutionOutcome {
     pub success: bool,
     pub turn_dispatched: bool,
+    pub interrupted_startup: Option<crate::sidecar::RuntimeStartupFailure>,
     pub termination_unconfirmed: bool,
     pub error: Option<String>,
     pub failure_retryable: bool,
@@ -100,6 +100,34 @@ fn schedule_kind(task: &Task) -> Option<String> {
     }
 }
 
+fn interrupted_startup(
+    response: &crate::sidecar::CronExecuteResponse,
+    before: &crate::system_power::PowerSnapshot,
+    after: &crate::system_power::PowerSnapshot,
+) -> Option<crate::sidecar::RuntimeStartupFailure> {
+    let failure = response.startup_failure.as_ref()?;
+    let slept = after.interrupted(
+        before,
+        failure.started_at_ms,
+        failure.elapsed_ms,
+        failure.timeout_ms,
+    );
+    crate::ulog_info!(
+        "[task] startup elapsedMs={} timeoutMs={} interruptedBySleep={}",
+        failure.elapsed_ms,
+        failure.timeout_ms,
+        slept
+    );
+    // In particular a legacy/missing dispatch receipt cannot authorize a replay.
+    (slept
+        && failure.reason == "timeout"
+        && !response.success
+        && response.status == Some(503)
+        && response.turn_dispatched == Some(false)
+        && !response.termination_unconfirmed)
+        .then(|| failure.clone())
+}
+
 fn response_failure_retryable(success: bool, code: Option<&str>, status: Option<u16>) -> bool {
     success
         || (!matches!(
@@ -133,18 +161,18 @@ async fn release_task_owner(sidecar: &ManagedSidecarManager, task_id: &str, sess
     }
 }
 
-fn proactive_memory_evolution_agent_by_id<'a>(
+fn memory_evolution_target<'a>(
     agents: &'a [crate::im::AgentConfigRust],
     agent_id: &str,
-) -> Option<&'a crate::im::AgentConfigRust> {
-    agents.iter().find(|agent| {
-        agent.id == agent_id
-            && agent.enabled
-            && agent
-                .memory_evolution
-                .as_ref()
-                .is_some_and(|config| config.enabled)
-    })
+) -> Option<(
+    &'a crate::im::AgentConfigRust,
+    crate::im::types::AgentWorkspaceMode,
+)> {
+    let agent = agents.iter().find(|agent| agent.id == agent_id)?;
+    let mode = crate::im::primary_session::effective_mode(agent_id, agent.enabled);
+    agent
+        .memory_evolution_enabled_for(mode)
+        .then_some((agent, mode))
 }
 
 pub(crate) async fn execute_managed_task(
@@ -165,6 +193,7 @@ pub(crate) async fn execute_managed_task(
     Ok(TaskExecutionOutcome {
         success: batch.success,
         turn_dispatched: true,
+        interrupted_startup: None,
         termination_unconfirmed: batch.termination_unconfirmed,
         error: batch.scan_error.map(str::to_owned).or_else(|| {
             batch.termination_unconfirmed
@@ -184,9 +213,10 @@ pub(crate) async fn execute_task(
     queue_id: &str,
     session_id: String,
     initialize_session: bool,
-    session_lifecycle: Arc<SessionLifecycleGuard>,
+    access: TaskSidecarAccess,
     activation: Option<crate::task_trigger::TaskActivationPayload>,
     activation_workspace: Option<SessionWorkspace>,
+    scheduled: bool,
 ) -> Result<TaskExecutionOutcome, TaskExecutionFailure> {
     let started = Instant::now();
     let workspace = match (initialize_session, activation_workspace) {
@@ -220,28 +250,34 @@ pub(crate) async fn execute_task(
                 .any(|agent| agent.id == task.workspace_id)
                 .then(|| task.workspace_id.clone())
         });
-        let effective = target_agent_id
+        let Some((_, mode)) = target_agent_id
             .as_deref()
-            .and_then(|agent_id| proactive_memory_evolution_agent_by_id(&agents, agent_id))
-            .is_some_and(|agent| !crate::im::is_agent_workspace_archived(agent));
-        if !effective {
+            .and_then(|agent_id| memory_evolution_target(&agents, agent_id))
+            .filter(|(agent, _)| {
+                !crate::im::is_agent_workspace_archived(agent)
+                    && crate::cron_task::normalize_path(&agent.resolved_workspace_path)
+                        == crate::cron_task::normalize_path(&workspace.agent_dir)
+            })
+        else {
             return Ok(TaskExecutionOutcome {
                 success: true,
                 turn_dispatched: false,
+                interrupted_startup: None,
                 termination_unconfirmed: false,
                 error: None,
                 failure_retryable: false,
                 ai_exit_reason: Some("proactive-agent-disabled".to_string()),
                 output_text: Some(
-                    "Memory evolution skipped because Proactive Agent is disabled or archived."
+                    "Memory evolution is disabled or its workspace is no longer active."
                         .to_string(),
                 ),
                 session_id: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             });
-        }
-        crate::workspace_files::memory_rules::ensure_memory_rule_substrate_for_workspace(
+        };
+        crate::workspace_files::memory_rules::ensure_memory_rules_for_mode(
             &workspace.agent_dir,
+            mode,
         )
         .map_err(|error| {
             TaskExecutionFailure::permanent(format!("ensure memory rule substrate: {error}"))
@@ -261,15 +297,24 @@ pub(crate) async fn execute_task(
     let payload = CronExecutePayload {
         task_id: task.id.clone(),
         queue_id: queue_id.to_string(),
+        scheduled,
+        fixed_session: task.automation.as_ref().is_some_and(|m| m.fixed_session),
+        budget: task.end_conditions.clone(),
+        progress: task
+            .automation
+            .as_ref()
+            .and_then(|meta| meta.progress.clone()),
         prompt,
         managed_kind: task.managed_kind.clone(),
         initialize_session,
         workspace_snapshot: initialize_session.then(|| workspace.clone()),
         session_id: Some(session_id.clone()),
         ai_can_exit: Some(
-            task.end_conditions
-                .as_ref()
-                .is_some_and(|conditions| conditions.ai_can_exit),
+            scheduled
+                && task
+                    .end_conditions
+                    .as_ref()
+                    .is_some_and(|conditions| conditions.ai_can_exit),
         ),
         permission_mode: Some(task.permission_mode.clone().unwrap_or_default()),
         model: initialize_session.then(|| task.model.clone()).flatten(),
@@ -293,12 +338,13 @@ pub(crate) async fn execute_task(
         activation_event: activation,
     };
 
+    let before = crate::system_power::PowerSnapshot::capture();
     let result = execute_cron_task(
         handle,
         &sidecar,
         &workspace.agent_dir,
         payload,
-        session_lifecycle,
+        access,
     )
     .await;
     let response = result.map_err(|error| {
@@ -313,7 +359,8 @@ pub(crate) async fn execute_task(
         response_failure_retryable(response.success, response.code.as_deref(), response.status);
     Ok(TaskExecutionOutcome {
         success: response.success,
-        turn_dispatched: response.turn_dispatched,
+        turn_dispatched: response.turn_dispatched.unwrap_or(false),
+        interrupted_startup: interrupted_startup(&response, &before, &crate::system_power::PowerSnapshot::capture()),
         termination_unconfirmed: response.termination_unconfirmed,
         error: response.error,
         failure_retryable,
@@ -355,14 +402,28 @@ pub async fn release_task_sessions(
     }
 }
 
+/// Admission and successful cancellation are independent facts. Keep both
+/// even when the Sidecar reports a failed stop with an HTTP error status.
+#[derive(Debug)]
+pub struct TaskStopReceipt {
+    pub admitted: bool,
+    pub result: Result<(), String>,
+}
+
+impl TaskStopReceipt {
+    pub fn idle() -> Self {
+        Self { admitted: false, result: Ok(()) }
+    }
+}
+
 pub async fn stop_task_turn(
     handle: &AppHandle,
     task: &Task,
     active_session_id: Option<&str>,
     queue_id: &str,
-) -> Result<(), String> {
+) -> Result<TaskStopReceipt, String> {
     let Some(session_id) = active_session_id else {
-        return Ok(());
+        return Ok(TaskStopReceipt::idle());
     };
     let Some(sidecar) = handle.try_state::<ManagedSidecarManager>() else {
         return Err("SidecarManager state not available".to_string());
@@ -376,7 +437,7 @@ pub async fn stop_task_turn(
         .map_err(|error| format!("Sidecar lock poisoned: {error}"))?
         .get_session_port(session_id);
     let Some(port) = port else {
-        return Ok(());
+        return Ok(TaskStopReceipt::idle());
     };
     let response = client
         .post(format!("http://127.0.0.1:{port}/task/stop"))
@@ -389,22 +450,26 @@ pub async fn stop_task_turn(
         .text()
         .await
         .map_err(|error| format!("read /task/stop response: {error}"))?;
-    validate_task_stop_confirmation(status, &body)
+    parse_task_stop_receipt(status, &body)
 }
 
-fn validate_task_stop_confirmation(status: reqwest::StatusCode, body: &str) -> Result<(), String> {
+fn parse_task_stop_receipt(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<TaskStopReceipt, String> {
     let payload: serde_json::Value = serde_json::from_str(body)
         .map_err(|error| format!("parse /task/stop response: {error}"))?;
-    if status.is_success()
-        && payload.get("success").and_then(serde_json::Value::as_bool) == Some(true)
-    {
-        return Ok(());
-    }
-    Err(payload
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("SessionEngine did not confirm the Task-scoped stop")
-        .to_string())
+    let admitted = payload.get("turnDispatched").and_then(|v| v.as_bool()) == Some(true);
+    let result = if status.is_success() && payload.get("success").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(payload
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("SessionEngine did not confirm the Task-scoped stop")
+            .to_string())
+    };
+    Ok(TaskStopReceipt { admitted, result })
 }
 
 #[cfg(test)]
@@ -451,26 +516,18 @@ mod tests {
 
     #[test]
     fn memory_evolution_requires_both_master_and_child_switches() {
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(true, true)],
-            "agent-1",
-        )
-        .is_some());
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(false, true)],
-            "agent-1",
-        )
-        .is_none());
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(true, false)],
-            "agent-1",
-        )
-        .is_none());
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(true, true)],
-            "agent-2",
-        )
-        .is_none());
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(true, true)], "agent-1",).is_some()
+        );
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(false, true)], "agent-1",).is_none()
+        );
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(true, false)], "agent-1",).is_none()
+        );
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(true, true)], "agent-2",).is_none()
+        );
     }
 
     #[test]
@@ -502,6 +559,36 @@ mod tests {
 
         task.managed_kind = None;
         assert!(uses_session_engine(&task));
+    }
+
+    #[test]
+    fn startup_timeout_requires_explicit_undispatched_receipt_and_confirmed_termination() {
+        let (before, after, start) = crate::system_power::PowerSnapshot::simulated_sleep();
+        let mut response: crate::sidecar::CronExecuteResponse =
+            serde_json::from_value(serde_json::json!({
+                "success": false, "turnDispatched": false, "status": 503,
+                "startupFailure": { "phase": "session/new", "reason": "timeout", "startedAtMs": start,
+                    "elapsedMs": 95_370, "timeoutMs": 60_000 }
+            }))
+            .unwrap();
+        let eligible = |result: &crate::sidecar::CronExecuteResponse| {
+            interrupted_startup(result, &before, &after).is_some()
+        };
+        assert!(eligible(&response));
+        for receipt in [Some(true), None] {
+            response.turn_dispatched = receipt;
+            assert!(!eligible(&response));
+        }
+        response.turn_dispatched = Some(false);
+        response.termination_unconfirmed = true;
+        assert!(!eligible(&response));
+        response.termination_unconfirmed = false;
+        for reason in ["cancelled", "exited", "unknown"] {
+            response.startup_failure.as_mut().unwrap().reason = reason.into();
+            assert!(!eligible(&response));
+        }
+        response.startup_failure = None;
+        assert!(!eligible(&response));
     }
 
     #[test]
@@ -545,18 +632,20 @@ mod tests {
 
     #[test]
     fn task_stop_requires_session_engine_confirmation() {
-        assert!(validate_task_stop_confirmation(
-            reqwest::StatusCode::OK,
-            r#"{"success":true,"alreadyStopped":true}"#,
-        )
-        .is_ok());
-        assert_eq!(
-            validate_task_stop_confirmation(
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                r#"{"success":false,"error":"runtime refused to stop"}"#,
-            )
-            .unwrap_err(),
-            "runtime refused to stop"
-        );
+        for (payload, admitted) in [
+            (r#"{"success":true,"alreadyStopped":true}"#, false),
+            (r#"{"success":true,"turnDispatched":false}"#, false),
+            (r#"{"success":true,"turnDispatched":true}"#, true),
+        ] {
+            let receipt = parse_task_stop_receipt(reqwest::StatusCode::OK, payload).unwrap();
+            assert_eq!(receipt.admitted, admitted);
+            assert!(receipt.result.is_ok());
+        }
+        let failed = parse_task_stop_receipt(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"success":false,"turnDispatched":true,"error":"runtime refused to stop"}"#,
+        ).unwrap();
+        assert!(failed.admitted);
+        assert_eq!(failed.result.unwrap_err(), "runtime refused to stop");
     }
 }

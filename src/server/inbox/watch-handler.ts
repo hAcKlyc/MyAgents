@@ -163,7 +163,8 @@ export async function handleAdminSessionWatch(
 
   const watcherMeta = getSessionMetadata(watcherSessionId);
   const watchId = randomUUID();
-  const targetLabel = await deriveLabel(targetSessionId, targetMeta);
+  const targetLabel = historyScope && historyScope !== 'personal'
+    ? 'Session' : await deriveLabel(targetSessionId, targetMeta);
   const managementPort = process.env.MYAGENTS_MANAGEMENT_PORT;
   if (!managementPort) {
     return {
@@ -224,12 +225,21 @@ export async function handleAdminSessionWatch(
   }
 
   const result = mgmt.result;
-  if (result.delivery === 'not_found') {
+  // An unknown registration error can be a refusal by the target Sidecar.
+  // Never fall back to the transcript for such a scoped request.
+  if (result.delivery === 'not_found' ||
+      (historyScope && result.delivery === 'error' && result.targetStateAtRegistration === 'unknown')) {
     return { status: 404, response: { watched: false, targetSessionId,
       error: { code: 'session_not_found', message: `target session ${targetSessionId} not found` } } };
   }
   if (result.delivery === 'already_idle' || result.delivery === 'error') {
+    const allowed = async () => !historyScope || (await import('../session-history-visibility')).canDeliverObservation(
+      targetSessionId, watcherSessionId, historyScope, watcherSessionId);
+    const unavailable = { status: 404, response: { watched: false as const,
+      error: { code: 'session_not_found' as const, message: 'Session not available.' } } };
+    if (!await allowed()) return unavailable;
     const latestResult = await readLatestSessionResult(targetSessionId, result);
+    if (!await allowed()) return unavailable;
     const eventPrompt = renderSessionEventPrompt(buildWatchEvent({
       type: result.delivery === 'already_idle' ? 'watch.already_idle' : 'watch.error',
       watchId: result.watchId,

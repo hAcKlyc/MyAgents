@@ -210,14 +210,6 @@ describe('Session observation CLI', () => {
   });
 });
 
-describe('myagents CLI port authority', () => {
-  it('keeps --port above inherited Session or Rust-injected Global ports', () => {
-    expect(resolveCliPort('32003', '32002')).toBe('32003');
-    expect(resolveCliPort(undefined, '32002')).toBe('32002');
-    expect(resolveCliPort(undefined, '')).toBe('');
-  });
-});
-
 describe('CLI dry-run admission', () => {
   it('rejects unsupported Agent and other mutation leaves before request building', () => {
     for (const command of [
@@ -1136,11 +1128,11 @@ describe('myagents CLI Task Detector contracts', () => {
       taskId: 'task-1',
       limit: 3,
     });
-    expect(buildRequestBody('task', 'exit', [], { reason: 'complete' })).toEqual({
-      reason: 'complete',
+    expect(buildRequestBody('task', 'exit', [], { turn: 'q1', reason: 'complete' })).toEqual({
+      turn: 'q1', reason: 'complete',
     });
     expect(TOP_HELP).toContain('myagents task start <taskId>');
-    expect(TOP_HELP).toContain('myagents task exit --reason');
+    expect(TOP_HELP).toContain('myagents task exit --turn');
   });
 
   it('rejects malformed values on canonical scheduled Task aliases', () => {
@@ -1352,6 +1344,29 @@ describe('myagents CLI Task Detector contracts', () => {
 });
 
 describe('myagents CLI Task dispatch output', () => {
+  it('distinguishes enablement, checks, AI retries and unknown timing in human output', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const task = { id: 'a', status: 'running', executionMode: 'recurring', nextExecutionAt: null };
+      const at = '2026-12-27T02:05:00.000Z';
+      printResult('task', 'run', { success: true, data: { task, receipt: {
+        outcome: 'enabled', next: { kind: 'check', eligibleAt: at }, configuration: { source: 'session' },
+      } } }, false);
+      printResult('task', 'get', { success: true, data: { ...task, receipt: { next: { kind: 'unknown' } } } }, false);
+      printResult('task', 'list', { success: true, data: [{ ...task, next: { kind: 'ai', eligibleAt: at } }] }, false);
+      const text = log.mock.calls.flat().join('\n');
+      expect(text).toContain('Task run: enabled');
+      expect(text).toMatch(/runtime:\s+\(session\)/);
+      expect(text).toMatch(/model:\s+\(session\)/);
+      expect(text).toContain(`check ${at}`);
+      expect(text).toContain(`ai ${at}`);
+      expect(text).toMatch(/next:\s+unknown/);
+      expect(text).not.toMatch(/dispatched|dispatch immediately|runtime:\s+builtin|next:\s+none/);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it.each(['run', 'rerun'])('hides only the internal %s attempt ordinal and preserves the semantic receipt', (action) => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {
@@ -3208,6 +3223,10 @@ describe('Batch 2 CLI ergonomics: agent create/templates/set, model list spacing
       reasoningEffort: 'high',
     });
 
+    const imported = parseArgs(['agent', 'create', '--name', 'Test', '--template', 'timo', '--templateSource', 'user']);
+    expect(buildRequestBody('agent', 'create', [], imported.flags)).toMatchObject({
+      template: 'timo', templateSource: 'user',
+    });
     const parsedTemplates = parseArgs(['agent', 'templates', '--json']);
     expect(validateCliCommand(parsedTemplates.positional)).toBeUndefined();
     expect(validateInternalCliInvocation(parsedTemplates.positional, parsedTemplates.flags)).toBeUndefined();
@@ -3288,6 +3307,28 @@ describe('Batch 2 CLI ergonomics: agent create/templates/set, model list spacing
       expect(output).toContain('(managed by runtime)');
       expect(output).toContain('myagents runtime describe codex');
       expect(output).not.toContain('runtime describe <runtime>');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('shows the Team AI mode and its own settings even with the personal switch off', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const team = { agentId: 'team-1', name: 'Ops', enabled: false, purpose: 'team-ai', archived: false };
+    try {
+      printResult('agent', 'create', { success: true, data: team }, false);
+      printAgentList([team]);
+      printResult('agent', 'show', {
+        success: true,
+        data: { ...team, archived: true, teamSettings: { heartbeat: true, memoryAutoUpdate: false, memoryEvolution: true } },
+      }, false);
+      const output = log.mock.calls.flat().join('\n');
+      expect(output.match(/purpose:\s+Team AI/g)).toHaveLength(2);
+      expect(output).toContain('myagents agent show team-1');
+      expect(output).toMatch(/team-1\s+active\s+Team AI/);
+      expect(output).toContain('heartbeat=on  memoryAutoUpdate=off  memoryEvolution=on');
+      expect(output).toContain('paused while archived');
+      expect(output).not.toContain('proactive: disabled');
     } finally {
       log.mockRestore();
     }

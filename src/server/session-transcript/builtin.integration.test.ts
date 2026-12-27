@@ -1,9 +1,11 @@
+import { insertLegacyRow } from '../__tests__/fixtures/session-store';
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { NO_CHANNEL_DELIVERY } from '../session-core/channel-delivery';
 import { parseLeadingSystemReminder } from '../../shared/systemReminder';
 import { heartbeatReminderOpen } from '../utils/heartbeat-response';
@@ -31,8 +33,10 @@ vi.mock('node:fs/promises', async original => {
     return actual.mkdir(...args);
   } };
 });
+const boundaryProbe = vi.hoisted(() => vi.fn());
 vi.mock('@anthropic-ai/claude-agent-sdk', async original => ({
-  ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(), query: (...args: unknown[]) => state.query(...args),
+  ...await original<typeof import('@anthropic-ai/claude-agent-sdk')>(), query: (request: { options: { persistSession?: boolean } }) => request.options.persistSession === false
+    ? boundaryProbe(request) : state.query(request),
   getSessionMessages: (...args: unknown[]) => state.sdkRead(...args),
   forkSession: (...args: unknown[]) => state.sdkFork(...args),
   deleteSession: (...args: unknown[]) => state.sdkDelete(...args),
@@ -252,6 +256,7 @@ beforeEach(async () => {
   notificationReceipts = false;
   applyFlagSettings.mockReset().mockResolvedValue(undefined);
   state.home = await mkdtemp(join(tmpdir(), 'myagents-builtin-v2-'));
+  createTestIndex(state.home);
   state.events.length = 0;
   state.failProductIo = false;
   state.queryExitGate = null;
@@ -280,6 +285,9 @@ beforeEach(async () => {
   state.query.mockReset().mockImplementation(fakeQuery);
   state.sdkRead.mockReset().mockResolvedValue([]);
   state.sdkFork.mockReset();
+  boundaryProbe.mockReset().mockImplementation(() => ({
+    initializationResult: async () => ({}), close: vi.fn(), async *[Symbol.asyncIterator]() {},
+  }));
   state.rewindFiles.mockReset().mockResolvedValue({ canRewind: true });
   state.sdkDelete.mockReset().mockResolvedValue(undefined);
   releaseWrite = undefined;
@@ -308,6 +316,115 @@ afterEach(async () => {
 });
 
 describe('builtin V2 execution independent of product storage', () => {
+  it.each([[false, null], [true, null], [false, 'parent'], [true, 'parent']] as const)(
+    'authorizes browser calls against the live builtin Session and settles only after a native receipt (error=%s, parent=%s)', async (failed, parent) => {
+    vi.spyOn(await import('../utils/platform'), 'getHomeDirOrNull').mockReturnValue(state.home);
+    const workspace = join(state.home, 'workspace');
+    const config = join(state.home, '.myagents');
+    await mkdir(workspace);
+    await mkdir(config, { recursive: true });
+    const preset = { id: 'myagents-browser', name: 'Browser', type: 'stdio' as const, isBuiltin: true, command: '__browser_host__' };
+    await writeFile(join(config, 'config.json'), JSON.stringify({ mcpEnabledServers: [preset.id] }));
+    const { id } = await store.createSession(workspace, { runtime: 'builtin', mcpEnabledServers: [preset.id] });
+    await store.publishSessionForHandoff(id);
+    const { setSidecarPort, getSidecarPort } = await import('../utils/sidecar-port');
+    const previousPort = getSidecarPort();
+    const { verifyBrowserCapability, retireBrowserRuntime } = await import('../browser-host/capability-client');
+    const { authorizeBrowserOperation } = await import('../session-engine/browser-execution');
+    const { gateway, success } = await import('../browser-host/gateway.test-support');
+    const marker = vi.fn(store.updateBrowserExecutionMarker);
+    const send = vi.fn(async () => success);
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const h = gateway({
+      authorize: authorizeBrowserOperation, marker,
+      verifyCapability: () => {
+        const projection = state.query.mock.calls[0][0].options.mcpServers[preset.id];
+        return verifyBrowserCapability(projection.headers.Authorization.slice(7));
+      },
+      client: {
+        acquire: async (productSessionId, headless) => ({
+          workspacePath: workspace, productSessionId, headless, token: 'fixture',
+          port: 1234, assignmentId: randomUUID(), workerId: 'worker',
+        }),
+        send, release: async () => true,
+      },
+    });
+    try {
+      setSidecarPort(31415);
+      await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+      vi.stubEnv('MYAGENTS_SIDECAR_ID', id);
+      vi.spyOn(await import('../tools/channel-messaging'), 'readChannelPromptOptions')
+        .mockResolvedValue({ channelBound: false, isPrimarySession: false });
+      state.query.mockImplementation(args => {
+        vi.unstubAllEnvs();
+        return fakeQuery(args);
+      });
+      agent.setMcpServers([preset]);
+      state.protocolFrames = [
+        ...(parent ? [{ type: 'assistant', message: { id: 'task', role: 'assistant', model: 'test-model',
+          content: [{ type: 'tool_use', id: parent, name: 'Task', input: { prompt: 'navigate' } }] } }] : []),
+        { type: 'assistant', parent_tool_use_id: parent, message: { id: 'nav', role: 'assistant', model: 'test-model',
+          content: [{ type: 'tool_use', id: 'navigate', name: 'mcp__myagents-browser__browser_navigate', input: {} }] } },
+        { type: 'user', parent_tool_use_id: parent, message: { role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 'navigate', is_error: failed, content: failed ? 'delivery failed' : 'done' }] } },
+      ];
+      const results: unknown[] = [];
+      state.beforeFrame.mockImplementation(async frame => {
+        const block = frame.message?.content?.[0];
+        if (block?.type !== 'tool_use' || block.id !== 'navigate') return;
+        block.name = 'mcp__myagents-browser__browser_navigate';
+        block.input = { url: 'about:blank' };
+        const connection = await h.init();
+        results.push(await h.call(connection, 'browser_navigate', block.input));
+      });
+      await engine.sendDesktopMessage({ text: 'open', images: [], sessionId: id, workspacePath: workspace, scenario: { type: 'desktop' } });
+      await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1), {timeout: 5_000});
+      expect(await engine.waitIdle(4_000, 10)).toBe(true);
+      expect(results).toEqual([success.result]);
+      expect(send).toHaveBeenCalledOnce();
+      if (failed) {
+        expect(marker).toHaveBeenCalledOnce();
+        expect(store.getSessionMetadata(id)?.pendingBrowserExecutions).toEqual([marker.mock.calls[0][1]]);
+        expect(await store.updateBrowserExecutionMarker(id, marker.mock.calls[0][1], true)).toBe(false);
+      } else {
+        await vi.waitFor(() => expect(marker).toHaveBeenCalledTimes(2));
+        expect(marker.mock.calls.map(([session, , register]) => [session, register])).toEqual([[id, true], [id, false]]);
+        await vi.waitFor(() => expect(store.getSessionMetadata(id)?.pendingBrowserExecutions).toBeUndefined());
+      }
+      expect(() => authorizeBrowserOperation({ productSessionId: id, workspacePath: workspace, hostGeneration: 1 })).toThrow();
+    } finally {
+      await h.host.shutdown();
+      retireBrowserRuntime(undefined, true);
+      setSidecarPort(previousPort);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it('keeps literal user JSON across cold init, paging, replay and a follow-up', async () => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const { id } = await store.createSession(workspace, { runtime: 'builtin' });
+    const inputs = ['[null]', '[ 1, 2 ]', '[{"type":"text","text":"原文"}]',
+      JSON.stringify([{ type: 'tool_use', tool: { name: 'Read', id: 'call', result: 'x'.repeat(270_000) } }])];
+    const rows = inputs.map((content, i) => ({
+      role: 'user' as const, id: `literal-${i}`, timestamp: new Date().toISOString(), content,
+    }));
+    const { cursor } = await store.loadSessionTranscript(id);
+    expect(await store.appendSessionMessages(id, cursor, rows)).toMatchObject({ ok: true });
+    expect(await store.publishSessionForHandoff(id)).toBe(true);
+    await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const page = agent.getBuiltinLiveSessionSnapshot(id, { page: { before: 'literal-2', from: null, limit: 2 } });
+    expect(page?.inMemoryMessages.map(row => row.content)).toEqual(inputs.slice(0, 2));
+    expect(engine.getStreamReplaySnapshot().replayMessages.map(row => row.content)).toEqual(inputs);
+    const sent = await engine.sendDesktopMessage({
+      text: 'continue', images: [], sessionId: id, workspacePath: workspace, scenario: { type: 'desktop' },
+    });
+    expect(sent.success).toBe(true);
+    expect(await engine.waitIdle(2_000, 10)).toBe(true);
+    expect(agent.getMessages().filter(row => row.role === 'user').map(row => row.content)).toEqual([...inputs, 'continue']);
+  });
+
   it('authorizes the first Launcher quote after a cold owned birth and a rejected source', async () => {
     const workspacePath = join(state.home, 'launcher-quote');
     await mkdir(workspacePath);
@@ -586,6 +703,27 @@ describe('builtin V2 execution independent of product storage', () => {
     expect((await store.getSessionData(metadata.id))?.messages.filter(message=>message.id==='task-status')).toHaveLength(1);
     expect(state.query).not.toHaveBeenCalled();
   });
+  it.each(['dsh', 'claude-code', 'codex', 'antigravity'] as const)('leaves %s history to its owning adapter on cold startup', async runtime => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    vi.stubEnv('MYAGENTS_RUNTIME', runtime);
+    try {
+      const { id } = await store.createSession(workspace, { runtime });
+      const { cursor } = await store.loadSessionTranscript(id);
+      const rows = [{ role: 'user' as const, id: '7', timestamp: new Date().toISOString(), content: 'keep this' }];
+      expect(await store.appendSessionMessages(id, cursor, rows)).toMatchObject({ ok: true });
+      expect(await store.publishSessionForHandoff(id)).toBe(true);
+
+      await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+      const selector = await import('../session-engine/selector');
+      expect(await selector.restoreInitialExternalSessionAtSelector(id, workspace)).toBe(true);
+      expect(selector.getSessionEngine().getStreamReplaySnapshot().replayMessages).toMatchObject(rows);
+      expect(agent.getMessages()).toHaveLength(0);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each(['dsh', 'claude-code', 'codex'] as const)('does not start SDK prewarm or publish a %s transcript after a stray builtin reload', async runtime => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace, { recursive: true });
@@ -660,7 +798,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const sessionId = randomUUID();
-    if (format === 'v1') await store.saveSessionMetadata({ id: sessionId, agentDir: workspace, title: 'legacy',
+    if (format === 'v1') await insertLegacyRow({ id: sessionId, agentDir: workspace, title: 'legacy',
       createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
     state.failProductIo = format === 'v2';
     state.toolFrames = true;
@@ -694,7 +832,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const id = randomUUID();
-    await store.saveSessionMetadata({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
+    await insertLegacyRow({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
     await agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
     let finish!: (outcome: TurnTerminalOutcome) => void;
     const terminal = new Promise<TurnTerminalOutcome>(resolve => { finish = resolve; });
@@ -722,6 +860,44 @@ describe('builtin V2 execution independent of product storage', () => {
     expect(await agent.rewindSession(rows[0].id)).toMatchObject({ success: false, error: 'Conversation history contains data that cannot be safely rewound.' });
     expect(state.rewindFiles).not.toHaveBeenCalled();
     expect(agent.getMessages().map(row => row.id)).toEqual(rows.map(row => row.id));
+  });
+
+  it.each(['rewind', 'retry'] as const)('keeps the whole session usable on native %s rejection before file undo', async action => {
+    const workspace = join(state.home, 'workspace');
+    await mkdir(workspace);
+    const meta = await store.createSession(workspace, { runtime: 'builtin' });
+    state.queuedFollowup = true;
+    await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+    await agent.enqueueUserMessage('original', [], undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
+    await vi.waitFor(() => expect(agent.getLastBuiltinAssistantText()).toBe('answer 2 full-only tail'));
+    await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+    const original = agent.getMessages().map(row => row.id);
+    const closed = vi.fn();
+    boundaryProbe.mockReturnValueOnce({
+      initializationResult: async () => ({}), close: closed,
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'result', is_error: true, errors: ['No message found with message.uuid of: tail-frame-1'] };
+      },
+    });
+    const replay = vi.fn();
+    const result = action === 'rewind' ? await agent.rewindSession(original[2])
+      : await agent.retryBuiltinUserMessage(original[2], replay);
+    expect(result).toMatchObject({ success: false, errorCode: 'rewind_unavailable' });
+    expect(boundaryProbe).toHaveBeenCalledWith(expect.objectContaining({ options: expect.objectContaining({
+      resume: meta.id, resumeSessionAt: 'tail-frame-1', persistSession: false, forkSession: true,
+    }) }));
+    expect(closed).toHaveBeenCalledOnce();
+    expect(state.rewindFiles).not.toHaveBeenCalled();
+    expect(replay).not.toHaveBeenCalled();
+    expect(agent.getMessages().map(row => row.id)).toEqual(original);
+    expect(store.getSessionMetadata(meta.id)?.sdkResumeSessionAt).toBeUndefined();
+    expect((await store.getSessionData(meta.id))?.messages.map(row => row.id)).toEqual(original);
+    const engine = (await import('../session-engine/selector')).getSessionEngine();
+    const sent = await engine.sendDesktopMessage({ text: 'continue', images: [], sessionId: meta.id,
+      workspacePath: workspace, scenario: { type: 'desktop' } });
+    expect(sent.success).toBe(true);
+    await vi.waitFor(() => expect(agent.getMessages().some(row => row.content === 'continue')).toBe(true));
   });
 
   it('does not treat absence from the SDK single-chain projection as an invalid rewind boundary', async () => {
@@ -784,7 +960,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const legacySessionId = 'legacy-non-uuid-session';
-    await store.saveSessionMetadata({
+    await insertLegacyRow({
       id: legacySessionId,
       agentDir: workspace,
       title: 'legacy',
@@ -815,7 +991,7 @@ describe('builtin V2 execution independent of product storage', () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const legacySessionId = 'legacy-cold-reload-session';
-    await store.saveSessionMetadata({
+    await insertLegacyRow({
       id: legacySessionId,
       agentDir: workspace,
       title: 'legacy',
@@ -1186,6 +1362,9 @@ describe('builtin V2 execution independent of product storage', () => {
     expect(await agent.rewindSession('u2')).toMatchObject({ success: true });
 
     expect(agent.getMessages().map(message => message.id)).toEqual(['u1', 'a1']);
+    expect(boundaryProbe).toHaveBeenCalledWith(expect.objectContaining({
+      options: expect.objectContaining({ resume: source.id, resumeSessionAt: 'native-a1' }),
+    }));
     expect(store.getSessionMetadata(branch.id)).toMatchObject({
       forkFrom: { sourceSessionId: source.id, messageUuid: 'native-a2' },
       sdkResumeSessionAt: 'native-a1',
@@ -1259,7 +1438,11 @@ it('retains Task authority only on the task input and its desktop retry', async 
   const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
   const scope = 'peer:' + 'a'.repeat(64);
   const observed: string[][] = [];
-  state.beforeResult.mockImplementation(() => { observed.push(engine.getHistoryRestrictions()); });
+  const executions: ReturnType<typeof engine.getBrowserExecution>[] = [];
+  state.beforeResult.mockImplementation(() => {
+    observed.push(engine.getHistoryRestrictions());
+    executions.push(engine.getBrowserExecution());
+  });
   const prompt = '<system-reminder>\n<CRON_TASK>task</CRON_TASK>\n</system-reminder>\nquestion';
   expect(await engine.runInjectedTurn({
     prompt, sessionId, workspacePath: workspace, turnOwner: { kind: 'task', id: 't' },
@@ -1274,6 +1457,11 @@ it('retains Task authority only on the task input and its desktop retry', async 
   await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
   await engine.sendDesktopMessage({ text: 'later', sessionId, workspacePath: workspace, scenario: { type: 'desktop' } });
   await vi.waitFor(() => expect(observed).toEqual([[scope], [scope], []]));
+  expect(executions[0]?.root).toMatch(/^[0-9a-f]{64}$/);
+  expect(task.metadata?.browserExecutionRoot).toBe(executions[0]?.root);
+  expect(executions[1]?.turnId).not.toBe(executions[0]?.turnId);
+  expect(executions[1]?.root).toBe(executions[0]?.root);
+  expect(executions[2]?.root).not.toBe(executions[0]?.root);
   expect(store.getSessionMetadata(sessionId)?.historyScope).toBeUndefined();
 });
 
@@ -1320,7 +1508,7 @@ it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinar
   await mkdir(workspace);
   const meta = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
     : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
-  if (format === 'v1') await store.saveSessionMetadata(meta);
+  if (format === 'v1') await insertLegacyRow(meta);
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
   const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
   const sent = await engine.sendDesktopMessage({ sessionId: meta.id, workspacePath: workspace, scenario: { type: 'desktop' }, text: 'original question' });
@@ -1601,7 +1789,7 @@ it.each([
   await mkdir(workspace);
   const id = randomUUID();
   if (format === 'v2') await store.createSession(workspace, { runtime: 'builtin', id });
-  else await store.saveSessionMetadata({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin', sdkSessionId: id });
+  else await insertLegacyRow({ id, agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin', sdkSessionId: id });
   const snapshot = await store.loadSessionTranscript(id);
   expect(await store.appendSessionMessages(id, snapshot.cursor, [
     { id: 'u1', role: 'user', content: 'prior', timestamp: 't', sdkUuid: 'native-user' },
@@ -2017,6 +2205,319 @@ describe('live Claude reasoning effort', () => {
     await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
     expect(state.query.mock.calls[0][0].options).not.toHaveProperty('effort');
     expect(applyFlagSettings).toHaveBeenCalledExactlyOnceWith({ effortLevel: null });
+  });
+
+  async function writeBrowserGrant(enabled: boolean, preset = 'playwright') {
+    vi.spyOn(await import('../utils/platform'), 'getHomeDirOrNull').mockReturnValue(state.home);
+    await mkdir(join(state.home, '.myagents'), {recursive:true});
+    await writeFile(join(state.home, '.myagents', 'config.json'), JSON.stringify({
+      mcpEnabledServers: enabled ? [preset, 'ordinary'] : ['ordinary'],
+      mcpServers: [{ id: 'ordinary', name: 'ordinary', type: 'http', url: 'http://127.0.0.1:1/mcp' }],
+    }));
+  }
+
+  it.each([[true, false], [false, false], [true, true]] as const)(
+    'revokes Playwright on a resident IM Query without a Tab update (prewarm disabled=%s, desktop adoption=%s)', async (preWarmDisabled, adopt) => {
+    await writeBrowserGrant(true);
+    const workspace = join(state.home, 'im-browser');
+    await mkdir(workspace);
+    const selected = ['playwright', 'ordinary'];
+    const { id } = await store.createSession(workspace, {runtime:'builtin', mcpEnabledServers:selected, configSnapshotAt:'frozen'});
+    await agent.initializeAgent(workspace, null, id, {preWarmDisabled});
+    const register = vi.fn(async () => ({ added: ['playwright'], removed: [], errors: {} }));
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), setMcpServers: register,
+      mcpServerStatus: async () => [{name:'ordinary',status:'connected'},
+        {name:'playwright',status:'connected',tools:[{name:'browser_navigate'}]}],
+    }));
+    const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+    const im = async (requestId: string) => {
+      const onTerminal = vi.fn();
+      expect(await engine.enqueueImMessage({ message: requestId, requestId, sessionId: id, workspacePath: workspace,
+        scenario: { type: 'agent-channel', platform: 'feishu', sourceType: 'private' }, turnBoundaryOnly:true, onTerminal }))
+        .toMatchObject({success:true});
+      await vi.waitFor(() => expect(onTerminal).toHaveBeenCalledOnce(), {timeout:5_000});
+      expect(await engine.waitIdle(2_000, 10)).toBe(true);
+    };
+    await im('im-first');
+    const options = state.query.mock.calls[0][0].options;
+    expect(options.mcpServers.playwright || register.mock.calls.length).toBeTruthy();
+    await writeBrowserGrant(false);
+    const pre = options.hooks!.PreToolUse![0].hooks[0];
+    const base = { hook_event_name: 'PreToolUse' as const, session_id: id, transcript_path: '', cwd: '',
+      tool_name: 'mcp__playwright__browser_navigate', tool_input: {}, tool_use_id: 'revoked', permission_mode: 'bypassPermissions' };
+    expect(await pre(base, undefined, { signal: new AbortController().signal }))
+      .toMatchObject({ hookSpecificOutput: { permissionDecision: 'deny' } });
+    const registrations = register.mock.calls.length;
+    if (adopt) {
+      expect(await engine.sendDesktopMessage({ text: 'adopted', sessionId: id, workspacePath: workspace,
+        scenario: { type: 'desktop' } })).toMatchObject({ success: true });
+      await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2), {timeout:5_000});
+      expect(await engine.waitIdle(2_000, 10)).toBe(true);
+    } else {
+      await im('im-next');
+    }
+    expect(state.sdkInputs).toHaveLength(2);
+    expect(state.query).toHaveBeenCalledTimes(2);
+    const next = state.query.mock.calls[1][0].options;
+    expect(next.mcpServers.ordinary).toBeDefined();
+    expect(next.mcpServers.playwright).toBeUndefined();
+    expect(register.mock.calls).toHaveLength(registrations);
+    expect(store.getSessionMetadata(id)?.mcpEnabledServers).toEqual(selected);
+  });
+
+  it.each([
+    ['playwright', 'files'], ['myagents-browser', 'files'],
+    ['playwright', 'query'], ['myagents-browser', 'resume'],
+  ] as const)('rechecks %s before SDK prewarm after delayed %s admission', async (id, delay) => {
+    await writeBrowserGrant(true, id);
+    const workspace = join(state.home, 'mixed-revocation');
+    await mkdir(workspace);
+    const port = await import('../utils/sidecar-port');
+    const previousPort = port.getSidecarPort();
+    const capability = await import('../browser-host/capability-client');
+    const acquire = vi.spyOn(capability, 'acquireBrowserCapability');
+    const hold = Promise.withResolvers<void>();
+    const waiting = vi.fn(() => hold.promise);
+    const client = await import('../utils/mcp-startup-admission-client');
+    const files = { requestId:'files', executableIdentity:'files', runtimeGeneration:1, configGeneration:1, leaseEpoch:1 };
+    const browser = { ...files, requestId:'browser', executableIdentity:'browser', configGeneration:2 };
+    vi.spyOn(client, 'startMcpStartupDemand').mockImplementation(({priority}) => {
+      const lease = priority === 'browser' ? browser : files;
+      const ready = lease === files && delay === 'files' ? waiting().then(() => lease) : Promise.resolve(lease);
+      return { ...lease, cancel:vi.fn(), ready };
+    });
+    const settle = vi.spyOn(client, 'settleMcpStartupLease').mockResolvedValue(true);
+    let attempts = 0;
+    vi.spyOn(await import('../utils/management-api-client'), 'managementApi').mockImplementation(async path => {
+      if (path === '/api/runtime/sdk-child/admit') {
+        attempts++;
+        if (delay === 'query' || (delay === 'resume' && attempts === 2)) await waiting();
+        return { ok:true, admitted:true, admissionEpoch:attempts };
+      }
+      return { ok:true, channels:[], defaultTarget:null, sourceType:null };
+    });
+    if (delay === 'resume') state.query.mockImplementationOnce(() => { throw new Error('already in use'); });
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), mcpServerStatus:async () => [{ name:'ordinary', status:'connected' }],
+    }));
+    vi.stubEnv('MYAGENTS_SIDECAR_ID', 'mixed-claude');
+    port.setSidecarPort(31415);
+    try {
+      await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled:false });
+      agent.setMcpServers([
+        { id:'ordinary', name:'Files', type:'stdio', command:'node', isBuiltin:false },
+        { id, name:'Browser', type:'stdio', isBuiltin:true,
+          ...id === 'playwright' ? { command:'npx', args:['@playwright/mcp@0.0.68'] } : { command:'__browser_host__' } },
+      ]);
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalledOnce(), { timeout:4_000 });
+      await writeBrowserGrant(false, id);
+      hold.resolve();
+      await vi.waitFor(() => expect(state.query).toHaveBeenCalledTimes(delay === 'resume' ? 2 : 1));
+      const launched = state.query.mock.calls.at(-1)![0].options.mcpServers;
+      expect(launched.ordinary).toBeDefined();
+      expect(Object.hasOwn(launched, id)).toBe(false);
+      expect(agent.getBuiltinMcpEffectiveSnapshot()?.servers.map(server => server.id)).toEqual(['ordinary']);
+      expect(settle).toHaveBeenCalledWith(files, 'ready');
+      if (id === 'playwright') expect(settle).toHaveBeenCalledWith(browser, 'released');
+      else {
+        expect(acquire).toHaveBeenCalledOnce();
+        const { token } = await acquire.mock.results[0].value;
+        await expect(capability.verifyBrowserCapability(token)).rejects.toThrow('Invalid browser credential');
+      }
+    } finally {
+      hold.resolve();
+      vi.unstubAllEnvs();
+      capability.retireBrowserRuntime(undefined, true);
+      port.setSidecarPort(previousPort);
+    }
+  });
+
+  it.each([[true, 'grant'], [false, 'grant'], [true, 'late-denial'], [false, 'denial']] as const)(
+    'isolates mixed Playwright admission (cold=%s, outcome=%s)', async (cold, outcome) => {
+    vi.stubEnv('MYAGENTS_SIDECAR_ID', 'mixed-claude');
+    onTestFinished(() => { vi.unstubAllEnvs(); });
+    const messaging = await import('../tools/channel-messaging');
+    vi.spyOn(messaging, 'readChannelPromptOptions').mockResolvedValue({ channelBound:false, isPrimarySession:false });
+    vi.spyOn(messaging, 'readChannelScope').mockResolvedValue(null);
+    await writeBrowserGrant(true);
+    const workspace = join(state.home, 'mixed-start');
+    await mkdir(workspace);
+    const client = await import('../utils/mcp-startup-admission-client');
+    const grant = Promise.withResolvers<void>();
+    const files = { requestId:'files', executableIdentity:'files', runtimeGeneration:1, configGeneration:1, leaseEpoch:1 };
+    const browser = { ...files, requestId:'browser', executableIdentity:'browser', configGeneration:2 };
+    const demands = vi.spyOn(client, 'startMcpStartupDemand').mockImplementation(({priority}) => {
+      const lease = priority === 'browser' ? browser : files;
+      const ready = lease === files ? Promise.resolve(lease) : outcome === 'denial' ? Promise.resolve(null)
+        : grant.promise.then(() => outcome === 'grant' ? lease : null);
+      return { ...lease, cancel:vi.fn(), ready };
+    });
+    const settle = vi.spyOn(client, 'settleMcpStartupLease').mockResolvedValue(true);
+    const register = vi.fn(async (_servers: Record<string, unknown>) => ({ added:['playwright'], removed:[], errors:{} }));
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), setMcpServers: register,
+      mcpServerStatus: async () => [
+        { name:'ordinary', status:'connected' },
+        ...register.mock.calls.length ? [{ name:'playwright', status:'failed' }] : [],
+      ],
+    }));
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled:cold });
+    agent.setMcpServers([
+      { id:'ordinary', name:'Files', type:'stdio', command:'node', isBuiltin:false },
+      { id:'playwright', name:'Playwright', type:'stdio', command:'npx', args:['@playwright/mcp@0.0.68'], isBuiltin:true },
+    ]);
+    if (!cold) {
+      await vi.waitFor(() => expect(state.query).toHaveBeenCalledOnce(), { timeout:4_000 });
+      await agent.ensureSdkMcpInSync();
+      expect(register).not.toHaveBeenCalled();
+    }
+    await send('read the file');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1));
+    expect(demands.mock.calls.map(([d]) => [d.priority === 'browser', d.executables.length])).toEqual([[false, 1], [true, 1]]);
+    const launched = state.query.mock.calls[0][0].options.mcpServers;
+    expect(launched.ordinary).toBeDefined();
+    expect(launched.playwright).toBeUndefined();
+    expect(register).not.toHaveBeenCalled();
+    const browserState = () => agent.getBuiltinMcpEffectiveSnapshot()?.servers.find(server => server.id === 'playwright');
+    expect(browserState()?.state).toBe(outcome === 'denial' ? 'failed' : 'queued');
+    expect(settle).toHaveBeenCalledExactlyOnceWith(files, 'ready');
+    grant.resolve();
+    if (outcome !== 'grant') {
+      await vi.waitFor(() => expect(browserState()).toMatchObject({state:'failed', errorCode:'MCP_STARTUP_FAILED'}));
+      await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+      await agent.ensureSdkMcpInSync();
+      await send('read another file');
+      await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+      expect(register).not.toHaveBeenCalled();
+      expect(demands).toHaveBeenCalledTimes(2);
+      expect(state.query).toHaveBeenCalledOnce();
+      return;
+    }
+    await vi.waitFor(() => expect(settle).toHaveBeenCalledWith(browser, 'failed'));
+    expect(register).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...launched, playwright:expect.anything() }));
+    expect(state.sdkInputs).toHaveLength(1);
+    expect(state.query).toHaveBeenCalledOnce();
+  });
+
+  it('attaches cold Playwright only after the SDK turn and its background work drain', async () => {
+    await writeBrowserGrant(true);
+    const workspace = join(state.home, 'browser-hook');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: true });
+    const pending = Promise.withResolvers<void>();
+    state.backgroundTask = true;
+    state.backgroundTaskGate = pending.promise;
+    const register = vi.fn(async () => ({ added: ['playwright'], removed: [], errors: {} }));
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), setMcpServers: register,
+      mcpServerStatus: async () => register.mock.calls.length
+        ? [{ name: 'playwright', status: 'connected', tools: [{ name: 'browser_navigate' }] }] : [],
+    }));
+    agent.setMcpServers([{ id: 'playwright', name: 'Playwright', type: 'stdio', command: 'npx',
+      args: ['@playwright/mcp@0.0.68'], isBuiltin: true }]);
+    try {
+      await send('read independent file');
+      await vi.waitFor(() => expect(state.events.some(([event]) => event === 'chat:message-complete')).toBe(true));
+      expect(register).not.toHaveBeenCalled();
+      expect(state.queryInputEnded).toBe(0);
+    } finally {
+      state.backgroundTask = false;
+      pending.resolve();
+    }
+    await vi.waitFor(() => expect(register).toHaveBeenCalledOnce());
+    await send('next question');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+    expect(state.query).toHaveBeenCalledOnce();
+    expect(register).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('keeps one Playwright launch and preserves other MCPs with prewarm disabled=%s', async preWarmDisabled => {
+    await writeBrowserGrant(true);
+    const workspace = join(state.home, 'browser-start');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled });
+    const pending = Promise.withResolvers<{ added: string[]; removed: string[]; errors: Record<string, string> }>();
+    const register = vi.fn((_servers: Record<string, unknown>) => pending.promise);
+    const beforeTerminal = Promise.withResolvers<void>();
+    state.beforeResult.mockImplementationOnce(() => beforeTerminal.promise);
+    state.query.mockImplementation(args => ({
+      ...fakeQuery(args), setMcpServers: register,
+      mcpServerStatus: async () => [
+        { name: 'ordinary', status: 'connected' },
+        ...preWarmDisabled ? [] : [{ name: 'playwright', status: 'connected', tools: [{ name: 'browser_navigate' }] }],
+      ],
+    }));
+    agent.setMcpServers([
+      { id: 'ordinary', name: 'ordinary', type: 'http', url: 'http://127.0.0.1:1/mcp', isBuiltin: false },
+      { id: 'playwright', name: 'Playwright', type: 'stdio', command: 'npx', args: ['@playwright/mcp@0.0.68'], isBuiltin: true },
+    ]);
+    try {
+      if (!preWarmDisabled) await vi.waitFor(() => expect(state.query).toHaveBeenCalledOnce(), { timeout: 4_000 });
+      await send('first');
+      await vi.waitFor(() => expect(state.beforeResult).toHaveBeenCalledOnce());
+      expect(register).not.toHaveBeenCalled();
+      beforeTerminal.resolve();
+      await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+      expect(state.sdkInputs).toHaveLength(1);
+      const { mcpServers } = state.query.mock.calls[0][0].options;
+      expect(mcpServers.ordinary).toBeDefined();
+      if (preWarmDisabled) {
+        expect(mcpServers.playwright).toBeUndefined();
+        expect(register).toHaveBeenCalledOnce();
+        expect(register.mock.calls[0][0]).toMatchObject({ ...mcpServers, playwright: { command: expect.any(String) } });
+      } else {
+        expect(mcpServers.playwright).toBeDefined();
+        expect(register).not.toHaveBeenCalled();
+      }
+      await send('ordinary follow-up while browser is connecting');
+      await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2), { timeout: 6_000 });
+      expect(state.query).toHaveBeenCalledTimes(preWarmDisabled ? 2 : 1);
+      if (preWarmDisabled) {
+        const next = state.query.mock.calls[1][0].options;
+        expect(next.resume).toBe(state.query.mock.calls[0][0].options.sessionId);
+        expect(next.mcpServers.ordinary).toBeDefined();
+        expect(next.mcpServers.playwright).toBeUndefined();
+        expect(agent.getBuiltinMcpEffectiveSnapshot()?.servers).toContainEqual(expect.objectContaining({
+          id: 'playwright', desired: true, state: 'failed', errorCode: 'MCP_CONNECTION_TIMEOUT',
+        }));
+        await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+        await send('third');
+        await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(3));
+        expect(state.query).toHaveBeenCalledTimes(2);
+      }
+      expect(register).toHaveBeenCalledTimes(preWarmDisabled ? 1 : 0);
+    } finally {
+      beforeTerminal.resolve();
+      pending.resolve({ added: ['playwright'], removed: [], errors: {} });
+    }
+  });
+
+  it('retires a confirmed pending Playwright prewarm before the first user input crosses the SDK boundary', async () => {
+    await writeBrowserGrant(true);
+    const workspace = join(state.home, 'pending-browser');
+    await mkdir(workspace);
+    await agent.initializeAgent(workspace, null, undefined, { preWarmDisabled: false });
+    const owners: number[] = [];
+    state.query.mockImplementation(args => {
+      const index = state.query.mock.calls.length;
+      const prompt = args.prompt;
+      async function* observed() {
+        for await (const input of prompt) { owners.push(index); yield input; }
+      }
+      return {
+        ...fakeQuery({ ...args, prompt: observed() }),
+        mcpServerStatus: async () => [{ name: 'playwright', status: 'pending' }],
+      };
+    });
+    agent.setMcpServers([{ id: 'playwright', name: 'Playwright', type: 'stdio', command: 'npx',
+      args: ['@playwright/mcp@0.0.68'], isBuiltin: true }]);
+    await vi.waitFor(() => expect(state.query).toHaveBeenCalledOnce(), { timeout: 4_000 });
+    await send('first');
+    await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(1), { timeout: 5_000 });
+    expect(owners).toEqual([2]);
+    expect(state.query).toHaveBeenCalledTimes(2);
+    expect(state.query.mock.calls[1][0].options.mcpServers.playwright).toBeUndefined();
   });
 
   it('filters reserved legacy MCP names and normalized collisions before SDK startup', async () => {
@@ -2484,7 +2985,7 @@ it.each([
   await mkdir(workspace);
   const metadata = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
     : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
-  if (format === 'v1') await store.saveSessionMetadata(metadata);
+  if (format === 'v1') await insertLegacyRow(metadata);
   await agent.initializeAgent(workspace, null, metadata.id, { preWarmDisabled: true });
   const send = (text: string) => agent.enqueueUserMessage(text, [], undefined, undefined, undefined, undefined,
     undefined, undefined, undefined, undefined, undefined, { channelDelivery: NO_CHANNEL_DELIVERY });
@@ -3218,7 +3719,7 @@ it('counts the first tool of a boundary-consumed legacy turn before async plan p
   const workspace = join(state.home, 'legacy-boundary-accounting');
   await mkdir(workspace);
   const sessionId = randomUUID();
-  await store.saveSessionMetadata({ id: sessionId, agentDir: workspace, title: 'legacy',
+  await insertLegacyRow({ id: sessionId, agentDir: workspace, title: 'legacy',
     createdAt: new Date().toISOString(), lastActiveAt: new Date().toISOString(), runtime: 'builtin' });
   state.queuedFollowup = true;
   state.protocolFrames = [

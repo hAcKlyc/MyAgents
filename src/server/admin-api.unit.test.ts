@@ -1,3 +1,4 @@
+import { createTestIndex, failWrites, seedRows, storedRows } from '../test/session-index-fixture.mjs';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -30,6 +31,7 @@ const runtimeModelMocks = vi.hoisted(() => ({
 const providerVerifyMocks = vi.hoisted(() => ({
   verifyProviderViaSdk: vi.fn(async () => ({ success: true })),
   verifySubscription: vi.fn(async () => ({ success: true })),
+  checkAnthropicSubscription: vi.fn(() => ({ available: true })),
 }));
 
 const adminConfigBehavior = vi.hoisted(() => ({
@@ -120,6 +122,7 @@ vi.mock('./runtimes/codex-command-context', async (importOriginal) => ({
 vi.mock('./provider-verify', () => ({
   verifyProviderViaSdk: providerVerifyMocks.verifyProviderViaSdk,
   verifySubscription: providerVerifyMocks.verifySubscription,
+  checkAnthropicSubscription: providerVerifyMocks.checkAnthropicSubscription,
 }));
 
 vi.mock('./session-engine', () => ({
@@ -153,6 +156,7 @@ function readJson(path: string): Record<string, unknown>[] {
 
 beforeEach(() => {
   scratch = mkdtempSync(join(tmpdir(), 'myagents-admin-api-'));
+  createTestIndex(scratch);
   mkdirSync(join(scratch, '.myagents'), { recursive: true });
   prevHome = process.env.HOME;
   prevUserProfile = process.env.USERPROFILE;
@@ -482,6 +486,7 @@ describe('admin-api help registry', () => {
       ['task', 'list'],
       ['task', 'get'],
       ['task', 'create-direct'],
+      ['task', 'create'], ['task', 'wake'], ['task', 'reschedule'], ['task', 'enable'],
       ['task', 'create-attached'],
       ['task', 'update'],
       ['task', 'run'],
@@ -512,6 +517,10 @@ describe('admin-api help registry', () => {
       expect(text).toContain('EXAMPLE');
       expect(text).toContain('RECOVERY');
     }
+    const create = (handleHelp({ path: ['task', 'create-direct'] }).data as { text: string }).text;
+    expect(create).toContain('--runMode new-session (default)');
+    expect(create).toContain('--runMode single-session --preselectedSessionId current');
+    expect(create).toContain('task enable <id> --json');
     expect(String((handleHelp({ path: ['task', 'delete'] }).data as { text?: string }).text))
       .toContain('There is no undelete command');
     expect(String((handleHelp({ path: ['task', 'run'] }).data as { text?: string }).text))
@@ -589,6 +598,8 @@ describe('admin-api help registry', () => {
     expect(taskText).toContain('myagents-task-automation');
     expect(taskText).toContain('always');
     expect(taskText).toContain('command Detector');
+    expect(taskText).toContain('--runMode single-session --preselectedSessionId current');
+    expect(taskText).toContain('data.receipt.taskId');
     expect(taskText).toContain('myagents task exit');
     expect(taskText).toContain('deduplicated');
     expect(taskText).toContain('event.id was already handled');
@@ -1552,6 +1563,9 @@ describe('admin-api accepted task attempt analytics', () => {
     expect(analyticsMocks.trackServer).toHaveBeenCalledWith('task_run', {
       source: 'cli',
       run_count: 4,
+      execution_mode: 'once',
+      detector_type: 'always',
+      trigger_cause: 'manual',
     });
   });
 
@@ -1624,6 +1638,9 @@ describe('admin-api accepted task attempt analytics', () => {
     expect(analyticsMocks.trackServer).toHaveBeenCalledWith('task_run', {
       source: 'cli',
       run_count: 7,
+      execution_mode: 'once',
+      detector_type: 'always',
+      trigger_cause: 'rerun',
     });
   });
 });
@@ -1865,6 +1882,26 @@ describe('admin-api Task Agent experience', () => {
     expect(managementApiMocks.managementApi.mock.calls[1]).toEqual([
       '/api/task/list?workspaceId=project-current',
     ]);
+  });
+
+  it.each([
+    [undefined, ['desktop', 'member', 'team']],
+    ['personal', ['desktop']],
+    ['peer:' + 'a'.repeat(64), ['member']],
+    ['team:' + 'b'.repeat(64), ['team']],
+  ] as const)('limits model task lists while retaining app administration (%s)', async (visibilityScope, expected) => {
+    configureCurrentWorkspace();
+    managementApiMocks.managementApi.mockResolvedValueOnce({
+      ok: true,
+      tasks: [
+        { id: 'desktop', historyScope: 'personal' },
+        { id: 'member', historyScope: 'peer:' + 'a'.repeat(64) },
+        { id: 'team', historyScope: 'team:' + 'b'.repeat(64) },
+      ],
+    });
+    const { handleTaskList } = await import('./admin-api');
+    const result = await handleTaskList({ visibilityScope });
+    expect((result.data as { id: string }[]).map(task => task.id)).toEqual(expected);
   });
 
   it('returns a compact filtered current-workspace list without expanded session identities', async () => {
@@ -2171,6 +2208,47 @@ describe('admin-api task runtime model identity', () => {
     expect(result.success).toBe(false);
     expect(result.error).toContain('Select the Task model again');
     expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
+  it.each(['task','cron'])('checks a permission-only %s edit against the existing Session', async kind => {
+    const { handleTaskUpdate, handleCronUpdate } = await import('./admin-api');
+    const id = 'task-bound';
+    if (kind === 'cron') managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,tasks:[{id}]});
+    managementApiMocks.managementApi.mockResolvedValueOnce({
+      ok:true, task:{id, runMode:'single-session',preselectedSessionId:'pinned'},
+    });
+    const authorize = vi.fn().mockReturnValue(null);
+    const patch = { permissionMode:'fullAgency' };
+    const result = kind === 'task' ? await handleTaskUpdate({id,...patch},authorize)
+      : await handleCronUpdate({taskId:id,patch},authorize);
+    expect(authorize).toHaveBeenCalledWith('pinned','fullAgency');
+    expect(result).toMatchObject({success:false,code:'TASK_PERMISSION_INVALID'});
+  });
+
+  it('preserves the Task ceiling when a time edit repeats the pinned Session', async () => {
+    const { handleTaskUpdate } = await import('./admin-api');
+    const id = 'task-time';
+    const target = { runMode: 'single-session', preselectedSessionId: 's1' };
+    managementApiMocks.managementApi
+      .mockResolvedValueOnce({ ok: true, task: { id, ...target, permissionMode: 'plan' } })
+      .mockResolvedValueOnce({ ok: true });
+    const authorize = vi.fn((_id: string, mode?: string) => mode ?? 'fullAgency');
+    const result = await handleTaskUpdate({ id, ...target, executionMode: 'scheduled', afterMinutes: 30 }, authorize);
+    expect(result.success).toBe(true);
+    expect(authorize).toHaveBeenCalledWith('s1', 'plan', expect.objectContaining({ sessionId: 's1' }));
+    expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith('/api/task/update', 'POST',
+      expect.objectContaining({ permissionMode: 'plan', permissionCheck: { sessionId: 's1', previousMode: 'plan', previousSessionId: 's1', previousRuntime: null } }));
+  });
+
+  it('uses the selected Session runtime when rebinding a Task', async () => {
+    const { handleTaskUpdate } = await import('./admin-api');
+    managementApiMocks.managementApi.mockResolvedValueOnce({ok:true,task:{id:'task-bind',runtime:'builtin'}})
+      .mockResolvedValueOnce({ok:true});
+    const result = await handleTaskUpdate({id:'task-bind',runMode:'single-session',preselectedSessionId:'s1'},
+      id => id === 's1' ? 'suggest' : null);
+    expect(result.success).toBe(true);
+    expect(managementApiMocks.managementApi).toHaveBeenLastCalledWith('/api/task/update','POST',
+      expect.objectContaining({permissionMode:'suggest',permissionCheck:{sessionId:'s1', previousMode:null, previousSessionId:null, previousRuntime:'builtin'}}));
   });
 
   it('validates a Task update against the persisted complete runtime identity', async () => {
@@ -2520,7 +2598,7 @@ describe('admin-api agent set configuration intent', () => {
 
   it.each([
     { runtime: 'builtin', runtimePreference: { family: 'integrated', id: 'dsh' }, base: 'dsh' },
-    { runtime: 'codex', runtimePreference: undefined, base: undefined },
+    { runtime: 'codex', runtimePreference: undefined, base: 'builtin' },
   ])('restores the integrated base when the CLI leaves managed Codex ($runtime)', async ({ runtime, runtimePreference, base }) => {
     writeJson(join(scratch, '.myagents', 'config.json'), {
       providerApiKeys: { deepseek: 'fixture-key' },
@@ -2535,6 +2613,7 @@ describe('admin-api agent set configuration intent', () => {
     const saved = (readConfig().agents as Record<string, unknown>[])[0];
     expect(saved.providerId).toBe('deepseek');
     expect(saved.runtime).toBe(base);
+    expect(saved.runtimePreference).toEqual({ family: 'integrated', id: base === 'dsh' ? 'dsh' : 'claude-agent-sdk' });
     expect(saved).not.toHaveProperty('runtimeConfig');
   });
 
@@ -3327,6 +3406,15 @@ describe('admin-api model add', () => {
 });
 
 describe('admin-api model verify credential authority', () => {
+  it('does not publish a late CLI verification when Claude has logged out', async () => {
+    writeJson(join(scratch, '.myagents', 'config.json'), {});
+    const { handleModelVerify } = await import('./admin-api');
+    providerVerifyMocks.checkAnthropicSubscription.mockReturnValueOnce({ available: false });
+    const result = await handleModelVerify({ id: 'anthropic-sub' });
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining('no longer signed in') });
+    expect(readConfig()).not.toHaveProperty('providerVerifyStatus.anthropic-sub');
+  });
+
   it('verifies sdk-native subscriptions without requiring an API key', async () => {
     writeJson(join(scratch, '.myagents', 'config.json'), {});
     const { handleModelVerify } = await import('./admin-api');
@@ -3537,36 +3625,18 @@ describe('admin-api MCP connectivity test', () => {
     });
   });
 
-  it('diagnoses the managed Browser through its Session capability instead of spawning the sentinel', async () => {
-    writeJson(join(scratch, '.myagents', 'config.json'), {
-      mcpEnabledServers: ['myagents-browser'],
-    });
-    managementApiMocks.managementApi.mockResolvedValueOnce({
-      ok: true,
-      url: 'http://127.0.0.1:31415/mcp/playwright',
-      token: 'a'.repeat(32),
-      hostGeneration: 7,
-    });
-
+  it('reports a failed isolated browser probe without creating a Session capability', async () => {
+    writeJson(join(scratch, '.myagents', 'config.json'), { mcpEnabledServers: ['myagents-browser'] });
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: false, code: 'BROWSER_RESOURCE_NOT_READY' });
     const { handleMcpTest } = await import('./admin-api');
-    const result = await handleMcpTest({ id: 'myagents-browser' });
-
-    expect(result).toMatchObject({
-      success: true,
-      data: {
-        id: 'myagents-browser',
-        type: 'application-host',
-        state: 'ready',
-        sessionScoped: true,
-        hostGeneration: 7,
-      },
+    expect(await handleMcpTest({ id: 'myagents-browser' })).toMatchObject({
+      success: false, error: 'BROWSER_RESOURCE_NOT_READY',
+      data: { id: 'myagents-browser', type: 'application-host', state: 'unavailable' },
     });
-    expect(result.hint).toContain('internal projection marker');
     expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
-      '/api/browser/capability/acquire',
-      'POST',
-      { sidecarId: 'test-session-sidecar' },
-      { parentSignal: undefined },
+      '/api/browser/worker/acquire', 'POST',
+      expect.objectContaining({ sidecarId: 'test-session-sidecar', diagnostic: true, headless: true }),
+      expect.objectContaining({ timeoutMs: 10500 }),
     );
   });
 
@@ -4068,6 +4138,56 @@ describe('admin-api MCP project scope', () => {
     expect(managementApiMocks.managementApi.mock.calls.some(([path]) => path === '/api/app/config-changed')).toBe(true);
   });
 
+  it('checks installation only on explicit managed browser enable, without acquiring a browser', async () => {
+    const { handleMcpEnable, handleMcpList } = await import('./admin-api');
+    const configPath = join(scratch, '.myagents', 'config.json');
+    writeJson(configPath, { mcpEnabledServers: ['playwright'] });
+    const id = 'myagents-browser';
+    expect(handleMcpList().success).toBe(true);
+    expect(await handleMcpEnable({ id, scope: 'project' })).toMatchObject({ success: false, error: expect.stringContaining('globally') });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+    const ready = { state: 'ready', requiredRevision: 'r2', installedRevision: 'r2', installAuthorized: true };
+    for (const status of [{ state: 'never_installed' }, { ...ready, installedRevision: 'r1' }]) {
+      managementApiMocks.managementApi.mockResolvedValueOnce({ ok: true, status });
+      expect(await handleMcpEnable({ id, scope: 'both' })).toMatchObject({ success: false, error: expect.stringContaining('Skills & Tools') });
+      expect(readConfig().mcpEnabledServers).toEqual(['playwright']);
+    }
+    managementApiMocks.managementApi.mockResolvedValueOnce({ ok: true, status: ready });
+    expect(await handleMcpEnable({ id, scope: 'global' })).toMatchObject({ success: true });
+    expect(readConfig().mcpEnabledServers).toEqual(['playwright', id]);
+    const paths = managementApiMocks.managementApi.mock.calls.map(([path]) => path).filter(path => path?.startsWith('/api/browser/'));
+    expect(paths).toEqual(Array(3).fill('/api/browser/resource/status'));
+  });
+
+  it('preserves a paused legacy browser pair while changing other workspace tools and rejects reintroduction', async () => {
+    const { handleMcpEnable, handleMcpShow, handleStatus, handleAgentSet } = await import('./admin-api');
+    const workspacePath = join(scratch, 'browser-owner');
+    agentSessionMocks.agentDir = workspacePath;
+    const pair = ['playwright', 'myagents-browser'];
+    writeJson(join(scratch, '.myagents', 'config.json'), {
+      mcpServers: [{ id: 'custom', name: 'Custom', type: 'stdio', command: 'node' }],
+      mcpEnabledServers: ['playwright', 'custom'],
+      agents: [{ id: 'owner', name: 'Owner', enabled: true, workspacePath, mcpEnabledServers: pair }],
+    });
+    writeJson(join(scratch, '.myagents', 'projects.json'), [{
+      id: 'project', path: workspacePath, agentId: 'owner', mcpEnabledServers: ['playwright'],
+    }]);
+    expect(await handleStatus()).toMatchObject({ data: { workspaceMcp: { selection: pair, enabled: [], browserConflict: true } } });
+    expect(await handleMcpShow({ id: 'playwright' })).toMatchObject({ data: { enabled: { global: true, project: false } } });
+    expect(await handleMcpEnable({ id: 'custom', scope: 'project' })).toMatchObject({ success: true });
+    const saved = (readConfig().agents as { mcpEnabledServers: string[]; mcpServersJson: string }[])[0];
+    expect(saved.mcpEnabledServers).toEqual([...pair, 'custom']);
+    expect(JSON.parse(saved.mcpServersJson)).toEqual([expect.objectContaining({ id: 'custom' })]);
+    expect(sessionEngineMocks.updateMcpServers).toHaveBeenCalledWith([expect.objectContaining({ id: 'custom' })]);
+    expect(await handleStatus()).toMatchObject({ data: { workspaceMcp: { enabled: ['custom'] } } });
+    const set = (value: string[]) => handleAgentSet({ id: 'owner', key: 'mcpEnabledServers', value });
+    expect(await set(pair)).toMatchObject({ success: true });
+    expect(await set(['playwright'])).toMatchObject({ success: true });
+    expect(await set(pair)).toMatchObject({ success: false, error: expect.stringContaining('Select either') });
+    expect(await set(['myagents-browser'])).toMatchObject({ success: false, error: expect.stringContaining('globally') });
+    expect(readConfig()).toMatchObject({ agents: [{ mcpEnabledServers: ['playwright'] }] });
+  });
+
   it('preserves unrelated legacy selection IDs when changing one workspace default', async () => {
     const { handleMcpEnable } = await import('./admin-api');
     const workspacePath = join(scratch, 'legacy-mcp');
@@ -4268,7 +4388,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       path: '/tmp/workspace',
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [{
+    seedRows(scratch, [{
       id: 'session-1',
       agentDir: '/tmp/workspace',
       createdAt: new Date().toISOString(),
@@ -4280,7 +4400,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
     const result = await handleMcpRemove({ id: 'yuandian-law' });
     const config = readConfig();
     const project = readJson(join(scratch, '.myagents', 'projects.json'))[0];
-    const session = readJson(join(scratch, '.myagents', 'sessions.json'))[0];
+    const session = storedRows(scratch)[0];
     const agent = (config.agents as Array<Record<string, unknown>>)[0];
     const bot = (config.imBotConfigs as Array<Record<string, unknown>>)[0];
 
@@ -4341,14 +4461,14 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       path: '/tmp/workspace',
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [{
+    seedRows(scratch, [{
       id: 'session-1',
       agentDir: '/tmp/workspace',
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    mkdirSync(join(scratch, '.myagents', 'sessions.json.tmp'));
+    failWrites(scratch, true);
 
     const result = await handleMcpRemove({ id: 'yuandian-law' });
     const config = readConfig();
@@ -4373,7 +4493,7 @@ describe('admin-api MCP remove/disable legacy HTTP servers', () => {
       path: '/tmp/workspace',
       mcpEnabledServers: ['yuandian-law'],
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), []);
+    seedRows(scratch, []);
     managementApiMocks.managementApi.mockImplementationOnce(async () => {
       writeJson(join(scratch, '.myagents', 'config.json'), {
         mcpServers: [remoteHttp],
@@ -4738,6 +4858,34 @@ describe('admin-api Agent / Session discovery', () => {
     expect(JSON.stringify(listed)).not.toContain('do-not-expose');
   });
 
+  it('reports Team AI settings independently of the personal switch and template provenance', async () => {
+    writeJson(join(scratch, '.myagents', 'config.json'), { agents: [
+      { id: 'team', name: 'Team', enabled: false, teamHeartbeatIndependent: true, channels: [],
+        memoryAutoUpdate: { enabled: false } },
+      { id: 'legacy', name: 'Legacy', enabled: false, channels: [],
+        heartbeat: { enabled: true }, memoryEvolution: { enabled: false } },
+      { id: 'former', name: 'Former', enabled: true, channels: [] },
+    ] });
+    writeJson(join(scratch, '.myagents', 'projects.json'), [
+      { id: 'p1', name: 'Team', path: '/team', agentId: 'team', purpose: 'team-ai' },
+      { id: 'p2', name: 'Legacy', path: '/legacy', agentId: 'legacy', purpose: 'team-ai' },
+      { id: 'p3', name: 'Former', path: '/former', agentId: 'former', templateId: 'timo', templateSource: 'builtin' },
+    ]);
+    const { handleAgentList, handleAgentShow } = await import('./admin-api');
+    const listed = await handleAgentList();
+    expect(listed.data).toContainEqual(expect.objectContaining({ agentId: 'team', enabled: false, purpose: 'team-ai' }));
+    expect(listed.data).not.toContainEqual(expect.objectContaining({ agentId: 'former', purpose: 'team-ai' }));
+    expect((await handleAgentShow({ agentId: 'team' })).data).toMatchObject({
+      enabled: false, purpose: 'team-ai',
+      teamSettings: { heartbeat: true, memoryAutoUpdate: false, memoryEvolution: true },
+    });
+    expect((await handleAgentShow({ agentId: 'legacy' })).data).toMatchObject({
+      teamSettings: { heartbeat: false, memoryAutoUpdate: true, memoryEvolution: false },
+    });
+    const former = await handleAgentShow({ agentId: 'former' });
+    expect(former.data).not.toHaveProperty('teamSettings');
+  });
+
   it('returns visible Project-backed and legacy orphan Agents while marking only the selected Project Agent current', async () => {
     agentSessionMocks.agentDir = '/tmp/current-workspace';
     writeJson(join(scratch, '.myagents', 'config.json'), {
@@ -4806,7 +4954,7 @@ describe('admin-api Agent / Session discovery', () => {
     writeJson(join(scratch, '.myagents', 'projects.json'), [{
       id: 'project-1', name: 'Workspace', path: '/tmp/workspace', agentId: 'agent-1',
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [
+    seedRows(scratch, [
       {
         id: 'session-old', agentDir: '/tmp/workspace', title: 'Old',
         createdAt: '2026-07-01T00:00:00.000Z', lastActiveAt: '2026-07-01T00:00:00.000Z',
@@ -4868,7 +5016,7 @@ describe('admin-api Agent / Session discovery', () => {
       path: '/tmp/dsh-workspace',
       agentId: 'agent-dsh',
     }]);
-    writeJson(join(scratch, '.myagents', 'sessions.json'), [{
+    seedRows(scratch, [{
       id: 'session-dsh',
       agentDir: '/tmp/dsh-workspace',
       title: 'DSH Session',
@@ -4911,7 +5059,7 @@ describe('admin-api Agent workspace removal', () => {
     writeFileSync(join(workspace, 'keep.txt'), 'keep');
     const root = join(scratch, '.myagents');
     const session = { id: 'old-session', agentDir: workspace, title: 'Old chat', createdAt: '2026-08-01T00:00:00Z', lastActiveAt: '2026-08-01T00:00:00Z' };
-    writeJson(join(root, 'sessions.json'), [session]);
+    seedRows(scratch, [session]);
     writeJson(join(root, 'projects.json'), [{ id: 'project-1', name: 'Work', path: workspace, agentId: 'agent-1' }]);
     writeJson(join(root, 'config.json'), {
       defaultWorkspacePath: workspace,
@@ -4940,7 +5088,7 @@ describe('admin-api Agent workspace removal', () => {
     expect(readJson(join(root, 'projects.json'))).toEqual([]);
     expect(readConfig()).not.toHaveProperty('defaultWorkspaceProjectId');
     expect(readConfig().agents).toEqual([expect.objectContaining({ id: 'legacy-extra' })]);
-    expect(readJson(join(root, 'sessions.json'))).toEqual([expect.objectContaining({ ...session, projectId: 'project-1' })]);
+    expect(storedRows(scratch)).toEqual([expect.objectContaining({ ...session, projectId: 'project-1' })]);
     expect(readFileSync(join(workspace, 'keep.txt'), 'utf8')).toBe('keep');
   });
 
@@ -5063,7 +5211,7 @@ describe('0.5.19 startup cleanup of unlinked Agents', () => {
     const sessions = [{ id: 'old-chat', agentDir: workspace, title: 'Old chat' }];
     writeJson(join(root, 'config.json'), { agents: [orphan, ...retained] });
     writeFileSync(join(root, 'projects.json'), `\uFEFF${JSON.stringify(projects)}`);
-    writeJson(join(root, 'sessions.json'), sessions);
+    seedRows(scratch, sessions);
 
     await cleanupUnlinkedAgentsAtStartup(global, '0.5.18', token);
     await cleanupUnlinkedAgentsAtStartup(global, '0.5.20', token);
@@ -5077,7 +5225,7 @@ describe('0.5.19 startup cleanup of unlinked Agents', () => {
     await Promise.all([runCleanup(), runCleanup()]);
     expect(readConfig()).toMatchObject({ unlinkedAgentCleanup0519: true, agents: retained });
     expect(readFileSync(join(root, 'projects.json'), 'utf8')).toBe(`\uFEFF${JSON.stringify(projects)}`);
-    expect(readJson(join(root, 'sessions.json'))).toEqual(sessions);
+    expect(storedRows(scratch)).toEqual(sessions);
     expect(readFileSync(join(workspace, 'keep.txt'), 'utf8')).toBe('keep');
 
     const later = { id: 'later', name: 'Later', enabled: false };
@@ -5465,7 +5613,10 @@ describe('admin config discovery and MCP observations', () => {
       defaultProviderScope: 'global-fallback',
       sessionMcp: { scope: 'current-session', observation: 'unavailable' },
     } });
-    const snapshot = { sessionId: 'session-1', servers: [{ id: 'ready', state: 'ready' }, { id: 'failed', state: 'failed' }] };
+    const snapshot = { sessionId: 'session-1', servers: [
+      { id: 'ready', state: 'ready' }, { id: 'failed', state: 'failed' },
+      { id: 'playwright', state: 'ready', desired: false, errorCode: 'MCP_DISABLE_PENDING' },
+    ] };
     sessionEngineMocks.getStreamReplaySnapshot.mockReturnValue({ sessionId: 'session-1', mcpEffectiveSnapshot: snapshot });
     expect(await handleStatus()).toMatchObject({ data: { activeMcpInSession: 1, sessionMcp: { observation: 'current' } } });
     sessionEngineMocks.getStreamReplaySnapshot.mockReturnValue({ sessionId: 'session-2', mcpEffectiveSnapshot: snapshot });
@@ -5496,6 +5647,23 @@ describe('Record details and deletion owner routing', () => {
 });
 
 describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show', () => {
+  it('requires a source for colliding IDs before materializing a workspace', async () => {
+    const path = join(scratch, '.myagents', 'templates', 'timo');
+    mkdirSync(path, { recursive: true });
+    writeJson(join(scratch, '.myagents', 'templates.json'), [{ id: 'timo', name: 'Imported', path }]);
+    const { handleAgentTemplates, handleAgentCreate } = await import('./admin-api');
+    const result = await handleAgentTemplates();
+    expect(result.data).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'timo', source: 'builtin' }),
+      expect.objectContaining({ id: 'timo', source: 'user' }),
+    ]));
+    const request = { name: 'test', template: 'timo' };
+    expect(await handleAgentCreate(request)).toMatchObject({ success: false, code: 'TEMPLATE_AMBIGUOUS' });
+    expect(await handleAgentCreate({ ...request, template: 'mino', templateSource: 'user' }))
+      .toMatchObject({ success: false, code: 'TEMPLATE_NOT_FOUND' });
+    expect(managementApiMocks.managementApi).not.toHaveBeenCalled();
+  });
+
   it('lists built-in mino and safe user templates while ignoring templates outside ~/.myagents/templates', async () => {
     const templatesRoot = join(scratch, '.myagents', 'templates');
     const validTpl = join(templatesRoot, 'research-kit');
@@ -5533,7 +5701,9 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
     process.env.HOME = safeHome;
     try {
       mkdirSync(join(safeHome, '.myagents'), { recursive: true });
-      writeJson(join(safeHome, '.myagents', 'config.json'), { defaultPermissionMode: 'auto', agents: [] });
+      writeJson(join(safeHome, '.myagents', 'config.json'), {
+        defaultPermissionMode: 'auto', agents: [], newAgentIntegratedRuntime: 'dsh', showDevTools: false,
+      });
       writeJson(join(safeHome, '.myagents', 'projects.json'), []);
       const { handleAgentCreate } = await import('./admin-api');
 
@@ -5566,6 +5736,8 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
         id: createdData.agentId,
         name: 'Code Reviewer',
         enabled: false,
+        runtime: 'dsh',
+        runtimePreference: { family: 'integrated', id: 'dsh' },
       });
 
       // Repeating with the same name must fail closed with WORKSPACE_ALREADY_EXISTS (never create -2).
@@ -5666,6 +5838,56 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
         expect.objectContaining({
           templateSource: 'builtin',
           templateId: 'mino',
+        }),
+      );
+
+      const team = await handleAgentCreate({ name: 'Team Bot', template: 'timo', runtime: 'dsh' });
+      expect(team.success, team.error).toBe(true);
+      const teamId = (team.data as Record<string, unknown>).agentId;
+      expect(team.data).toMatchObject({ created: true, purpose: 'team-ai', templateId: 'timo' });
+      expect(readJson(join(safeHome, '.myagents', 'projects.json'))).toContainEqual(
+        expect.objectContaining({ agentId: teamId, purpose: 'team-ai', templateSource: 'builtin' }),
+      );
+      const teamConfig = JSON.parse(readFileSync(join(safeHome, '.myagents', 'config.json'), 'utf8')) as Record<string, unknown>;
+      expect(teamConfig.teamAiPanelEnabled).toBe(true);
+      expect(teamConfig.agents).toContainEqual(expect.objectContaining({
+        id: teamId,
+        teamHeartbeatIndependent: true,
+        heartbeat: expect.objectContaining({ enabled: true }),
+        memoryAutoUpdate: expect.objectContaining({ enabled: true }),
+        memoryEvolution: expect.objectContaining({ enabled: true }),
+      }));
+      expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
+        '/api/agent/reload-config', 'POST', { agentId: teamId, patch: { reconcilePrimaryMode: true } },
+        expect.anything(),
+      );
+
+      managementApiMocks.managementApi.mockImplementation(async (path?: string, _method?: string, body?: unknown) => {
+        if (path === '/api/agent/reload-config') return { ok: false, error: 'offline' };
+        if (path !== '/api/workspace/materialize-template') return { ok: true };
+        const destPath = (body as { destPath: string }).destPath;
+        mkdirSync(destPath, { recursive: true });
+        return { ok: true, path: destPath };
+      });
+      const pendingTeam = await handleAgentCreate({ name: 'Offline Team', template: 'timo' });
+      expect(pendingTeam).toMatchObject({
+        success: false,
+        code: 'TEAM_AI_SETUP_DEFERRED',
+        data: { created: true, purpose: 'team-ai' },
+        error: expect.stringContaining('was created'),
+      });
+
+      const imported = join(safeHome, '.myagents', 'templates', 'timo');
+      mkdirSync(imported, { recursive: true });
+      writeJson(join(safeHome, '.myagents', 'templates.json'), [{ id: 'timo', name: 'Personal', path: imported }]);
+      const personal = await handleAgentCreate({
+        name: 'Personal Template', template: 'timo', templateSource: 'user',
+      });
+      expect(personal.success, personal.error).toBe(true);
+      expect(personal.data).not.toMatchObject({ purpose: 'team-ai' });
+      expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
+        '/api/workspace/materialize-template', 'POST', expect.objectContaining({
+          sourcePath: imported, templateSource: 'user',
         }),
       );
 

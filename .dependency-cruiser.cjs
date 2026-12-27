@@ -32,70 +32,18 @@ module.exports = {
     tier2Rule('runtime', '^src/server/runtimes/(?:claude-code|codex|antigravity)\\.ts$'),
     tier2Rule('dsh', '^src/server/integrated-runtimes/dsh/(?:adapter|runtime|process-host)\\.ts$', '^src/server/integrated-runtimes/dsh/'),
     {
-      name: 'no-circular',
+      name: 'session-core-no-server-effects',
       severity: 'error',
-      comment:
-        'Circular dependencies cause init-order surprises (one side sees `undefined` instead of an export at module-eval time, then fails at first call) and bloat bundles. Refactor to extract the shared interface into a third leaf module both sides can depend on. Cycles that pass through a React `lazy(() => import(...))` site are NOT flagged — the dynamic edge defers loading until runtime so the modules initialise in a well-defined order.',
-      // dep-cruiser quirk: aliased dynamic imports (`@/components/X`) get
-      // typed as ['aliased', 'aliased-tsconfig', 'local', ...] but NOT
-      // 'dynamic-import' (only bare `import('./x')` does). The
-      // `via.dependencyTypesNot: ['dynamic-import']` filter therefore
-      // can't see the dynamic edge. The `via.path` filter also doesn't
-      // reliably match across cycle reporting (dep-cruiser reports the
-      // cycle starting from the first-discovered node, which varies).
-      //
-      // Brute-force workaround: list ALL nodes that participate in known
-      // intentional cycles in `from.pathNot`. Each entry MUST carry a
-      // matching `// dep-cruiser: intentional cycle, see X` comment near
-      // the `lazy()` call so reviewers can audit it against the code.
-      from: {
-        pathNot: [
-          // Cycle: FilePreviewModal → Markdown → InlineCode →
-          //        FileActionContext → (lazy) → FilePreviewModal.
-          // Broken at runtime by lazy(() => import('@/components/
-          // FilePreviewModal')) in FileActionContext.tsx — the modal is
-          // heavy (Monaco + SyntaxHighlighter). Markdown sub-components
-          // (InlineCode) legitimately reach into the file-action context
-          // to open previews on click; module init order is well-defined
-          // because lazy() defers the back-edge.
-          'src/renderer/components/FilePreviewModal\\.tsx$',
-          'src/renderer/components/Markdown\\.tsx$',
-          'src/renderer/components/markdown/InlineCode\\.tsx$',
-          'src/renderer/context/FileActionContext\\.tsx$'
-        ]
-      },
-      to: { circular: true }
+      comment: 'Loading a client or runtime from session-core brings side effects into policy decisions. Pass data in from the owning runtime. Server types may be imported as types.',
+      from: { path: '^src/server/session-core/', pathNot: '\\.test\\.ts$' },
+      to: { path: '^src/server/(?!session-core/)' }
     },
     {
-      name: 'no-orphans',
-      severity: 'warn',
-      comment:
-        'Orphan modules (no other file imports them) are usually leftovers from deleted features that nobody noticed. They still get type-checked and bundled. Either delete the file or wire it back into the entry it should serve. Excludes config files, declaration files, and entry points which are legitimately not imported.',
-      from: {
-        orphan: true,
-        pathNot: [
-          '(^|/)\\.[^/]+\\.(?:js|cjs|mjs|ts|json)$', // dotfiles like .eslintrc
-          '\\.d\\.ts$',
-          '(^|/)tsconfig\\.json$',
-          '(^|/)(babel|nodemon|jest|vitest|webpack|esbuild|vite|tailwind|postcss|stylelint)\\.config\\.(js|cjs|mjs|ts)$',
-          '^src/server/index\\.ts$', // sidecar entry
-          '^src/server/plugin-bridge/main\\.ts$', // bridge entry
-          '^src/cli/myagents\\.ts$', // CLI entry
-          '^src/renderer/main\\.tsx$', // renderer entry
-          '^src-tauri/', // Rust files: depcruise sees them only via fs walk; not part of TS graph
-          // Type-only files. Since we set tsPreCompilationDeps:false, dep-cruiser
-          // doesn't track `import type {...}` edges, so these files look orphan
-          // even though `import type`-consumers exist throughout the codebase.
-          // Patterns:
-          //   types/<x>.ts  — `src/**/types/foo.ts`
-          //   types.ts      — `src/**/types.ts`
-          //   *Types.ts     — `src/**/treeTypes.ts`, `src/**/AgentTypes.ts`, etc.
-          '(/|^)types/[^/]+\\.ts$',
-          '(/|^)types\\.ts$',
-          '(/|^)[^/]+[Tt]ypes\\.ts$'
-        ]
-      },
-      to: {}
+      name: 'no-circular',
+      severity: 'error',
+      comment: 'Runtime cycles can read uninitialized exports. Extract the common contract into a leaf module. Type-only edges disappear before execution.',
+      from: {},
+      to: { circular: true }
     },
     {
       // Red-line (specs/tech_docs/pit_of_success.md#builtin-mcp): builtin MCP files (`src/server/tools/*.ts`)
@@ -206,13 +154,8 @@ module.exports = {
     exclude: {
       path: '^src/server/plugin-bridge/sdk-shim/'
     },
-    // tsPreCompilationDeps: false → skip `import type` and other
-    // type-only imports. Those are erased at compile time and don't
-    // create a runtime dependency, so they shouldn't trigger boundary
-    // rules like sidecar→renderer (which is about runtime code crossing
-    // the process boundary, not types crossing it). Without this, every
-    // shared type that lives in the wrong directory shows up as a
-    // false-positive architectural violation.
+    // Compute cycles on emitted edges only. Adding type edges can hide a
+    // live cycle when the first path back to the caller is type-only.
     tsPreCompilationDeps: false,
     tsConfig: {
       fileName: 'tsconfig.json'

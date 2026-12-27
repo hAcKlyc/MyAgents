@@ -29,6 +29,7 @@ const simpleInputHandle = vi.hoisted(() => ({
   getQueryContext: vi.fn(() => ({})),
   getCurrentValue: vi.fn(() => ''),
   getImages: vi.fn(() => []),
+  hasPendingImports: vi.fn(() => false),
 }));
 
 const nativeFileDrop = vi.hoisted(() => ({
@@ -269,6 +270,22 @@ describe('BrandSection', () => {
     await waitFor(() => expect(input).toHaveAttribute('data-scheduled', 'false'));
   });
 
+  it.each(['replace', 'replace and unmount', 'unmount'])('distinguishes standalone draft replacement from leaving the page (%s)', mode => {
+    const onSend = vi.fn().mockReturnValue(new Promise<boolean>(() => {}));
+    const { unmount } = renderBrandSection({ onSend });
+    const stage = () => {
+      fireEvent.click(screen.getByText('open goal'));
+      fireEvent.click(screen.getByText('stage schedule'));
+    };
+    stage();
+    fireEvent.click(screen.getByText('submit draft'));
+    const readDraft = onSend.mock.calls[0][4];
+    expect(readDraft()).toBe('active');
+    if (mode !== 'unmount') stage();
+    if (mode !== 'replace') unmount();
+    expect(readDraft()).toBe(mode === 'unmount' ? 'detached' : 'canceled');
+  });
+
   it('prevents replacing a quoted draft with a prompt-only schedule', () => {
     simpleInputHandle.getQueryContext.mockReturnValueOnce({
       sessionQuotes: [{ kind: 'session', sessionId: 'source', title: 'Earlier chat' }],
@@ -361,6 +378,22 @@ describe('BrandSection', () => {
     fireEvent.click(screen.getByRole('button', { name: /配置模型供应商/ }));
 
     expect(onGoToSettings).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers the runtime picker for an unconfigured default workspace only in chat mode', () => {
+    taskCenterMock.available = true;
+    const onChooseRuntime = vi.fn();
+    const { onGoToSettings } = renderBrandSection({ onChooseRuntime });
+    fireEvent.click(screen.getByRole('button', { name: '选择运行环境' }));
+    expect(onChooseRuntime).toHaveBeenCalledOnce();
+    expect(onGoToSettings).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'record mode' }));
+    expect(screen.queryByText('选择运行环境')).toBeNull();
+  });
+
+  it('does not ask CLI users for provider credentials', () => {
+    renderBrandSection({ usesExternalRuntimeControls: true, activeRuntime: 'codex' });
+    expect(screen.queryByText(/配置模型供应商/)).toBeNull();
   });
 
   it('opens the Goal preset from the launcher slash action', () => {

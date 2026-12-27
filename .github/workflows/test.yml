@@ -44,7 +44,9 @@ jobs:
       - run: npm run build:server
       - run: npm run build:bridge
       - run: npm run build:cli
-      - run: npm run build:web
+      # pretypecheck already checked the patches. Both preset suites run
+      # in unit/dom above. Keep the emitted CSS check after Vite.
+      - run: npm run build:web:bundle
 
   # Rust gate: cargo test plus project redline Clippy rules. We only deny
   # disallowed_methods/macros here; ordinary Clippy warnings stay non-fatal
@@ -96,6 +98,7 @@ jobs:
           printf 'ci placeholder\n' > src-tauri/resources/tsx-runtime/.ci-placeholder
           printf 'ci placeholder\n' > src-tauri/resources/nodejs/.ci-placeholder
           printf 'ci placeholder\n' > src-tauri/resources/integrated-runtimes/dsh/.ci-placeholder
+          printf 'ci placeholder\n' > src-tauri/resources/browser-worker.mjs
           printf 'ci placeholder\n' > src-tauri/resources/playwright-control/@playwright/mcp/.ci-placeholder
           printf 'ci placeholder\n' > src-tauri/resources/playwright-control/playwright/.ci-placeholder
           printf 'ci placeholder\n' > src-tauri/resources/playwright-control/playwright-core/.ci-placeholder
@@ -159,6 +162,7 @@ jobs:
           Set-Content src-tauri/resources/nodejs/.ci-placeholder 'ci placeholder'
           Set-Content src-tauri/resources/integrated-runtimes/dsh/.ci-placeholder 'ci placeholder'
           Set-Content src-tauri/resources/cli/.ci-placeholder 'ci placeholder'
+          Set-Content src-tauri/resources/browser-worker.mjs 'ci placeholder'
           Set-Content src-tauri/resources/playwright-control/@playwright/mcp/.ci-placeholder 'ci placeholder'
           Set-Content src-tauri/resources/playwright-control/playwright/.ci-placeholder 'ci placeholder'
           Set-Content src-tauri/resources/playwright-control/playwright-core/.ci-placeholder 'ci placeholder'

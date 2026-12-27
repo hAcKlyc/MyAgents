@@ -4,20 +4,24 @@
 
 ## 职责分工与生命周期
 
-- **Chromium 资源管理**：Rust `browser_resource.rs` 按随 App 发布的 `managed-browser-runtime.json`（每平台锁定一份官方有头 Chromium 归档）负责安装、校验与发布可执行路径。首次安装由用户在工具卡触发，已有可信安装记录时可随 App 要求更新；Global Sidecar 直接消费 Rust 发布的路径。托管工具目录移除上游 `browser_install`，直接调用时返回产品安装入口；普通 Playwright preset 沿用自身资源规则。
-- **能力校验与会话绑定**：Rust `BrowserRuntimeAuthority` 按 Product Session、workspace 与调用来源/宿主进程代次校验能力凭证。Host 的懒加载 Context 获取器与工具后处理均读取当前连接绑定；临时会话转为正式会话时同步迁移已排队的 checkpoint 定时器。正在创建/关闭的 Context 或归属冲突均保留 rekey 互斥围栏，禁止猜测合并。
-- **共享浏览器与重连窗口**：Global Sidecar `BrowserContextRegistry` 持有共享 Chromium 实例及按 Product Session 隔离的 Context，每个 MCP backend 仅借用 Context。传输断开后保留 15 秒重连窗口，真正关闭由 Registry 统一负责。关闭 Playwright 自带的 SIGINT / SIGTERM 处理器，进程信号退出前先完成产品侧排空与状态保存。
-- **借用代理资源清理**：借用代理追踪事件监听器与路由，清理单个 backend 不得关闭底层 Context。Page 关闭时释放该页监听记录，`once` 触发后立即移除追踪记录；选择/排序引用由真实 Context 的 Page-close 观察器清理，跨越 backend 断开后的重连窗口。
+1. 全局可以同时启用两个工具。具体会话、Agent 默认或任务只选择一个。对历史双选先暂停两项，再与全局可用范围相交，保留存量选择供修正。任务缺省跟随、显式空集合和显式列表分别处理。
+2. Rust `browser_resource.rs` 按 `managed-browser-runtime.json` 管理官方 Chromium。用户从工具卡主动安装，完成后手动开启。检查浏览器是独立操作，托管自检经 Rust 创建无登录的临时分配，标准自检使用独立临时环境。自检通过需读回本地页内容并关闭。持久配置或外部浏览器仅检查配置。读取状态或申请新分配时，以同一份安装记录复核授权、版本和可执行文件，缺件后提供修复入口。读取不会启动下载，迟到的检查不能覆盖安装进度。文件的轻量检查无法代替真正启动浏览器。
+3. Runtime 将 `myagents-browser` 的产品标记 `__browser_host__` 换成本 Session 既有端口上的 `/mcp/playwright`。凭据只用于该代 Runtime 的本地发现和调用。入口核验 Host、Origin、Bearer 与 MCP ID。列目录、GET 和初始化不分配浏览器。Global 不运行 MCP 执行入口。
+4. `session-engine/browser-execution.ts` 根据当前轮次、产品会话和配置核对授权。`browser-host/session-browser.ts` 管理同一会话的操作顺序、截止时间、人工接管与最后业务连接断开后的 15 秒宽限。首次真正用页由 Rust 验证实际 Sidecar 出生代次、owner、产品会话及工作区，返回精确的分配 ID 和访问凭据。控制操作由 Tab API 经 Rust 转发，绑定产品会话和本次页面实例。接管时保留页面，交回前重新识别标签。
+5. Rust `browser_runtime_authority.rs` 按资源版本和有头模式管理 Worker，启动时预留槽位。每组一个 Node 进程，一套 Chromium，最多五个会话。十路同模式从空池启动，在预算允许时使用两组。每份分配按需创建一条 Node 执行线程，在单独的 Playwright 连接中持有一个 Context。同步脚本阻塞限于所在执行线程。浏览器主进程或 Worker 退出会使同组旧页面失效。
+6. `worker.ts` 只接受本机内层调用。`worker-allocation.ts` 监督线程和重操作并发，`worker-execution.ts` 对接真实 MCP，核对目录、页面引用、弹窗与保存结果。Rust 独立监督 Worker 及其子进程、冷却、容量和空组回收。恢复由新需求触发，保留本次窗口模式，旧句柄和提交不能重放。无头首开失败后，快照等操作不会启动可见窗口。下一次导航省略模式时仍使用无头，首次分配成功前允许显式更改，关闭后重新取默认值。Rust 在来源结束时收回分配，关闭前端 Tab 不等于结束所有 owner。
 
 ## Runtime 接入与侧栏边界
 
 ### 各 Runtime 接入
 
-Claude Agent SDK（`builtin`）、托管 Codex（`Managed Codex`）、Integrated DSH 与 Antigravity CLI 在各自适配器中，将 `myagents-browser` 的 `__browser_host__` 产品标记解析为 Rust 签发的 HTTP 能力凭证（Antigravity 在建立或恢复会话时经 CLI 的 ACP HTTP MCP 能力接入）。
-
-Integrated DSH 在首次启动、恢复与运行时扩展替换中共用 `projectDshManagedBrowser`：先以标准 Product Session ID 完成会话归属确认，再申请凭证，禁止使用 DSH 内部原生 Session ID；已有会话的 MCP 选择无需迁移。在下一轮 Root turn 开始前，扩展管理模块沿串行替换边界刷新浏览器组件与请求级凭据，不重新扫描磁盘 Skill、也不重复触发全量能力发现；真实 `Authorization` 仅存于当次进程代次的反向凭据绑定中，不写入公开快照、命令行参数或配置文件，获取失败仅降级为单组件诊断（扩展平面细节见 [DSH 集成指南](./myagents_dsh_integrated_runtime.md#6-prompt-与扩展)）。
-
-普通 Playwright preset 沿用自身启动参数与环境，托管浏览器不读取侧栏 WebView 的 Cookie。
+- 内置 Claude SDK 按 Query 生成发现凭据。托管 Codex 和系统 Codex 按独立来源接入，优先使用原生线程和服务名定向观察。旧系统 Codex 会话保留原选择版本规则。Antigravity 依赖原生 ACP 能力与可确认的清单。系统 Claude Code CLI 不自动注入这两个产品工具。
+- Integrated DSH 通过 `projectDshManagedBrowser` 在启动、恢复和扩展替换时核准 Product Session。凭据只存于当代反向绑定，不能写入公开快照或启动参数。参见 [DSH 集成指南](./myagents_dsh_integrated_runtime.md#6-prompt-与扩展)。本地开发的上游改动只有经过正式依赖交接后才进入发行产物。
+- 标准 `playwright` 经 `utils/mcp-command.ts` 启动随包 CLI。仅缺省参数添加 `--isolated`，显式空列表保留持久语义。浏览器二进制按 CLI 参数解析，缺失时不切换到托管。持久目录由原生浏览器加锁，应用不清锁。
+- 同一会话开文件和标准浏览器时，Claude SDK、Codex 和 ACP 分别申请普通工具和浏览器的启动名额。文件就绪不能代替浏览器就绪。没有逐服务报告的 ACP 按连接释放或原租约到期结算。原生同名服务沿用原生身份。
+- 内置 Claude 已预热并注册的标准 Playwright 可在首轮使用。冷启动时 SDK 的 `setMcpServers` 与工具权限 Hook 共用控制流，握手挂起会拖住文件工具。等前台轮次、后台工作和待派发输入均结束后再接入。冷启动的单轮任务因此可能用不到标准工具。下次有新输入而握手未完成时，只在交给 SDK 前短暂等待，超时则换掉空闲实例，保留尚未交付的输入。
+- Codex 调用出现原生传输故障后，定向查询可能返回旧工具清单。旧计数不能恢复就绪。普通网页操作失败和传输故障分别处理。
+- 两种预设的连接状态以原生观察为准。未报告、故障、停用中与实际打开页面分开呈现。对话仍可继续使用其他已就绪工具。
 
 ### 侧栏 `BrowserPanel` 边界
 
@@ -27,13 +31,20 @@ Integrated DSH 在首次启动、恢复与运行时扩展替换中共用 `projec
 
 ## MCP 取消与请求收尾
 
-当前安装版 Playwright MCP 不会将协议层的取消信号透传给底层工具。若直接转发 `notifications/cancelled`，协议层会抑制最终响应，导致 JSON HTTP 请求在工具结束后仍永不返回。
+- 以连接及带类型的 JSON-RPC ID 匹配取消。支持旧协议批消息时逐条登记，新版不支持的批次整批拒绝。DELETE 先停接新请求、取消相关等待、限时排空 POST，再关闭 transport。发现连接断开不释放其他业务连接。SDK 的 JSON 响应回收补丁由 `scripts/patch-mcp-json.mjs` 核对 ESM 和 CJS 原文件摘要。
+- 请求入队时记录轮次、执行根和当前文档代次。脚本、链接、后退或切换标签使目标变化时，旧引用和排队的按键都须重新确认目标。首次脚本取得页面前排队的变更也不能跨页执行。
+- 脚本触发弹窗时，模型会收到处理提示。弹窗响应须来自同一连接和执行轮次。按提示传 `modalRef`，同类首个同步弹窗兼容省略，之后须精确匹配。两次调用之间自行弹出的对话框，在下一次工具操作时提供当前引用，拦下的原操作不自动执行。只有匹配的弹窗响应或停止才能越过普通操作，必须等真实回调结束才放行。
+- 交回时按实际页面对象重新定位，保存和快照返回后都复核目标。关页导致相邻标签补位时继续保持人工控制。周期任务终态收回本轮新开的无人使用页，已接管的页面和原本打开的桌面页面保留。Goal 正常延续可继续用页，未决步骤退场不清除原有记录。
+- 旧进程无法确认关闭时，在原有关闭期限内等待 Rust 监督器证明该分配已退场。等待期间不重复派发业务操作。无法确认仍计入容量，异常退场计入冷却。
+- 接管等待超时只暂停新操作，用户可再接管或明确关闭页面。只有已确认人工持有能跨越 15 秒断连宽限。交回确认包丢失时向同一分配核对实际页面。执行超时或取消时退回分配并核对 Context 退出。释放应答丢失保留原标识，确认退场前不得重开。无法证实释放时由 Rust 隔离所在组。
+- `SessionStore.updateBrowserExecutionMarker` 在首次可能改变外部状态前，向当前会话写入原执行归属的摘要。遇到中断保留未决事实，同一执行不得自行重做。正常清除需要可信的原生工具结果与完成终态。未决事实不携带网页内容、参数、账号或凭据。此保护覆盖产品可识别的托管操作，无法保证任意脚本或外部网站恰好执行一次。
 
-为此，Host 在公开 transport 的收发边界记录未完成的 request ID 及其 acquisition signal：
+- Worker 报脚本异常不能证明网页未提交。网页结果未知时禁止同一执行再次变更，仍可核查存活页。若产品已有正常结果，但交付失败、断开时仍无原生收件或收到错误回执，标记为交付未确认。HTTP 写完本身不足以清除持久标记。独立新请求不继承旧执行的提示。取消时立即切断旧页面的分配，后续导航在确认退出后执行。旧 HTTP 回包断开仅影响原执行的等待者。
+- 托管点击、按键、输入、填表、选择、拖动、上传、处理弹窗和脚本求值都可能触发提交。Worker 若因回包上限裁掉这类操作的正文，会保留可交付的前缀并提示交付未确认，即便截断的只是自动附带的页面快照。这可能保守地暂停同一执行后续网页变更。可以用 `browser_snapshot` 核对原页，其他工具可继续。导航、主动快照与省略截图预览沿用各自的限量策略。配套 DSH 对托管正文另验 128 KiB UTF-8 总预算，不能把超出的部分静默当作已收件。
 
-- 合法取消仅匹配同一连接上的对应 `tools/call`（即使取消通知与调用同批且早于懒加载工厂到达也会保留取消标记）；已开始执行的工具继续自然完成并返回正常终态，协议层不再因取消通知静默吞掉回复，请求计数在 HTTP 等待结束后释放。
-- 扩展替换、能力回收、`DELETE` 与应用关闭走同一停用入口：先取消连接的 acquisition signal，再等待在途操作排空（即便工具已入队而懒加载工厂尚未挂载等待器，后续获取也能读到取消状态）。批量消息遵循同一传输策略。
-- 取消请求不等于强杀正在执行的 Playwright 操作；Host 不会提前伪造完成，也不会在仍有在途操作时销毁对应 Context。
+## 长页面与历史
+
+随包控制代码按原文件摘要验证后再构建，升级时重审 `scripts/playwright-control-patches.mjs`。单页的网络、控制台各保留最多 500 行、2 MiB 的可显示数据。超限时提示省略数量。托管和随包标准 stdio 对控制台的非元素参数单独计数，沿用 Playwright 的普通回收上限（每连接约一万个），淘汰时一并释放 Chromium 远端对象。长期保留 `consoleMessage.args()` 的脚本应尽快读取值，最旧的参数可能已被回收。普通脚本句柄和元素句柄仍使用锁版原规则。自定义 MCP 使用自己的依赖。
 
 ## 登录状态保存与兼容
 
@@ -43,8 +54,8 @@ Integrated DSH 在首次启动、恢复与运行时扩展替换中共用 `projec
 
 ## 工具能力与验证
 
-托管工具保留 `browser_run_code` 与既有文件工具，沿用现有文件访问与 roots 行为。借用 Page 代理用于生命周期管理，不构成针对任意 Playwright 脚本的对象访问隔离承诺。
+首次导航可选 `headless`，默认有头。显式关闭后才重新选模式。无头可读快照和截图，人工操作需先说明关页风险。默认工作区产物放在 `.myagents/browser-artifacts/<产品会话>/`。托管保留 `browser_run_code`，现有权限和信任边界仍然适用。执行线程负责调度与故障隔离，不能作为任意脚本的安全沙箱。
 
-- `browser-host.lifecycle.unit.test.ts`：结合真实安装版 MCP、生产 Host / Registry 及合成 Context / 资源服务，验证取消、重试、会话归属切换、目录与直接调用。
-- Registry 单测覆盖快照交错与页面释放；Rust 单测覆盖分区 Cookie 实体与 Schema 迁移。
-- 打包与 API 检查锁定上游版本及资源图；正式发布验收仍需在各目标平台使用锁定 Chromium 产物实机运行。
+- `node scripts/build-browser-worker.mjs` 生成开发和发行 Worker。目录基线由 `node scripts/browser-catalog.mjs` 核对。控制包补丁随锁版维护，变更时复测标准 CLI、托管线程、弹窗、引用和进程树。
+- `src/server/browser-host/` 单测覆盖连接、取消、权限、存储及生命周期。设定 `MYAGENTS_BROWSER_SMOKE_EXECUTABLE` 指向隔离测试可执行文件后，在回环环境运行 `gateway.integration.test.ts` 与 `scripts/browser-worker.test.mjs`。Rust 进程测试单独验证故障监督。
+- `MYAGENTS_BROWSER_STRESS=1 node --expose-gc --test scripts/browser-json-transport.test.mjs` 核对保留连接时的 JSON 响应映射。版本交付还需要在各目标系统上复核桌面接入、资源、完整进程树和长时间运行。

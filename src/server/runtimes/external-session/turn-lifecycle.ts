@@ -1,3 +1,4 @@
+import { settleBrowserTurn } from '../../browser-host/execution';
 import { TurnFinalizationGate } from '../external-turn-finalization';
 import { decideSessionCompleteErrorAction } from '../external-abort-policy';
 import { isFailureStop, type ExternalStopReason } from './lifecycle';
@@ -54,6 +55,7 @@ let currentTurnChannelDeliveryState: ExternalTurnChannelDeliveryState = {
   pendingAssistantDeliveries: [],
 };
 let currentTurnBinding: {
+  browserRoot?: string;
   retryHistoryScope?: string;
   queueId: string;
   owner?: TurnOwner;
@@ -263,8 +265,25 @@ export function bindExternalTurn(
   owner?: TurnOwner,
   onTerminal?: TurnTerminalObserver,
   retryHistoryScope?: string,
+  browserRoot?: string,
 ): void {
-  currentTurnBinding = { queueId, owner, onTerminal, retryHistoryScope };
+  currentTurnBinding = { queueId, owner, onTerminal, retryHistoryScope, browserRoot };
+}
+
+// A promotion may belong to a later request waiting for this turn to settle.
+export function boundBrowserExecution() {
+  const binding = currentTurnBinding;
+  return binding?.browserRoot && !turnCompleted
+    ? { turnId: binding.queueId, root: binding.browserRoot }
+    : null;
+}
+
+// The promoted input may be for the next Task. A recovered DSH operation
+// without a current binding cannot claim its owner.
+export function boundBrowserTurnOwner(operationId: string) {
+  return currentRuntimeTurnAnchor?.clientOperationId === operationId
+    ? currentTurnBinding?.owner
+    : undefined;
 }
 
 export function externalRetryHistoryScope(): string | undefined {
@@ -343,6 +362,7 @@ export function recordExternalSessionCompletionTerminal(params: {
     origin: currentTurnActivityFacts?.origin ?? UNKNOWN_SESSION_ORIGIN,
     status: params.status,
   };
+  settleBrowserTurn(lastSessionCompletionTerminal);
   return lastSessionCompletionTerminal;
 }
 

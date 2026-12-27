@@ -1,9 +1,12 @@
+import { applyBuiltinBrowserExecutionToolToggle, browserPresetUnavailableReason, hasBrowserSelectionConflict } from '@/../shared/browserTools';
+import { useBrowserResourceReady } from '@/hooks/useBrowserResourceReady';
 import { GroupedModelList, groupModelRows } from '@/components/GroupedModelList';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { SessionMetadata } from '@/api/sessionClient';
 import { ChannelPlatformIcon } from '@/components/AgentSettings/channelPlatform';
 import ContextMenu, { type ContextMenuItem } from '@/components/ContextMenu';
+import ConfirmDialog from '@/components/ConfirmDialog';
 import RuntimeSelector from '@/components/RuntimeSelector';
 import { useConfigData } from '@/config/useConfigData';
 import { useRuntimeDetections } from '@/hooks/useRuntimeDetections';
@@ -45,21 +48,20 @@ export type TeamNote = { tone: 'ok' | 'err' | 'info'; text: string; scope: 'conf
 export type TeamPending = { key: string; kind: TeamAction['kind'] | 'approveGroup' | 'rejectGroup'; sessionId?: string };
 /** Execute a Team AI action; the page owns feedback. `done` is the success text. */
 export type RunTeamAction = (action: TeamAction, done: string) => Promise<TeamActionResult | null>;
-export type ConfirmRequest = { title: string; message: string; confirmText: string; onConfirm: () => void };
 
 const toolTotal = (config: TeamPeerProfile) =>
   (config.mcpEnabledServers?.length ?? 0) + (config.enabledPluginIds?.length ?? 0) + (config.enabledOfficialToolIds?.length ?? 0);
 
-export function PeerDetail({ agentId, row, sessions, states, pending, note, run, review, confirm, onOpen, onEnable, onBack }: {
+export function PeerDetail({ agentId, row, sessions, states, writesBusy, pending, note, run, review, onOpen, onEnable, onBack }: {
   agentId: string;
   row: PeerRow;
   sessions: SessionMetadata[];
   states: TeamSessionState[];
+  writesBusy: boolean;
   pending: TeamPending | null;
   note: TeamNote | null;
   run: RunTeamAction;
   review: (decision: 'approve' | 'reject') => void;
-  confirm: (request: ConfirmRequest) => void;
   onOpen: (session: SessionMetadata) => void;
   onEnable: () => void;
   onBack: () => void;
@@ -91,8 +93,8 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
         </div>
         {peer.sourceType === 'group' && peer.access === 'pending' && (
           <div className="ml-auto flex w-full shrink-0 justify-end gap-2 @[480px]/team-ai:w-auto" aria-busy={pending?.kind === 'approveGroup' || pending?.kind === 'rejectGroup'}>
-            <button className={secondaryButton} disabled={!!pending} onClick={() => review('reject')}>{t(pending?.kind === 'rejectGroup' ? 'teamAi.access.processing' : 'teamAi.access.reject')}</button>
-            <button className={primaryButton} disabled={!!pending} onClick={() => review('approve')}>{t(pending?.kind === 'approveGroup' ? 'teamAi.access.processing' : 'teamAi.access.allow')}</button>
+            <button className={secondaryButton} disabled={writesBusy} onClick={() => review('reject')}>{t(pending?.kind === 'rejectGroup' ? 'teamAi.access.processing' : 'teamAi.access.reject')}</button>
+            <button className={primaryButton} disabled={writesBusy} onClick={() => review('approve')}>{t(pending?.kind === 'approveGroup' ? 'teamAi.access.processing' : 'teamAi.access.allow')}</button>
           </div>
         )}
       </header>
@@ -115,7 +117,7 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
         {[
           [String(stats.recentSessions), t('teamAi.stats.recentSessions')],
           [String(stats.turns), t('teamAi.stats.turns')],
-          [stats.lastActiveMs ? formatPastRelativeTime(stats.lastActiveMs) : '—', t('teamAi.stats.lastActive')],
+          [row.lastActiveMs ? formatPastRelativeTime(row.lastActiveMs) : '—', t('teamAi.stats.lastActive')],
         ].map(([value, label]) => (
           <div key={label} className="flex flex-col-reverse gap-0.5">
             <dt className="text-xs text-[var(--ink-muted)]">{label}</dt>
@@ -125,8 +127,8 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
       </dl>
 
       {peer.sessionKey ? <>
-        <ConfigSection agentId={agentId} row={row} editable={!off && !pending} note={note?.scope === 'config' ? note : null} run={run} confirm={confirm} />
-        <SessionList row={row} sessions={sessions} states={states} disabled={!!off || !!pending} pending={pending} note={note?.scope === 'sessions' ? note : null} run={run} onOpen={onOpen} />
+        <ConfigSection key={JSON.stringify([agentId, peer.sessionKey])} agentId={agentId} row={row} editable={!off && !writesBusy} note={note?.scope === 'config' ? note : null} run={run} />
+        <SessionList row={row} sessions={sessions} states={states} disabled={!!off || writesBusy} pending={pending} note={note?.scope === 'sessions' ? note : null} run={run} onOpen={onOpen} />
       </> : <div className="mt-8 text-sm text-[var(--ink-muted)]">
         <p>{t('teamAi.access.noConversation')}</p>
         <p className="mt-2 text-xs">{t(peer.access === 'pending' ? 'teamAi.access.waitingApproval' : 'teamAi.access.waitingMessage')}</p>
@@ -137,39 +139,53 @@ export function PeerDetail({ agentId, row, sessions, states, pending, note, run,
 
 /** "配置": what new Sessions of this peer use. Collapsed by default; editing writes the
  *  peer profile and, when compatible, the current Session too. */
-function ConfigSection({ agentId, row, editable, note, run, confirm }: {
+function ConfigSection({ agentId, row, editable, note, run }: {
   agentId: string;
   row: PeerRow;
   editable: boolean;
   note: TeamNote | null;
   run: RunTeamAction;
-  confirm: (request: ConfirmRequest) => void;
 }) {
   const { t } = useTranslation('app');
+  const { t: tSettings } = useTranslation('settings');
   const { channel, peer, current } = row;
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<TeamPeerConfig | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [toolWrite, setToolWrite] = useState<'saving' | 'unknown'>();
+  const waitingForReceipt = toolWrite === 'saving';
   const [version, setVersion] = useState(0);
+  // The keyed detail owns its own confirmation. A refresh can also rebind
+  // this same peer to a different Session while an edit is still in flight.
+  const [confirmation, setConfirmation] = useState<{ kind: 'new' | 'reset'; sessionId: string | null }>();
+  if (confirmation && confirmation.sessionId !== peer.sessionId) setConfirmation(undefined);
   useEffect(() => {
+    if (waitingForReceipt) return;
     let stale = false;
     void teamPeerConfig(agentId, channel.channelId, peer.sessionKey)
-      .then(next => { if (!stale) { setView(next); setLoadError(null); } })
-      .catch(error => { if (!stale) setLoadError(error instanceof Error ? error.message : String(error)); });
+      .then(next => { if (!stale) { setView(next); setLoadError(null); setToolWrite(undefined); } })
+      .catch(error => {
+        if (stale) return;
+        setLoadError(error instanceof Error ? error.message : String(error));
+      });
     return () => { stale = true; };
-  }, [agentId, channel.channelId, peer.sessionKey, peer.hasProfile, current?.configSnapshotAt, version]);
+  }, [agentId, channel.channelId, peer.sessionKey, peer.hasProfile, current?.configSnapshotAt, version, waitingForReceipt]);
   const kind = { context: peer.sourceType };
   const edit = async (action: TeamAction, done: string) => {
+    const tools = action.kind === 'updateConfig' && 'tools' in action.change ? action.change.tools : null;
+    if (tools) setToolWrite('saving');
     const result = await run(action, done);
+    if (tools && result?.peerProfile === 'saved') {
+      // Acknowledged tool edits can be used immediately, ahead of the profile read.
+      const patch = tools as Pick<TeamPeerProfile, 'mcpEnabledServers' | 'enabledPluginIds' | 'enabledOfficialToolIds'>;
+      setView(current => current && { ...current, custom: true, config: { ...current.config, ...patch } });
+    }
+    // A lost receipt leaves the whole tool set unknown until a fresh read succeeds.
+    if (tools) setToolWrite(result?.peerProfile ? undefined : 'unknown');
     setVersion(v => v + 1);
     // A change the current Session cannot take (another Runtime, an incompatible model) only reaches new Sessions.
     if (action.kind === 'updateConfig' && result?.sessionApply === 'skipped' && peer.sessionId) {
-      confirm({
-        title: t('teamAi.config.needsNewTitle'),
-        message: t('teamAi.config.needsNewMessage'),
-        confirmText: t('teamAi.config.needsNewConfirm'),
-        onConfirm: () => { void run({ kind: 'new' }, t('teamAi.done.created')); },
-      });
+      setConfirmation({ kind: 'new', sessionId: peer.sessionId });
     }
     return result;
   };
@@ -182,6 +198,7 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
   const effort = config?.reasoningEffort ?? 'default';
   const effortLabel = t(`teamAi.efforts.${effort}`, { defaultValue: effort });
   const canManage = view?.tools.canManageExtensions ?? false;
+  const browserConflict = hasBrowserSelectionConflict(config?.mcpEnabledServers ?? []);
   const summary = config ? [runtimeName, model?.name ?? config.model ?? t('teamAi.defaultModel'), effortLabel,
     canManage ? t('teamAi.toolsCount', { count: toolTotal(config) }) : t('teamAi.toolsExternal', { runtime: runtimeName })].join(' · ') : '';
 
@@ -201,7 +218,7 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
       </button>
       {open && (
         <div className="border-t border-[var(--line-subtle)] px-2 pt-1 pb-2">
-          {loadError && !view ? (
+          {loadError && (!view || toolWrite === 'unknown') ? (
             <div role="alert" className="m-2 flex items-center gap-2 rounded-[var(--radius-md)] bg-[var(--error-bg)] px-3 py-2.5 text-sm text-[var(--error)]">
               <span className="min-w-0 flex-1" title={loadError}>{t('teamAi.config.loadFailed')}</span>
               <button className="shrink-0 font-medium underline-offset-2 hover:underline" onClick={() => setVersion(v => v + 1)}>{t('teamAi.retry')}</button>
@@ -264,11 +281,13 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
               <PropRow
                 label={t('teamAi.tools')}
                 disabled={!editable}
-                value={canManage
+                value={canManage && browserConflict
+                  ? <span className="text-[var(--warning)]">{tSettings('toolbox.browserSelection.paused')}</span>
+                  : canManage
                   ? <>{t('teamAi.toolsCount', { count: toolTotal(config) })}<span className="truncate text-xs text-[var(--ink-subtle)]">{t('teamAi.toolsBreakdown', { mcp: config.mcpEnabledServers?.length ?? 0, plugins: config.enabledPluginIds?.length ?? 0, official: config.enabledOfficialToolIds?.length ?? 0 })}</span></>
                   : <span className="text-[var(--ink-muted)]">{t('teamAi.toolsExternal', { runtime: runtimeName })}</span>}
               >
-                {() => <ToolsPanel view={view} runtimeName={runtimeName} edit={edit} />}
+                {() => <ToolsPanel saving={!!toolWrite || !editable} view={view} runtimeName={runtimeName} edit={edit} />}
               </PropRow>
               <div className="flex items-center gap-3 px-2 pt-2.5 pb-1 text-xs">
                 <span
@@ -281,12 +300,7 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
                   <button
                     className="shrink-0 text-[var(--accent-warm)] underline-offset-2 hover:underline disabled:opacity-40"
                     disabled={!editable}
-                    onClick={() => confirm({
-                      title: t('teamAi.profile.resetTitle'),
-                      message: t('teamAi.profile.resetMessage'),
-                      confirmText: t('teamAi.profile.resetConfirm'),
-                      onConfirm: () => { void edit({ kind: 'clearProfile' }, t('teamAi.profile.resetDone')); },
-                    })}
+                    onClick={() => setConfirmation({ kind: 'reset', sessionId: peer.sessionId })}
                   >
                     {t('teamAi.profile.reset')}
                   </button>
@@ -295,6 +309,19 @@ function ConfigSection({ agentId, row, editable, note, run, confirm }: {
             </>
           )}
         </div>
+      )}
+      {confirmation && editable && (
+        <ConfirmDialog
+          title={t(confirmation.kind === 'new' ? 'teamAi.config.needsNewTitle' : 'teamAi.profile.resetTitle')}
+          message={t(confirmation.kind === 'new' ? 'teamAi.config.needsNewMessage' : 'teamAi.profile.resetMessage')}
+          confirmText={t(confirmation.kind === 'new' ? 'teamAi.config.needsNewConfirm' : 'teamAi.profile.resetConfirm')}
+          onConfirm={() => {
+            setConfirmation(undefined);
+            if (confirmation.kind === 'new') void run({ kind: 'new' }, t('teamAi.done.created'));
+            else void edit({ kind: 'clearProfile' }, t('teamAi.profile.resetDone'));
+          }}
+          onCancel={() => setConfirmation(undefined)}
+        />
       )}
     </section>
   );
@@ -330,26 +357,26 @@ function PropRow({ label, value, disabled, children, menuClassName = '' }: { men
   );
 }
 
-function ToolsPanel({ view, runtimeName, edit }: { view: TeamPeerConfig; runtimeName: string; edit: RunTeamAction }) {
+function ToolsPanel({ view, runtimeName, edit, saving }: { saving: boolean; view: TeamPeerConfig; runtimeName: string; edit: RunTeamAction }) {
   const { t } = useTranslation('app');
-  const [saving, setSaving] = useState(false);
+  const { t: tSettings } = useTranslation('settings');
+  const { config } = useConfigData();
+  const globalMcp = config.mcpEnabledServers ?? [];
+  const browserReady = useBrowserResourceReady();
   const canManage = view.tools.canManageExtensions;
-  // Owned locally while the panel is open: each toggle builds on the previous one rather
-  // than on a config view that refreshes asynchronously after the save.
-  const [selected, setSelected] = useState(() => ({
+  const selected = {
     mcpEnabledServers: view.config.mcpEnabledServers ?? [],
     enabledPluginIds: view.config.enabledPluginIds ?? [],
     enabledOfficialToolIds: (view.config.enabledOfficialToolIds ?? []) as string[],
-  }));
+  };
   const toggle = async (field: keyof typeof selected, id: string) => {
-    const next = { ...selected, [field]: selected[field].includes(id) ? selected[field].filter(item => item !== id) : [...selected[field], id] };
-    setSelected(next);
-    setSaving(true);
+    const next = { ...selected, [field]: field === 'mcpEnabledServers'
+      ? applyBuiltinBrowserExecutionToolToggle(selected[field], id, !selected[field].includes(id), browserReady)
+      : selected[field].includes(id) ? selected[field].filter(item => item !== id) : [...selected[field], id] };
     await edit({
       kind: 'updateConfig',
       change: { tools: { ...(canManage ? { mcpEnabledServers: next.mcpEnabledServers, enabledPluginIds: next.enabledPluginIds } : {}), enabledOfficialToolIds: next.enabledOfficialToolIds } },
     }, t('teamAi.done.updated', { what: t('teamAi.tools') }));
-    setSaving(false);
   };
   const sections = [
     ['mcp', 'mcpEnabledServers', 'MCP'],
@@ -358,21 +385,32 @@ function ToolsPanel({ view, runtimeName, edit }: { view: TeamPeerConfig; runtime
   ] as const;
   return (
     <div className="w-[280px]" role="group" aria-busy={saving}>
+      {canManage && hasBrowserSelectionConflict(selected.mcpEnabledServers) && (
+        <p role="status" className="px-2.5 pt-2 text-xs text-[var(--warning)]">{tSettings('toolbox.browserSelection.conflict')}</p>
+      )}
       {sections.map(([items, field, title]) => (
         <div key={field}>
           <div className="px-2.5 pt-2 pb-1 text-xs font-medium text-[var(--ink-subtle)]">{title}</div>
           {view.tools[items].length === 0 && <div className="px-2.5 py-1 text-xs text-[var(--ink-subtle)]">{t('teamAi.none')}</div>}
-          {view.tools[items].map(item => (
-            <div key={item.id} className="flex min-h-9 items-center gap-2 px-2.5">
-              <span className="min-w-0 flex-1 truncate text-sm">{item.name}</span>
-              <Toggle
-                checked={selected[field].includes(item.id)}
-                ariaLabel={item.name}
-                disabled={saving || (field !== 'enabledOfficialToolIds' && !canManage)}
-                onChange={() => { void toggle(field, item.id); }}
-              />
-            </div>
-          ))}
+          {view.tools[items].map(item => {
+            const checked = selected[field].includes(item.id);
+            const reason = field === 'mcpEnabledServers' && canManage
+              ? browserPresetUnavailableReason(item.id, globalMcp, browserReady) : undefined;
+            return (
+              <div key={item.id} className="flex min-h-9 items-center gap-2 px-2.5">
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-sm">{item.name}</div>
+                  {reason && <p className="text-xs text-[var(--ink-muted)]">{tSettings(`toolbox.browserSelection.${reason}`)}</p>}
+                </div>
+                <Toggle
+                  checked={checked}
+                  ariaLabel={item.name}
+                  disabled={saving || (field !== 'enabledOfficialToolIds' && !canManage) || (!checked && !!reason)}
+                  onChange={() => { void toggle(field, item.id); }}
+                />
+              </div>
+            );
+          })}
         </div>
       ))}
       <p className="mt-1 border-t border-[var(--line-subtle)] px-2.5 pt-2 pb-1.5 text-xs text-[var(--ink-muted)]">

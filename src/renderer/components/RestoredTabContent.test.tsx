@@ -90,6 +90,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
     launcher: {
       isStarting: () => false,
       startError: () => null,
+      onInteraction: vi.fn(),
       onWorkspaceSelectionChange: vi.fn(),
       onLaunchProject: vi.fn(async () => true),
       onStartRecording: startRecordingSpy,
@@ -106,6 +107,7 @@ function bindings(overrides: Partial<BuiltinTabBindings> = {}): BuiltinTabBindin
       onUpdateTitle: vi.fn(),
       onUpdateUnread: vi.fn(),
       onRenameSession: vi.fn(),
+      checkForkTabCapacity: () => true,
       onForkSession: vi.fn(async () => true),
       onUpdateSessionId: vi.fn(async () => true),
       claimSessionOpeningTransition: vi.fn(() => () => undefined),

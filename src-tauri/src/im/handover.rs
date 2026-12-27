@@ -444,7 +444,8 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
         Some(_) => return Err("Peer fence does not match handover target".to_string()),
         None => acquire_peer_operation_fence(&target_peer_locks, &target_session_key).await,
     };
-    if super::primary_session::primary_agent_for_session(&sessionId).is_some()
+    if super::primary_session::has_committed_primary_pointer(&sessionId)
+        || crate::session_metadata::persisted_history_scope(&sessionId).is_some_and(|scope| scope.starts_with("team:"))
         || super::primary_session::is_primary_im_binding(&agentId, &channelId, &target_session_key)
     {
         return Err("Manage Primary Session bindings in Agent settings".into());
@@ -558,6 +559,7 @@ pub(super) async fn handover_session_to_channel<R: Runtime>(
                 )
             };
             let freeze_result = async {
+                let prior_metadata_disposition = prior_metadata_disposition?;
                 if !peer_binding_source_requires_freeze(prior_metadata_disposition) {
                     ulog_info!(
                         "[handover] step4b skipped freeze for unmaterialized prior session {} disposition={:?}",

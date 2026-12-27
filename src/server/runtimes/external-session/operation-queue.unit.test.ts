@@ -673,3 +673,50 @@ it('preserves the original scope across external replay without issuing another 
   expect(retryDesktopRequest(current, { success: true, content: task, retryHistoryScope: historyScope }).retryHistoryScope).toBe(historyScope);
   expect(retryDesktopRequest(current, { success: true, content: task, desktopQuery: { visibleText: task } }).retryHistoryScope).toBeUndefined();
 });
+
+it('ties browser effects to the scheduled run and keeps a promotion from owning the current turn', async () => {
+  const queue = await loadFreshQueueOwner();
+  const lifecycle = await import('./turn-lifecycle');
+  const { browserRoot, storedBrowserRoot } = await import('../../browser-host/execution');
+  const turnOwner = { kind: 'task' as const, id: 'scheduled' };
+  const scheduled = (queueId: string) => queue.createExternalMessageOperation({
+    text: 'submit', userMessage: userMessage('submit'), runtimeConfig: snapshot(),
+    context: context({ queueId, turnOwner }),
+  }).userProjection.message;
+  const first = scheduled('run-1');
+  const root = storedBrowserRoot(first);
+  expect(root).toBe(browserRoot('run-1', turnOwner));
+  expect(storedBrowserRoot(scheduled('run-1'))).toBe(root);
+  expect(storedBrowserRoot(scheduled('run-2'))).not.toBe(root);
+  lifecycle.bindExternalTurn('run-1', undefined, undefined, undefined, root);
+  const promotion = lifecycle.beginExternalTurnPromotion({
+    queueId: 'next', owner: { kind: 'goal', id: 'next-goal' },
+  })!;
+  expect(lifecycle.boundBrowserExecution()).toEqual({ turnId: 'run-1', root });
+  lifecycle.clearExternalTurnBinding('run-1');
+  expect(lifecycle.boundBrowserExecution()).toBeNull();
+  lifecycle.finishExternalTurnPromotion(promotion);
+});
+
+it('retains the owning browser root for consumed steers, including cold DSH recovery without Product turn IDs', async () => {
+  const { browserRoot, storedBrowserRoot } = await import('../../browser-host/execution');
+  const { retryDesktopRequest } = await import('../../session-engine/retry');
+  const queue = await loadFreshQueueOwner();
+  const root = browserRoot('before', { kind: 'goal', id: 'goal' });
+  const runtimeOperationAnchor = { runtime: 'dsh' as const, runtimeSessionId: 'native', clientOperationId: 'original' };
+  const owner = { ...userMessage('submit'), metadata: { source: 'desktop' as const, browserExecutionRoot: root },
+    turnId: 'product-turn', runtimeOperationAnchor };
+  const steer = { ...userMessage('submit'), runtimeOperationAnchor };
+  expect(storedBrowserRoot(steer, [owner])).toBe(root);
+  expect(storedBrowserRoot({ ...userMessage('submit'), turnId: owner.turnId }, [owner])).toBe(root);
+  expect(storedBrowserRoot({ ...steer, runtimeOperationAnchor: { ...runtimeOperationAnchor, runtimeSessionId: 'other' } },
+    [owner])).not.toBe(root);
+  const retry = retryDesktopRequest({ sessionId: 's', workspacePath: '/workspace', runtime: 'dsh' },
+    { success: true, content: steer.content, retryBrowserRoot: storedBrowserRoot(steer, [owner]) });
+  const next = queue.createExternalMessageOperation({
+    text: retry.text, userMessage: userMessage('submit'), runtimeConfig: snapshot(),
+    context: context({ retryBrowserRoot: retry.retryBrowserRoot }),
+  }).userProjection.message;
+  expect(storedBrowserRoot({ ...next, runtimeOperationAnchor: { ...runtimeOperationAnchor, clientOperationId: 'new' } })).toBe(root);
+  expect(storedBrowserRoot(userMessage('submit'), [owner])).not.toBe(root);
+});

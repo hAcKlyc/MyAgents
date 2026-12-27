@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 
 use crate::sidecar::{
     ensure_session_sidecar_with_runtime_identity_override_lifecycle, release_session_sidecar,
-    resolve_session_runtime_identity_full, ManagedSidecarManager, SidecarOwner,
+    ManagedSidecarManager, SidecarOwner,
 };
 
 use super::types::{ImMessage, ImPlatform, ImSourceType, PeerSession};
@@ -59,16 +59,12 @@ pub(crate) fn peer_binding_source_requires_freeze(
     matches!(disposition, Some(PeerMetadataDisposition::Indexed))
 }
 
-fn reconcile_peer_metadata_with_lookup<F>(
+fn reconcile_peer_metadata(
     restored_metadata_birth_pending: bool,
     restored_metadata_indexed: bool,
-    session_id: &str,
-    metadata_exists: F,
-) -> PeerMetadataDisposition
-where
-    F: FnOnce(&str) -> bool,
-{
-    if metadata_exists(session_id) {
+    indexed: bool,
+) -> PeerMetadataDisposition {
+    if indexed {
         return PeerMetadataDisposition::Indexed;
     }
     if restored_metadata_birth_pending && !restored_metadata_indexed {
@@ -439,8 +435,12 @@ impl SessionRouter {
                 .is_ok_and(|state| state.session_has_owners(&session_id));
             match crate::sidecar::has_persisted_session_owner(&session_id).await {
                 Ok(false) if !has_live_owner => {
-                    self.reconcile_peer_session_metadata_before_use(session_key, manager)
+                    if let Err(error) = self
+                        .reconcile_peer_session_metadata_before_use(session_key, manager)
                         .await
+                    {
+                        return EnsureSidecarPrep::WorkspaceUnavailable(error);
+                    }
                 }
                 Ok(_) => {}
                 Err(error) => ulog_warn!(
@@ -514,17 +514,19 @@ impl SessionRouter {
         &self,
         session_key: &str,
         metadata_exists: F,
-    ) -> Option<PeerMetadataDisposition>
+    ) -> Result<Option<PeerMetadataDisposition>, String>
     where
-        F: FnOnce(&str) -> bool,
+        F: FnOnce(&str) -> Result<bool, String>,
     {
-        let peer = self.peer_sessions.get(session_key)?;
-        Some(reconcile_peer_metadata_with_lookup(
+        let Some(peer) = self.peer_sessions.get(session_key) else {
+            return Ok(None);
+        };
+        let indexed = metadata_exists(&peer.session_id)?;
+        Ok(Some(reconcile_peer_metadata(
             peer.metadata_birth_pending,
             peer.metadata_indexed,
-            &peer.session_id,
-            metadata_exists,
-        ))
+            indexed,
+        )))
     }
 
     /// Classify the source binding against SessionStore without mutating the
@@ -533,23 +535,24 @@ impl SessionRouter {
     pub(crate) fn classify_peer_session_metadata_for_binding_rotation(
         &self,
         session_key: &str,
-    ) -> Option<PeerMetadataDisposition> {
-        self.classify_peer_session_metadata_for_binding_rotation_with_lookup(session_key, |sid| {
-            resolve_session_runtime_identity_full(sid).is_some()
-        })
+    ) -> Result<Option<PeerMetadataDisposition>, String> {
+        self.classify_peer_session_metadata_for_binding_rotation_with_lookup(
+            session_key,
+            crate::session_index::exists,
+        )
     }
 
     async fn reconcile_peer_session_metadata_before_use(
         &mut self,
         session_key: &str,
         manager: &ManagedSidecarManager,
-    ) {
+    ) -> Result<(), String> {
         let Some(snapshot) = self.peer_sessions.get(session_key) else {
-            return;
+            return Ok(());
         };
 
         let disposition = self
-            .classify_peer_session_metadata_for_binding_rotation(session_key)
+            .classify_peer_session_metadata_for_binding_rotation(session_key)?
             .expect("peer binding exists after snapshot lookup");
 
         match disposition {
@@ -593,6 +596,7 @@ impl SessionRouter {
                 );
             }
         }
+        Ok(())
     }
 
     /// Phase 2: Create the sidecar (blocking, up to 5 minutes). Does NOT hold the router lock.
@@ -1151,7 +1155,13 @@ impl SessionRouter {
     /// via --session-id → SDK resume. This preserves IM conversation history across app restarts.
     ///
     /// Existing indexed Sessions keep their execution directory across restart.
-    pub async fn restore_sessions(&mut self, sessions: &[super::types::ImActiveSession]) {
+    pub async fn restore_sessions(
+        &mut self,
+        sessions: &[super::types::ImActiveSession],
+    ) -> Result<(), String> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
         let session_ids = sessions
             .iter()
             .map(|session| session.session_id.as_str())
@@ -1179,17 +1189,31 @@ impl SessionRouter {
                 }
             }
         }
-        self.restore_sessions_with_metadata_lookup(&sessions, |sid| {
-            resolve_session_runtime_identity_full(sid).is_some()
-        });
+        // A single snapshot proves both existence and the original execution
+        // directory. Never rotate a peer or cache defaults on a read failure.
+        let root = crate::app_dirs::myagents_data_dir().ok_or("Home directory unavailable")?;
+        let ids = sessions.iter().map(|s| s.session_id.clone()).collect();
+        let workspaces = crate::session_index::restore_paths(&root, &ids)?
+            .into_iter()
+            .map(|row| {
+                let id = row["id"].as_str().ok_or("Session identity missing")?;
+                let dir = row["agentDir"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or("Session workspace missing")?;
+                Ok((id.to_owned(), PathBuf::from(dir)))
+            })
+            .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
+        self.restore_sessions_with_metadata_lookup(&sessions, |sid| workspaces.get(sid).cloned());
+        Ok(())
     }
 
     fn restore_sessions_with_metadata_lookup<F>(
         &mut self,
         sessions: &[super::types::ImActiveSession],
-        metadata_exists: F,
+        workspace: F,
     ) where
-        F: Fn(&str) -> bool,
+        F: Fn(&str) -> Option<PathBuf>,
     {
         for s in sessions {
             let session_key = match &self.agent_id {
@@ -1215,11 +1239,11 @@ impl SessionRouter {
             if session_key != s.session_key && self.peer_sessions.contains_key(&session_key) {
                 continue;
             }
-            let disposition = reconcile_peer_metadata_with_lookup(
+            let persisted = workspace(&s.session_id);
+            let disposition = reconcile_peer_metadata(
                 s.metadata_birth_pending,
                 s.metadata_indexed,
-                &s.session_id,
-                &metadata_exists,
+                persisted.is_some(),
             );
             let (session_id, message_count, metadata_birth_pending, metadata_indexed) =
                 match disposition {
@@ -1245,9 +1269,7 @@ impl SessionRouter {
                 PeerSession {
                     session_key: session_key.clone(),
                     sidecar_port: 0, // Sidecar not running yet; ensure_sidecar will start it
-                    workspace_path: crate::session_metadata::persisted_session_workspace(&session_id)
-                        .map(|metadata| PathBuf::from(metadata.agent_dir))
-                        .unwrap_or_else(|| self.default_workspace.clone()),
+                    workspace_path: persisted.unwrap_or_else(|| self.default_workspace.clone()),
                     session_id,
                     source_type,
                     source_id,
@@ -1496,9 +1518,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        parse_session_key, peer_binding_source_requires_freeze,
-        reconcile_peer_metadata_with_lookup, EnsureSidecarInfo, EnsureSidecarPrep,
-        PeerMetadataDisposition, RouteError, SessionRouter,
+        parse_session_key, peer_binding_source_requires_freeze, reconcile_peer_metadata,
+        EnsureSidecarInfo, EnsureSidecarPrep, PeerMetadataDisposition, RouteError, SessionRouter,
     };
     use crate::im::types::{ImActiveSession, PeerSession};
     use crate::sidecar::{SidecarManager, SidecarOwner};
@@ -1573,7 +1594,9 @@ mod tests {
                 .all(|p| p.session_id == "private" || p.session_id == "group"));
             let mut restored =
                 SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "a".into());
-            restored.restore_sessions_with_metadata_lookup(&active, |_| true);
+            restored.restore_sessions_with_metadata_lookup(&active, |_| {
+                Some(PathBuf::from("/tmp/workspace"))
+            });
             assert_eq!(
                 restored
                     .reconcile_protocol_bindings(&configured, &registered)
@@ -2087,7 +2110,7 @@ mod tests {
 
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |_| false);
+        restored.restore_sessions_with_metadata_lookup(&active, |_| None);
 
         assert!(restored.metadata_birth_pending(session_key));
     }
@@ -2116,7 +2139,7 @@ mod tests {
 
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&[restored_active], |_| false);
+        restored.restore_sessions_with_metadata_lookup(&[restored_active], |_| None);
 
         let restored_peer = restored
             .peer_session_snapshot(session_key)
@@ -2130,25 +2153,23 @@ mod tests {
     #[test]
     fn restored_peer_metadata_reconciles_with_session_index() {
         assert_eq!(
-            reconcile_peer_metadata_with_lookup(false, true, "indexed-present", |sid| sid
-                == "indexed-present",),
+            reconcile_peer_metadata(false, true, true),
             PeerMetadataDisposition::Indexed,
         );
         assert_eq!(
-            reconcile_peer_metadata_with_lookup(false, true, "deleted-after-indexed", |_| false,),
+            reconcile_peer_metadata(false, true, false),
             PeerMetadataDisposition::RotateStale,
         );
         assert_eq!(
-            reconcile_peer_metadata_with_lookup(false, false, "legacy-present", |sid| sid
-                == "legacy-present",),
+            reconcile_peer_metadata(false, false, true),
             PeerMetadataDisposition::Indexed,
         );
         assert_eq!(
-            reconcile_peer_metadata_with_lookup(true, false, "birth-pending", |_| false,),
+            reconcile_peer_metadata(true, false, false),
             PeerMetadataDisposition::BirthPending,
         );
         assert_eq!(
-            reconcile_peer_metadata_with_lookup(false, false, "legacy-unindexed", |_| false,),
+            reconcile_peer_metadata(false, false, false),
             PeerMetadataDisposition::RotateStale,
         );
     }
@@ -2163,7 +2184,7 @@ mod tests {
         let active = router.active_sessions();
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |_| false);
+        restored.restore_sessions_with_metadata_lookup(&active, |_| None);
 
         let restored_peer = restored
             .peer_session_snapshot(session_key)
@@ -2208,6 +2229,9 @@ mod tests {
 
     #[tokio::test]
     async fn reset_path_rotates_stale_indexed_peer_before_freeze() {
+        if !crate::session_index::run_in_empty_profile() {
+            return;
+        }
         let session_key = "agent:a:feishu:private:user";
         let mut router =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
@@ -2218,9 +2242,23 @@ mod tests {
         router.upsert_peer_session(stale);
         let manager = Arc::new(Mutex::new(SidecarManager::new()));
 
+        let dir = crate::app_dirs::myagents_data_dir()
+            .unwrap()
+            .join(crate::session_index::DIRECTORY);
+        std::fs::rename(dir.join("identity"), dir.join("disabled")).unwrap();
+        assert!(router
+            .reconcile_peer_session_metadata_before_use(session_key, &manager)
+            .await
+            .is_err());
+        let unchanged = router.peer_session_snapshot(session_key).unwrap();
+        assert_eq!(unchanged.session_id, "deleted-before-new-command");
+        assert!(unchanged.metadata_indexed);
+        std::fs::rename(dir.join("disabled"), dir.join("identity")).unwrap();
+
         router
             .reconcile_peer_session_metadata_before_use(session_key, &manager)
-            .await;
+            .await
+            .unwrap();
 
         let reconciled = router
             .peer_session_snapshot(session_key)
@@ -2245,7 +2283,10 @@ mod tests {
         router.upsert_peer_session(stale.clone());
 
         let disposition = router
-            .classify_peer_session_metadata_for_binding_rotation_with_lookup(session_key, |_| false)
+            .classify_peer_session_metadata_for_binding_rotation_with_lookup(session_key, |_| {
+                Ok(false)
+            })
+            .unwrap()
             .expect("peer binding exists");
 
         assert_eq!(disposition, PeerMetadataDisposition::RotateStale);
@@ -2294,7 +2335,9 @@ mod tests {
 
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |sid| sid == "legacy-present");
+        restored.restore_sessions_with_metadata_lookup(&active, |sid| {
+            (sid == "legacy-present").then(|| PathBuf::from("/tmp/workspace"))
+        });
 
         assert!(
             restored
@@ -2317,7 +2360,9 @@ mod tests {
         let active = router.active_sessions();
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |sid| sid == "legacy-present");
+        restored.restore_sessions_with_metadata_lookup(&active, |sid| {
+            (sid == "legacy-present").then(|| PathBuf::from("/tmp/workspace"))
+        });
 
         let restored_peer = restored
             .peer_session_snapshot(session_key)
@@ -2335,7 +2380,9 @@ mod tests {
         let mut previous = router.active_sessions();
         previous[0].message_count = 1;
         previous[0].last_active = activity.to_rfc3339();
-        router.restore_sessions_with_metadata_lookup(&previous, |_| true);
+        router.restore_sessions_with_metadata_lookup(&previous, |_| {
+            Some(PathBuf::from("/tmp/workspace"))
+        });
 
         router.stage_primary_session_binding(key, "main", None);
         router.remove_exact_peer_session(key, "main");
@@ -2373,7 +2420,9 @@ mod tests {
                 "sourceId": "u", "workspacePath": "/tmp/workspace", "messageCount": 1,
                 "metadataIndexed": true, "lastActive": "2026-12-06T11:00:00Z",
             })).unwrap()).collect::<Vec<_>>();
-        router.restore_sessions_with_metadata_lookup(&active, |_| true);
+        router.restore_sessions_with_metadata_lookup(&active, |_| {
+            Some(PathBuf::from("/tmp/workspace"))
+        });
         let restored = router.peer_history();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].session_ids, ["initial", "rotated", "legacy-only", "active-0", "active-1"]);

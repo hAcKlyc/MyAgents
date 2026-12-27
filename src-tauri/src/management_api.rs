@@ -32,6 +32,8 @@ use crate::thought;
 use crate::{ulog_error, ulog_info, ulog_warn};
 
 mod binding_evidence;
+mod browser_workers;
+pub(crate) use browser_workers::browser_owner_current;
 mod channel_messaging;
 mod task_notifications;
 use channel_messaging::{channel_context_handler, send_channel_message_handler};
@@ -225,29 +227,14 @@ pub async fn start_management_api() -> Result<u16, String> {
         )
         .route("/api/mcp/startup/cancel", post(mcp_startup_cancel_handler))
         .route("/api/mcp/startup/settle", post(mcp_startup_settle_handler))
+        .route("/api/browser/resource/status", get(browser_resource_status))
         .route(
-            "/api/browser/capability/acquire",
-            post(browser_capability_acquire_handler),
+            "/api/browser/worker/acquire",
+            post(browser_workers::acquire),
         )
         .route(
-            "/api/browser/capability/verify",
-            post(browser_capability_verify_handler),
-        )
-        .route(
-            "/api/browser/session/adopt",
-            post(browser_session_adopt_handler),
-        )
-        .route(
-            "/api/browser/resource/resolve",
-            post(browser_resource_resolve_handler),
-        )
-        .route(
-            "/api/browser/identity/read",
-            post(browser_identity_read_handler),
-        )
-        .route(
-            "/api/browser/identity/checkpoint",
-            post(browser_identity_checkpoint_handler),
+            "/api/browser/worker/release",
+            post(browser_workers::release),
         )
         .route("/api/cron/create", post(create_cron_handler))
         .route("/api/cron/list", get(list_cron_handler))
@@ -423,7 +410,10 @@ pub async fn start_management_api() -> Result<u16, String> {
         // Bridge messages carry base64-encoded media attachments (images/files).
         // Default axum 2MB limit is too small — raise to 50MB for this API.
         .layer(DefaultBodyLimit::max(50 * 1024 * 1024))
-        .layer(middleware::from_fn(require_internal_cli_request));
+        .layer(middleware::from_fn(require_internal_cli_request))
+        // Only these two routes accept a per-Worker credential. Workers never
+        // receive (or grant access to) the general internal API credential.
+        .merge(browser_workers::identity_routes());
 
     tauri::async_runtime::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
@@ -1075,6 +1065,10 @@ fn network_diagnostic_device(device: &serde_json::Value, local_device_id: Option
     })
 }
 
+fn network_diagnostic_failure(error: crate::agent_network::NetworkError, stage: &'static str) -> serde_json::Value {
+    serde_json::json!({"complete": false, "error": error.at_stage(stage)})
+}
+
 async fn agent_network_diagnose_handler(
     headers: HeaderMap,
     Json(request): Json<NetworkDiagnoseRequest>,
@@ -1117,16 +1111,30 @@ async fn agent_network_diagnose_handler(
         let cursor = request.cursor.clone();
         let limit = request.limit;
         let local_device_id = local_device_id.as_deref();
-        reads.push(async move{
-            let data=match connection{
-                Ok(connection)=>{
-                    let (network,devices)=tokio::join!(connection.request(MetadataRequest::Network),connection.request(MetadataRequest::Devices{cursor,limit}));
-                    match (network,devices){
-                        (Ok(network),Ok(devices))=>{let items:Vec<_>=devices["items"].as_array().into_iter().flatten().map(|device| network_diagnostic_device(device, local_device_id)).collect();
-                            serde_json::json!({"protocol":network["protocol"],"capabilities":network["capabilities"],"devices":items,"nextCursor":devices["nextCursor"],"complete":devices["complete"]})},
-                        _=>serde_json::json!({"complete":false,"error":{"code":"NETWORK_DIAGNOSTIC_UNAVAILABLE"}}),
+        reads.push(async move {
+            // Metadata commands require Ready. During backoff or a new attempt
+            // the connector snapshot owns the last failure for this account.
+            let data = match connection {
+                _ if view.snapshot.state != "ready" => network_diagnostic_failure(
+                    view.snapshot.error.unwrap_or_else(|| crate::agent_network::NetworkError::new("CONNECTOR_NOT_READY")),
+                    view.snapshot.state,
+                ),
+                Ok(connection) => {
+                    let (network, devices) = tokio::join!(
+                        connection.request(MetadataRequest::Network),
+                        connection.request(MetadataRequest::Devices { cursor, limit })
+                    );
+                    match (network, devices) {
+                        (Ok(network), Ok(devices)) => {
+                            let items: Vec<_> = devices["items"].as_array().into_iter().flatten()
+                                .map(|device| network_diagnostic_device(device, local_device_id)).collect();
+                            serde_json::json!({"protocol":network["protocol"],"capabilities":network["capabilities"],"devices":items,"nextCursor":devices["nextCursor"],"complete":devices["complete"]})
+                        }
+                        (Err(error), _) => network_diagnostic_failure(error, "metadata"),
+                        (_, Err(error)) => network_diagnostic_failure(error, "devices"),
                     }
-                },Err(error)=>serde_json::json!({"complete":false,"error":error}),
+                }
+                Err(error) => network_diagnostic_failure(error, "registry"),
             };
             serde_json::json!({"connectionId":view.id,"networkName":view.name,"state":view.snapshot.state,"data":data})
         });
@@ -1238,6 +1246,7 @@ async fn mcp_startup_acquire_handler(
     let priority = match req.priority.as_str() {
         "interactive" => crate::mcp_startup_admission::AdmissionPriority::Interactive,
         "background" => crate::mcp_startup_admission::AdmissionPriority::Background,
+        "browser" => crate::mcp_startup_admission::AdmissionPriority::Browser,
         _ => {
             return no_store_json(serde_json::json!({
                 "ok": false,
@@ -1385,331 +1394,6 @@ async fn mcp_startup_settle_handler(
         sidecar_is_live,
     );
     no_store_json(serde_json::json!({ "ok": true, "settled": settled }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserCapabilityAcquireRequest {
-    sidecar_id: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserSessionAdoptRequest {
-    sidecar_id: String,
-    product_session_id: String,
-}
-
-fn valid_browser_product_session_id(value: &str) -> bool {
-    (1..=99).contains(&value.len())
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        && !value.starts_with("pending-")
-}
-
-async fn browser_session_adopt_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserSessionAdoptRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let sidecar_id = req.sidecar_id.trim();
-    let product_session_id = req.product_session_id.trim();
-    if sidecar_id.is_empty() || !valid_browser_product_session_id(product_session_id) {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "A canonical Product Session ID is required",
-        }));
-    }
-    let source_generation = match request_sidecar_generation(&headers) {
-        Ok(generation) => generation,
-        Err(Json(value)) => return no_store_json(value),
-    };
-    if let Err(value) = validate_current_sidecar_request(&headers, sidecar_id) {
-        return no_store_json(value);
-    }
-    let Some(sidecars) = get_sidecar_state() else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "management_unavailable",
-            "error": "Sidecar manager is not initialized",
-        }));
-    };
-    let current_session_id = sidecars.lock().ok().and_then(|manager| {
-        manager.validate_browser_product_session_projection(
-            sidecar_id,
-            source_generation,
-            product_session_id,
-        )
-    });
-    let Some(current_session_id) = current_session_id else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_source_invalid",
-            "error": "The Browser execution identity is not owned by this Session Sidecar",
-        }));
-    };
-    let adopted = crate::browser_runtime_authority::project_browser_product_session(
-        sidecar_id,
-        source_generation,
-        &current_session_id,
-        product_session_id,
-    );
-    no_store_json(serde_json::json!({ "ok": adopted, "adopted": adopted }))
-}
-
-async fn browser_capability_acquire_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserCapabilityAcquireRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let sidecar_id = req.sidecar_id.trim();
-    if sidecar_id.is_empty() {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "sidecarId is required",
-        }));
-    }
-    let source_generation = match request_sidecar_generation(&headers) {
-        Ok(generation) => generation,
-        Err(Json(value)) => return no_store_json(value),
-    };
-    if let Err(value) = validate_current_sidecar_request(&headers, sidecar_id) {
-        return no_store_json(value);
-    }
-
-    let Some(sidecars) = get_sidecar_state() else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "management_unavailable",
-            "error": "Sidecar manager is not initialized",
-        }));
-    };
-    let resolved = sidecars
-        .lock()
-        .map_err(|error| error.to_string())
-        .ok()
-        .and_then(|mut manager| {
-            let source =
-                manager.resolve_browser_capability_source(sidecar_id, source_generation)?;
-            let host = manager.global_process_binding()?;
-            Some((source, host))
-        });
-    let Some((source, host_binding)) = resolved else {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_source_invalid",
-            "error": "The requesting Session Sidecar no longer owns a browser capability source",
-        }));
-    };
-    let (host_port, host_generation) = host_binding;
-
-    let token = crate::browser_runtime_authority::issue_browser_capability(
-        crate::browser_runtime_authority::BrowserCapabilityBinding {
-            product_session_id: source.product_session_id,
-            workspace_path: source.workspace_path.to_string_lossy().into_owned(),
-            source_sidecar_id: sidecar_id.to_string(),
-            source_generation,
-            host_generation,
-        },
-    );
-    no_store_json(serde_json::json!({
-        "ok": true,
-        "url": format!("http://127.0.0.1:{host_port}/mcp/playwright"),
-        "token": token,
-        "hostGeneration": host_generation,
-    }))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserCapabilityVerifyRequest {
-    sidecar_id: String,
-    token: String,
-}
-
-fn verify_global_browser_capability(
-    headers: &HeaderMap,
-    sidecar_id: &str,
-    token: &str,
-) -> Result<crate::browser_runtime_authority::BrowserCapabilityBinding, serde_json::Value> {
-    if sidecar_id != crate::sidecar::GLOBAL_SIDECAR_ID || token.is_empty() {
-        return Err(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "Current Global Sidecar identity and token are required",
-        }));
-    }
-    let host_generation = request_sidecar_generation(headers).map_err(|Json(value)| value)?;
-    validate_current_sidecar_request(headers, sidecar_id)?;
-    let Some(sidecars) = get_sidecar_state() else {
-        return Err(serde_json::json!({
-            "ok": false,
-            "code": "management_unavailable",
-            "error": "Sidecar manager is not initialized",
-        }));
-    };
-    crate::browser_runtime_authority::verify_browser_capability(
-        token,
-        host_generation,
-        |source_sidecar_id, source_generation| {
-            sidecars
-                .lock()
-                .ok()
-                .and_then(|manager| {
-                    manager.resolve_browser_capability_source(source_sidecar_id, source_generation)
-                })
-                .map(|source| {
-                    (
-                        source.product_session_id,
-                        source.workspace_path.to_string_lossy().into_owned(),
-                    )
-                })
-        },
-    )
-    .ok_or_else(|| {
-        serde_json::json!({
-            "ok": false,
-            "code": "browser_capability_invalid",
-            "error": "Browser capability is expired or no longer current",
-        })
-    })
-}
-
-async fn browser_capability_verify_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserCapabilityVerifyRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    let sidecar_id = req.sidecar_id.trim();
-    let token = req.token.trim();
-    let binding = match verify_global_browser_capability(&headers, sidecar_id, token) {
-        Ok(binding) => binding,
-        Err(value) => return no_store_json(value),
-    };
-
-    no_store_json(serde_json::json!({
-        "ok": true,
-        "productSessionId": binding.product_session_id,
-        "workspacePath": binding.workspace_path,
-        "hostGeneration": binding.host_generation,
-    }))
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserIdentityReadRequest {
-    sidecar_id: String,
-}
-
-fn validate_global_browser_owner(
-    headers: &HeaderMap,
-    sidecar_id: &str,
-) -> Result<(), serde_json::Value> {
-    if sidecar_id.trim() != crate::sidecar::GLOBAL_SIDECAR_ID {
-        return Err(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "Current Global Sidecar identity is required",
-        }));
-    }
-    validate_current_sidecar_request(headers, sidecar_id)
-}
-
-async fn browser_resource_resolve_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserIdentityReadRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    if let Err(value) = validate_global_browser_owner(&headers, req.sidecar_id.trim()) {
-        return no_store_json(value);
-    }
-    match crate::browser_resource::resolve_browser_resource() {
-        Ok(resolution) => no_store_json(serde_json::json!({
-            "ok": true,
-            "executablePath": resolution.executable_path,
-            "revision": resolution.revision,
-        })),
-        Err(status) => no_store_json(serde_json::json!({
-            "ok": false,
-            "code": status.error_code.clone().unwrap_or_else(|| {
-                if status.state == "never_installed" {
-                    "BROWSER_RESOURCE_NOT_INSTALLED".to_string()
-                } else if status.state == "unsupported" {
-                    "BROWSER_RESOURCE_UNSUPPORTED".to_string()
-                } else {
-                    "BROWSER_RESOURCE_NOT_READY".to_string()
-                }
-            }),
-            "error": "Browser resources are not ready",
-            "state": status.state,
-            "retryAfterMs": 250,
-        })),
-    }
-}
-
-async fn browser_identity_read_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserIdentityReadRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    if let Err(value) = validate_global_browser_owner(&headers, req.sidecar_id.trim()) {
-        return no_store_json(value);
-    }
-    match crate::browser_identity_store::read_identity() {
-        Ok(snapshot) => no_store_json(serde_json::json!({
-            "ok": true,
-            "revision": snapshot.revision,
-            "state": snapshot.state,
-            "recovery": snapshot.recovery,
-        })),
-        Err(error) => no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_identity_unavailable",
-            "error": error,
-        })),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BrowserIdentityCheckpointRequest {
-    sidecar_id: String,
-    product_session_id: String,
-    base_revision: u64,
-    base_state: serde_json::Value,
-    observed_base_state: serde_json::Value,
-    state: serde_json::Value,
-}
-
-async fn browser_identity_checkpoint_handler(
-    headers: HeaderMap,
-    Json(req): Json<BrowserIdentityCheckpointRequest>,
-) -> (HeaderMap, Json<serde_json::Value>) {
-    if let Err(value) = validate_global_browser_owner(&headers, req.sidecar_id.trim()) {
-        return no_store_json(value);
-    }
-    if req.product_session_id.trim().is_empty() {
-        return no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "invalid_request",
-            "error": "productSessionId is required",
-        }));
-    }
-    match crate::browser_identity_store::checkpoint_identity(
-        req.base_revision,
-        &req.base_state,
-        &req.observed_base_state,
-        &req.state,
-    ) {
-        Ok(checkpoint) => no_store_json(serde_json::json!({
-            "ok": true,
-            "revision": checkpoint.revision,
-            "state": checkpoint.state,
-            "conflictCount": checkpoint.conflict_count,
-        })),
-        Err(error) => no_store_json(serde_json::json!({
-            "ok": false,
-            "code": "browser_identity_checkpoint_failed",
-            "error": error,
-        })),
-    }
 }
 
 async fn grok_bearer_handler(
@@ -1862,6 +1546,8 @@ struct CreateCronResponse {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListCronQuery {
+    visibility_scope: Option<String>,
+    #[serde(alias = "botId")] // Legacy cron/status spelling.
     source_bot_id: Option<String>,
     workspace_path: Option<String>,
 }
@@ -1965,6 +1651,8 @@ struct UpdateCronRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskIdRequest {
+    #[serde(default)]
+    if_waiting: bool,
     task_id: String,
     #[serde(default)]
     actor: Option<task::TransitionActor>,
@@ -2128,7 +1816,7 @@ async fn create_cron_handler(headers: HeaderMap, Json(req): Json<CreateCronReque
 
     let context = match task_notifications::creation_context(&headers, req.notification_context).await {
         Ok(context) => context,
-        Err(error) => return Json(serde_json::json!({"ok":false,"error":error})),
+        Err(error) => return task_validation_error_response(error),
     };
     match manager.create_task_with_notification_context(config, context).await {
         Ok(task) => {
@@ -2167,22 +1855,35 @@ async fn create_cron_handler(headers: HeaderMap, Json(req): Json<CreateCronReque
     }
 }
 
-async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
-    let manager = cron_task::get_cron_task_manager();
-
-    let mut tasks = if let Some(bot_id) = &query.source_bot_id {
-        manager.get_tasks_for_bot(bot_id).await
-    } else if let Some(workspace) = &query.workspace_path {
-        manager.get_tasks_for_workspace(workspace).await
-    } else {
-        manager.get_all_tasks().await
-    };
+async fn visible_cron_tasks(
+    query: ListCronQuery,
+) -> Result<(Vec<CronTask>, std::collections::HashSet<String>), Json<serde_json::Value>> {
+    let (mut tasks, executing) = cron_task::get_cron_task_manager()
+        .list_snapshot(query.source_bot_id.as_deref(), query.workspace_path.as_deref())
+        .await
+        .map_err(|error| Json(serde_json::json!({"ok":false,"error":error})))?;
     tasks.retain(|t| !is_managed_cron_task(t));
+    if let Some(scope) = query.visibility_scope {
+        let Some(store) = task::get_task_store() else {
+            return Err(Json(serde_json::json!({"ok":false,"error":"Store unavailable"})));
+        };
+        let visible: std::collections::HashSet<_> = store
+            .list(task::TaskListFilter::default())
+            .await
+            .into_iter()
+            .filter(|t| t.visible_in_scope(Some(&scope)))
+            .map(|t| t.id)
+            .collect();
+        tasks.retain(|t| visible.contains(&t.id));
+    }
+    Ok((tasks, executing))
+}
 
-    // PRD 0.2.5 R9 — single snapshot of "currently executing" set, applied
-    // to all summaries. Avoids N separate lock acquisitions; correct for
-    // a moment-in-time read (the field is transient by design).
-    let executing = manager.executing_snapshot().await;
+async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
+    let (tasks, executing) = match visible_cron_tasks(query).await {
+        Ok(tasks) => tasks,
+        Err(response) => return response,
+    };
     let summaries: Vec<CronTaskSummary> = tasks
         .into_iter()
         .map(|t| {
@@ -2212,7 +1913,7 @@ async fn update_cron_handler(headers: HeaderMap, Json(req): Json<UpdateCronReque
         if let Some(notification) = input.notification { patch["notification"] = serde_json::to_value(notification).map_err(|error| error.to_string())?; }
         Ok::<_, String>(())
     }.await;
-    if let Err(error) = validation { return Json(serde_json::json!({"ok":false,"error":error})); }
+    if let Err(error) = validation { return task_validation_error_response(error); }
     match manager.update_task_fields(&req.task_id, patch).await {
         Ok(updated) => {
             // Issue #115 — return the enriched task so callers can echo
@@ -2294,9 +1995,8 @@ async fn run_cron_handler(Json(req): Json<TaskIdRequest>) -> Json<serde_json::Va
 }
 
 /// PRD 0.2.5 R4 — POST /api/cron/trigger
-/// Fire one immediate execution of an existing cron task without modifying
-/// its schedule or status. Fire-and-forget: returns as soon as the dispatch
-/// kicks off (does NOT wait for the AI to finish).
+/// Request one AI run without moving the schedule anchor. The response precedes
+/// settlement. Admitted runs consume budget and can finish an enabled plan.
 async fn trigger_cron_handler(Json(req): Json<TaskIdRequest>) -> Json<serde_json::Value> {
     let manager = cron_task::get_cron_task_manager();
     if let Err(e) = get_ordinary_cron_task(manager, &req.task_id).await {
@@ -2354,23 +2054,11 @@ async fn runs_cron_handler(Query(params): Query<RunsQuery>) -> Json<serde_json::
     Json(serde_json::json!({ "ok": true, "runs": runs }))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StatusQuery {
-    bot_id: Option<String>,
-    workspace_path: Option<String>,
-}
-
-async fn status_cron_handler(Query(params): Query<StatusQuery>) -> Json<serde_json::Value> {
-    let manager = cron_task::get_cron_task_manager();
-    let mut tasks = if let Some(bot_id) = &params.bot_id {
-        manager.get_tasks_for_bot(bot_id).await
-    } else if let Some(workspace) = &params.workspace_path {
-        manager.get_tasks_for_workspace(workspace).await
-    } else {
-        manager.get_all_tasks().await
+async fn status_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
+    let (tasks, _) = match visible_cron_tasks(query).await {
+        Ok(tasks) => tasks,
+        Err(response) => return response,
     };
-    tasks.retain(|task| !is_managed_cron_task(task));
 
     let total = tasks.len();
     let running = tasks
@@ -2893,6 +2581,7 @@ async fn goal_update_handler(
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WakeRequest {
+    sidecar_id: Option<String>,
     bot_id: String,
     text: Option<String>,
 }
@@ -3126,68 +2815,30 @@ async fn list_im_channels_handler() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "channels": channels }))
 }
 
-async fn wake_bot_handler(Json(payload): Json<WakeRequest>) -> Json<serde_json::Value> {
+async fn wake_bot_handler(headers: HeaderMap, Json(payload): Json<WakeRequest>) -> Json<serde_json::Value> {
     if let Some(agents) = get_agents() {
-        if let Some(result) = im::config_store::wake_primary_agent(&agents, &payload.bot_id, payload.text.clone()).await {
+        let source = match payload.sidecar_id.as_deref().map(|id| channel_messaging::caller(&headers, id)).transpose() {
+            Ok(source) => source,
+            Err(error) => return Json(serde_json::json!({"ok":false, "error":error})),
+        };
+        if let Some(result) = im::config_store::wake_primary_agent(&agents, &payload.bot_id,
+            source.as_ref().map(|s| s.product_session_id.as_str()), payload.text.clone()).await {
             return Json(match result {
                 Ok(()) => serde_json::json!({ "ok": true }),
                 Err(error) => serde_json::json!({ "ok": false, "error": error }),
             });
         }
     }
+    if payload.sidecar_id.is_some() {
+        return Json(serde_json::json!({"ok":false, "error":"Team AI main chat unavailable"}));
+    }
     let refs = match find_bot_refs(&payload.bot_id).await {
         Some(refs) => refs,
         None => return Json(serde_json::json!({ "ok": false, "error": "Bot not found" })),
     };
 
-    if let Some(agent_id) = refs.agent_id {
-        let agents = match get_agents() {
-            Some(agents) => agents,
-            None => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": "Agent state not available"
-                }))
-            }
-        };
-        let route = match im::resolve_agent_heartbeat_route(agents, &agent_id).await {
-            im::AgentHeartbeatRouteResolution::Target(route) => route,
-            im::AgentHeartbeatRouteResolution::NoPrivateTarget => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": "No private heartbeat target for this Agent"
-                }))
-            }
-            im::AgentHeartbeatRouteResolution::AgentMissing => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": "Agent not found"
-                }))
-            }
-        };
-
-        if let Some(ref text) = payload.text {
-            post_manual_wake_text(&route.router, Some(&route.target.session_key), text).await;
-        }
-
-        if let Some(wake_tx) = route.wake_tx {
-            let wake = im::types::HeartbeatWake::targeted(
-                im::types::WakeReason::Manual,
-                route.target.session_key,
-            );
-            match wake_tx.send(wake).await {
-                Ok(_) => Json(serde_json::json!({ "ok": true })),
-                Err(e) => Json(serde_json::json!({
-                    "ok": false,
-                    "error": format!("Wake failed: {}", e)
-                })),
-            }
-        } else {
-            Json(serde_json::json!({
-                "ok": false,
-                "error": "Heartbeat not configured for this Agent"
-            }))
-        }
+    if refs.agent_id.is_some() {
+        Json(serde_json::json!({"ok": false, "error": "Agent heartbeat unavailable"}))
     } else {
         if let Some(ref text) = payload.text {
             post_manual_wake_text(&refs.router, None, text).await;
@@ -3366,6 +3017,27 @@ async fn stop_cron_handler(Json(req): Json<TaskIdRequest>) -> Json<serde_json::V
         }
         return Json(serde_json::json!({ "ok": false, "error": e }));
     }
+    if req.if_waiting {
+        let app = match crate::task_application::TaskApplication::from_globals() {
+            Ok(app) => app,
+            Err(error) => return task_application_error_response(error),
+        };
+        return match app
+            .stop_waiting(
+                &req.task_id,
+                req.actor.unwrap_or(task::TransitionActor::User),
+            )
+            .await
+        {
+            Ok((task, changed)) => {
+                let mut response =
+                    task_lifecycle_success_response(task::project_task(task).await, None);
+                response["changed"] = serde_json::json!(changed);
+                Json(response)
+            }
+            Err(error) => task_application_error_response(error),
+        };
+    }
     match manager
         .stop_task_with_origin(
             &req.task_id,
@@ -3437,6 +3109,15 @@ async fn uninstall_plugin_handler(
     match bridge::uninstall_openclaw_plugin(&req.plugin_id).await {
         Ok(()) => Json(serde_json::json!({ "ok": true })),
         Err(e) => Json(serde_json::json!({ "ok": false, "error": e })),
+    }
+}
+
+// Read the same installation state as the desktop. Enabling a tool must
+// never start an install, acquire a browser, or expose its executable path.
+async fn browser_resource_status() -> Json<serde_json::Value> {
+    match crate::browser_resource::cmd_browser_resource_status().await {
+        Ok(status) => Json(serde_json::json!({ "ok": true, "status": status })),
+        Err(_) => Json(serde_json::json!({ "ok": false })),
     }
 }
 
@@ -3962,9 +3643,13 @@ async fn task_list_handler(Query(q): Query<TaskListQuery>) -> Json<serde_json::V
         include_deleted: q.include_deleted,
         include_managed: None,
     };
-    let tasks = store.list(filter).await;
-    let tasks = task::project_task_list(tasks).await;
-    Json(serde_json::json!({ "ok": true, "tasks": tasks }))
+    match store.list_for_display(filter).await {
+        Ok(tasks) => {
+            let tasks = task::project_task_list(tasks).await;
+            Json(serde_json::json!({ "ok": true, "tasks": tasks }))
+        }
+        Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+    }
 }
 
 fn parse_status_filter(raw: &str) -> Option<task::StatusFilter> {
@@ -3990,16 +3675,34 @@ fn parse_status_filter(raw: &str) -> Option<task::StatusFilter> {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskGetQuery {
+    #[serde(default)]
     id: String,
+    key_digest: Option<String>,
+    visibility_scope: Option<String>,
 }
 
-async fn task_get_handler(Query(q): Query<TaskGetQuery>) -> Json<serde_json::Value> {
+async fn task_get_handler(Query(mut q): Query<TaskGetQuery>) -> Json<serde_json::Value> {
     let Some(store) = task::get_task_store() else {
         return Json(serde_json::json!({
             "ok": false,
             "error": "task store not initialized"
         }));
     };
+    if let Some(digest) = q.key_digest {
+        match store.find_creation(&digest, q.visibility_scope.as_deref()).await {
+            Some(t) if t.deleted => {
+                return Json(
+                    serde_json::json!({"ok":false,"code":"TASK_DELETED","error":"Task deleted"}),
+                )
+            }
+            Some(t) => q.id = t.id,
+            None => {
+                return Json(
+                    serde_json::json!({"ok":false,"code":"TASK_NOT_FOUND","error":"No Task with this key"}),
+                )
+            }
+        }
+    }
     if let Err(error) = store.ensure_legacy_verify_merged(&q.id).await {
         return Json(serde_json::json!({ "ok": false, "error": error }));
     }
@@ -4008,44 +3711,10 @@ async fn task_get_handler(Query(q): Query<TaskGetQuery>) -> Json<serde_json::Val
             // task.md is the single editable contract. Optional legacy paths
             // remain visible for diagnostics only; verify.md has already been
             // merged above before any CLI consumer can observe the Task.
-            let docs = match task::build_task_docs(&t.id) {
-                Ok(d) => d,
-                Err(e) => {
-                    return Json(serde_json::json!({
-                        "ok": false,
-                        "error": format!("failed to build docs paths: {}", e)
-                    }));
-                }
-            };
-            let execution = crate::task_scheduler::get_task_scheduler()
-                .execution_projection(&t.id)
-                .await;
-            let trigger_state = if t.effective_trigger().is_command() {
-                match store.read_trigger_state(&t.id).await {
-                    Ok(state) => Some(state),
-                    Err(error) => {
-                        return Json(serde_json::json!({ "ok": false, "error": error }));
-                    }
-                }
-            } else {
-                None
-            };
-            let next_execution_at = crate::task_scheduler::next_execution_at(&t)
-                .ok()
-                .flatten()
-                .map(|value| value.timestamp_millis());
-            Json(serde_json::json!({
-                "ok": true,
-                "task": task::TaskWithDocs {
-                    notification_destination: im::task_notification::describe_task_policy(&t),
-                    task: t,
-                    docs,
-                    execution_state: execution.as_ref().map(|value| value.state),
-                    execution_error: execution.and_then(|value| value.error),
-                    trigger_state,
-                    next_execution_at,
-                }
-            }))
+            match store.task_with_docs(t).await {
+                Ok(detail) => Json(serde_json::json!({ "ok": true, "task": detail })),
+                Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+            }
         }
         Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
     }
@@ -4057,10 +3726,30 @@ fn task_application_error_response(
     Json(task_error_response_value(error.code(), error.to_string()))
 }
 
+fn task_validation_error_response(error: String) -> Json<serde_json::Value> {
+    Json(task_error_response_value(
+        crate::task_application::TaskApplicationErrorCode::InvalidState,
+        error,
+    ))
+}
+
 fn task_error_response_value(
     fallback_code: crate::task_application::TaskApplicationErrorCode,
     error: String,
 ) -> serde_json::Value {
+    if let Some((code, _)) = error.split_once(':') {
+        if matches!(
+            code,
+            "TASK_DELETED"
+                | "IDEMPOTENCY_CONFLICT"
+                | "TASK_SCHEDULE_INVALID"
+                | "TASK_PLAN_EXPIRED"
+                | "TASK_BUDGET_INVALID"
+                | "TASK_BUSY"
+        ) {
+            return serde_json::json!({"ok": false, "code":code,"error":error});
+        }
+    }
     if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&error) {
         if let (Some(code), Some(message)) = (
             payload.get("code").and_then(serde_json::Value::as_str),
@@ -4084,6 +3773,8 @@ fn task_error_response_value(
 #[serde(rename_all = "camelCase")]
 struct TaskCreateDirectApiRequest {
     #[serde(default)]
+    options: task::automation::CreateOptions,
+    #[serde(default)]
     notification_context: Option<task_notifications::SourceContext>,
     #[serde(flatten)]
     input: task::TaskCreateDirectInput,
@@ -4099,6 +3790,9 @@ async fn task_create_direct_handler(
     headers: HeaderMap,
     Json(mut req): Json<TaskCreateDirectApiRequest>,
 ) -> Json<serde_json::Value> {
+    let enable = req.options.enable;
+    let dry_run = req.options.dry_run;
+    req.input.options = req.options;
     if let Some(candidate_path) = req.task_md_file.as_deref() {
         match task::read_owned_discussion_candidate(candidate_path) {
             Ok(Some(current_content)) => req.input.task_md_content = current_content,
@@ -4118,23 +3812,49 @@ async fn task_create_direct_handler(
     };
     let context = match task_notifications::creation_context(&headers, req.notification_context).await {
         Ok(context) => context,
-        Err(error) => return Json(serde_json::json!({"ok":false,"error":error})),
+        Err(error) => return task_validation_error_response(error),
     };
-    match application
-        .create_direct_with_context(
-            req.input,
-            req.actor.unwrap_or(task::TransitionActor::User),
-            req.source.or(Some(task::TransitionSource::Cli)),
-            context,
-        )
+    let actor = req.actor.unwrap_or(task::TransitionActor::User);
+    let source = req.source.or(Some(task::TransitionSource::Cli));
+    let mut task = match application
+        .create_direct_with_context(req.input, actor, source, context)
         .await
     {
-        Ok(task) => Json(serde_json::json!({
-            "ok": true,
-            "task": task::project_task(task).await,
-        })),
-        Err(error) => task_application_error_response(error),
+        Ok(task) => task,
+        Err(error) => return task_application_error_response(error),
+    };
+    if dry_run {
+        let mut preview = serde_json::json!(task::project_task(task).await);
+        if let Some(row) = preview.as_object_mut() {
+            for field in ["id", "createdAt", "updatedAt", "statusHistory", "status"] {
+                row.remove(field);
+            }
+        }
+        preview["wouldEnable"] = serde_json::json!(enable);
+        return Json(serde_json::json!({"ok":true,"dryRun":true,"preview":preview}));
     }
+    let replayed = task.automation.as_ref().is_some_and(|a| a.replayed);
+    let mut startup_error = None;
+    if enable && !replayed {
+        match application
+            .run_ordinary_with_origin(&task.id, actor, source)
+            .await
+        {
+            Ok(result) => task = result.task,
+            Err(error) => {
+                startup_error = Some(error.to_string());
+                if let Some(store) = task::get_task_store() {
+                    if let Some(latest) = store.get(&task.id).await {
+                        task = latest;
+                    }
+                }
+            }
+        }
+    }
+    Json(
+        serde_json::json!({"ok": true, "task":task::project_task(task).await,
+        "replayed":replayed,"startupError":startup_error}),
+    )
 }
 
 async fn task_create_attached_handler(
@@ -4156,72 +3876,37 @@ async fn task_create_attached_handler(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskUpdateApiRequest {
+    #[serde(default)]
+    allow_waiting: bool,
     #[serde(flatten)]
     input: task::TaskUpdateInput,
     notification_context: Option<task_notifications::SourceContext>,
 }
 async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateApiRequest>) -> Json<serde_json::Value> {
     let mut input = request.input;
-    if let Err(error) = task_notifications::validate_update(&headers, request.notification_context, &mut input).await { return Json(serde_json::json!({"ok":false,"error":error})); }
+    if let Err(error) = task_notifications::validate_update(&headers, request.notification_context, &mut input).await {
+        return task_validation_error_response(error);
+    }
 
     let application = match crate::task_application::TaskApplication::from_globals() {
         Ok(application) => application,
         Err(error) => return task_application_error_response(error),
     };
-    // Reuses `TaskStore::update`, which:
-    //   * rejects updates on Running/Verifying tasks (state-machine guard),
-    //   * applies mode-transition hygiene (clearing recurring fields when
-    //     `executionMode` flips to Once etc.),
-    //   * projects schedule/notification/override changes back to the linked
-    //     CronTask via `update_task_fields`, so a CLI patch like
-    //     `--intervalMinutes 180` actually re-arms the scheduler.
-    match application.update_ordinary(input).await {
+    let result = if request.allow_waiting && input.is_plan_only() {
+        application.update_waiting(input).await
+    } else {
+        application.update_ordinary(input).await
+    };
+    match result {
         Ok(task) => {
-            let docs = match task::build_task_docs(&task.id) {
-                Ok(d) => d,
-                // Doc dir absence is non-fatal — surface the task without
-                // docs paths so the caller still sees the update result.
-                Err(_) => task::TaskDocs {
-                    dir: String::new(),
-                    task_md: String::new(),
-                    verify_md: None,
-                    progress_md: None,
-                    alignment_md: None,
-                },
-            };
-            let execution = crate::task_scheduler::get_task_scheduler()
-                .execution_projection(&task.id)
-                .await;
-            let trigger_state = if task.effective_trigger().is_command() {
-                match task::get_task_store()
-                    .expect("TaskStore initialized for management API")
-                    .read_trigger_state(&task.id)
-                    .await
-                {
-                    Ok(state) => Some(state),
-                    Err(error) => {
-                        return Json(serde_json::json!({ "ok": false, "error": error }));
-                    }
-                }
-            } else {
-                None
-            };
-            let next_execution_at = crate::task_scheduler::next_execution_at(&task)
-                .ok()
-                .flatten()
-                .map(|value| value.timestamp_millis());
-            Json(serde_json::json!({
-                "ok": true,
-                "task": task::TaskWithDocs {
-                    notification_destination: im::task_notification::describe_task_policy(&task),
-                    task,
-                    docs,
-                    execution_state: execution.as_ref().map(|value| value.state),
-                    execution_error: execution.and_then(|value| value.error),
-                    trigger_state,
-                    next_execution_at,
-                },
-            }))
+            match task::get_task_store()
+                .expect("TaskStore initialized for management API")
+                .task_with_docs(task)
+                .await
+            {
+                Ok(detail) => Json(serde_json::json!({ "ok": true, "task": detail })),
+                Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+            }
         }
         Err(error) => task_application_error_response(error),
     }
@@ -4362,6 +4047,9 @@ struct TaskUpdateStatusApiRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskTurnAuthorizeRequest {
+    #[serde(default)]
+    at_admission: bool,
+    action: Option<task::automation::TurnAction>,
     task_id: String,
     queue_id: String,
     session_id: String,
@@ -4409,9 +4097,25 @@ async fn task_turn_authorize_handler(
             "error": "Task dispatch came from a stale Sidecar",
         }));
     }
-    if !crate::task_scheduler::get_task_scheduler()
-        .authorize_dispatch(task_id, queue_id)
-        .await
+    let scheduler = crate::task_scheduler::get_task_scheduler();
+    if let Some(action) = req.action {
+        return match scheduler
+            .request_turn(task_id, queue_id, session_id, action)
+            .await
+        {
+            Ok((row, changed)) => Json(
+                serde_json::json!({"ok":true,"task":task::project_task(row).await,"changed":changed}),
+            ),
+            Err(error) => {
+                Json(serde_json::json!({"ok":false,"code":error.split(':').next(),"error":error}))
+            }
+        };
+    }
+    if (req.at_admission
+        && !scheduler
+            .begin_admission(task_id, queue_id, session_id)
+            .await)
+        || !scheduler.authorize_dispatch(task_id, queue_id).await
     {
         return Json(serde_json::json!({
             "ok": false,
@@ -4419,10 +4123,36 @@ async fn task_turn_authorize_handler(
             "error": "Task execution was canceled before dispatch",
         }));
     }
-    let history_scope = match crate::task::get_task_store() {
-        Some(store) => store.get(task_id).await.and_then(|task| task.history_scope),
+    let task = match crate::task::get_task_store() {
+        Some(store) => store.get(task_id).await,
         None => None,
     };
+    if let Some(batch) = task.as_ref().filter(|row| {
+        row.managed_kind.as_deref() == Some(task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH)
+    }) {
+        // Only the host can attest to same-Session maintenance. The batch never
+        // inherits a chat's rights, even while its own Session is being resumed.
+        if !crate::memory_auto_update::can_dispatch_memory_update(
+            batch,
+            session_id,
+            get_agents(),
+            get_im_bots(),
+        )
+        .await
+            || !scheduler
+                .owns_execution_session(task_id, queue_id, session_id)
+                .await
+        {
+            return Json(serde_json::json!({
+                "ok": false, "code": "task_permission_changed",
+                "error": "Memory update target is no longer current",
+            }));
+        }
+        return Json(serde_json::json!({
+            "ok": true, "historyScope": "deny", "memoryUpdate": true,
+        }));
+    }
+    let history_scope = task.and_then(|task| task.history_scope);
     Json(serde_json::json!({ "ok": true, "historyScope": history_scope.unwrap_or_else(||"deny".into()) }))
 }
 
@@ -5127,14 +4857,19 @@ async fn task_run_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_json:
         Ok(application) => application,
         Err(error) => return task_application_error_response(error),
     };
-    match application
-        .run_ordinary_with_origin(
-            &req.id,
-            req.actor.unwrap_or(task::TransitionActor::User),
-            req.source.or(Some(task::TransitionSource::Cli)),
-        )
-        .await
-    {
+    let actor = req.actor.unwrap_or(task::TransitionActor::User);
+    let source = req.source.or(Some(task::TransitionSource::Cli));
+    let result = if req.enable {
+        if let Err(error) = application.ordinary_task(&req.id).await {
+            return task_application_error_response(error);
+        }
+        application.enable_with_origin(&req.id, actor, source).await
+    } else {
+        application
+            .run_ordinary_with_origin(&req.id, actor, source)
+            .await
+    };
+    match result {
         Ok(result) => {
             let mut response = task_lifecycle_success_response(
                 task::project_task(result.task).await,
@@ -5169,20 +4904,19 @@ async fn task_run_now_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_j
     }
 }
 
-/// PRD §10.2.2 `POST /api/task/rerun` — reset the status back to `todo` (via
-/// a proper audited transition) then invoke the `run` flow. Used when a task
-/// is stuck in `blocked` / `stopped` / `done` / `archived` and the user wants
-/// to try again from scratch.
+/// Re-dispatch an eligible Task with an optional time or budget patch.
+/// The Task keeps its execution count and any unchanged limits.
 async fn task_rerun_handler(Json(req): Json<TaskIdApiRequest>) -> Json<serde_json::Value> {
     let application = match crate::task_application::TaskApplication::from_globals() {
         Ok(application) => application,
         Err(error) => return task_application_error_response(error),
     };
     match application
-        .rerun_ordinary_with_origin(
+        .rerun_with_patch(
             &req.id,
             req.actor.unwrap_or(task::TransitionActor::User),
             req.source.or(Some(task::TransitionSource::Cli)),
+            req.patch,
         )
         .await
     {
@@ -5286,6 +5020,9 @@ async fn task_write_doc_handler(Json(req): Json<TaskWriteDocRequest>) -> Json<se
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskIdApiRequest {
+    #[serde(default)]
+    enable: bool,
+    patch: Option<task::TaskUpdateInput>,
     id: String,
     #[serde(default)]
     actor: Option<task::TransitionActor>,
@@ -5840,9 +5577,23 @@ mod channel_discovery_tests {
 }
 
 #[cfg(test)]
+mod task_automation_smoke;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[test]
+    fn network_diagnose_keeps_the_original_stage_without_cloud_details() {
+        let mut error = crate::agent_network::NetworkError::cloud("DEVICE_IDENTITY_CONFLICT", 409)
+            .at_stage("hello");
+        error.details = Some(serde_json::json!({"private": "not-for-diagnostics"}));
+        let result = network_diagnostic_failure(error, "disconnected");
+        assert_eq!(result, serde_json::json!({
+            "complete":false, "error":{"code":"DEVICE_IDENTITY_CONFLICT","stage":"hello","retryable":false}
+        }));
+    }
 
     #[test]
     fn network_diagnose_preserves_device_connection_state_without_private_metadata() {
@@ -6196,11 +5947,14 @@ mod tests {
 
         let response = task_lifecycle_success_response(
             crate::task::TaskProjection {
+                target_at: None,
+                admission: None,
                 notification_destination: serde_json::Value::Null,
                 task,
                 execution_state: None,
                 execution_error: None,
                 next_execution_at: Some(1_780_000_000_000),
+                next_execution_kind: Some("ai"),
             },
             Some(3),
         );

@@ -255,46 +255,57 @@ test('macOS recording privacy contract rejects commented or empty declarations',
 });
 
 test('bundled workspace templates are committed, clean, and setup-independent', () => {
-  const templateRoot = resolve(repoRoot, 'bundled-workspaces', 'mino');
-  assert.ok(
-    existsSync(resolve(templateRoot, 'CLAUDE.md')),
-    'the committed mino template must include its workspace marker',
-  );
+  const expectedTemplates = {
+    mino: [
+      'apple-notes',
+      'apple-reminders',
+      'bird',
+      'github',
+      'peekaboo',
+      'remotion-best-practices',
+    ],
+    timo: [
+      'team-evolution',
+      'team-watchdog',
+      'team-work-handbook',
+    ],
+  };
   assert.equal(
     tauriConfig.bundle.resources['../bundled-workspaces'],
     'bundled-workspaces',
   );
   assert.equal(tauriConfig.bundle.resources['../mino'], undefined);
   assert.equal(existsSync(resolve(repoRoot, 'mino')), false);
-  const bundledSkills = readdirSync(
-    resolve(templateRoot, '.claude', 'skills'),
-    { withFileTypes: true },
-  )
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
-  assert.deepEqual(bundledSkills, [
-    'apple-notes',
-    'apple-reminders',
-    'bird',
-    'github',
-    'peekaboo',
-    'remotion-best-practices',
-  ]);
 
-  const pending = [templateRoot];
-  while (pending.length > 0) {
-    const dir = pending.pop();
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      const path = resolve(dir, entry.name);
-      assert.notEqual(entry.name, '.DS_Store');
-      assert.notEqual(entry.name, '.git');
-      assert.equal(
-        lstatSync(path).isSymbolicLink(),
-        false,
-        `bundled templates cannot contain skipped symlinks: ${path}`,
-      );
-      if (entry.isDirectory()) pending.push(path);
+  for (const [templateId, expectedSkills] of Object.entries(expectedTemplates)) {
+    const templateRoot = resolve(repoRoot, 'bundled-workspaces', templateId);
+    assert.ok(
+      existsSync(resolve(templateRoot, 'CLAUDE.md')),
+      `the committed ${templateId} template must include its workspace marker`,
+    );
+    const bundledSkills = readdirSync(
+      resolve(templateRoot, '.claude', 'skills'),
+      { withFileTypes: true },
+    )
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    assert.deepEqual(bundledSkills, expectedSkills);
+
+    const pending = [templateRoot];
+    while (pending.length > 0) {
+      const dir = pending.pop();
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = resolve(dir, entry.name);
+        assert.notEqual(entry.name, '.DS_Store');
+        assert.notEqual(entry.name, '.git');
+        assert.equal(
+          lstatSync(path).isSymbolicLink(),
+          false,
+          `bundled templates cannot contain skipped symlinks: ${path}`,
+        );
+        if (entry.isDirectory()) pending.push(path);
+      }
     }
   }
 
@@ -302,7 +313,8 @@ test('bundled workspace templates are committed, clean, and setup-independent', 
     assert.doesNotMatch(setup, /openmino/i);
     assert.doesNotMatch(setup, /git clone[^\n]*mino/i);
   }
-  assert.match(buildMacos, /bundled-workspaces\/mino\/CLAUDE\.md/);
+  assert.match(buildMacos, /for TEMPLATE_ID in mino timo; do/);
+  assert.match(buildMacos, /bundled-workspaces\/\$\{TEMPLATE_ID\}\/CLAUDE\.md/);
 });
 
 test('macOS dev build replaces every mutable native resource staging directory', () => {
@@ -404,6 +416,7 @@ for (const failure of ['npm-ci', 'wrapper', 'typecheck', 'native-sdk']) {
     put('src-tauri/tauri.conf.json', '{ "version": "1.0.0" }');
     put('src-tauri/Cargo.toml', 'version = "1.0.0"');
     put('bundled-workspaces/mino/CLAUDE.md', '');
+    put('bundled-workspaces/timo/CLAUDE.md', '');
     put('dist/old-output', 'old');
     put(bundle, 'old');
     for (const tool of ['rustc', 'rustup', 'codesign', 'lipo', 'otool', 'sleep']) put(`tools/${tool}`, script('exit 0'));
@@ -414,10 +427,12 @@ for (const failure of ['npm-ci', 'wrapper', 'typecheck', 'native-sdk']) {
     put('host/bin/node', script(`case "$1" in *verify-claude-sdk-wrapper.mjs) ${failAt('wrapper')} ;; esac`));
     put('host/bin/npm', script(`case "$1" in ci) [ "$SHARP_IGNORE_GLOBAL_LIBVIPS" = 1 ] || exit 77; ${failAt('npm-ci')} ;; run) ${failAt('typecheck')} ;; *) exit 77 ;; esac`));
 
+    // Allow for subprocess startup under parallel builds. The assertion is about output retention.
     const result = spawnSync('/bin/bash', [join(root, 'build_macos.sh')], {
-      cwd: tmpdir(), input: '2\n', encoding: 'utf8', timeout: 10_000,
+      cwd: tmpdir(), input: '2\n', encoding: 'utf8', timeout: 30_000,
       env: { FIXTURE_ROOT: root, FAILURE: failure, HOME: root, PATH: `${join(root, 'tools')}:/usr/bin:/bin` },
     });
+    assert.ifError(result.error);
     assert.equal(result.status, failure === 'typecheck' ? 1 : 42, result.stdout + result.stderr);
     assert.equal(existsSync(join(root, 'process-would-stop')), false);
     assert.equal(readFileSync(join(root, 'dist/old-output'), 'utf8'), 'old');

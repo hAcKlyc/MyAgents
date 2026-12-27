@@ -131,6 +131,7 @@ export interface ExternalConfigApplyResult {
 }
 
 export type ExternalSendResult = {
+  startupFailure?: import('../types').RuntimeStartupFailure;
   queued: boolean;
   error?: string;
   admissionUnconfirmed?: boolean;
@@ -211,6 +212,7 @@ export interface ExternalAssistantSnapshotState {
 
 export interface ExternalSendContext {
   retryHistoryScope?: string;
+  retryBrowserRoot?: string;
   channelPrimaryReminder?: boolean;
   siblingBoard?: PreparedSiblingBoard;
   workerUpdate?: PreparedWorkersUpdate;

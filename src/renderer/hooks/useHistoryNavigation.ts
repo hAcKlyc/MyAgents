@@ -13,6 +13,7 @@ interface Navigation {
   controller: ChatScrollController;
   messages: readonly { id: string }[];
   setReader: (page: ChatHistoryWindow | undefined) => void;
+  canLoadHistoryPage: () => boolean;
   loadOlderMessages: (options?: LoadOlderMessagesOptions) => Promise<void>;
   onFailure: () => void;
 }
@@ -64,7 +65,7 @@ export function useHistoryNavigation(input: Navigation) {
         if (state.loading || scroll.isViewportRecoveryFenced || !element || !state.messages.length) return again();
         if (valid && !valid()) return cancel();
         if (!valid && !state.messages.some((m) => m.id === id)) {
-          if (requested) return again();
+          if (requested || !state.canLoadHistoryPage()) return again();
           requested = true;
           let accepted = false;
           void state

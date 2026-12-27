@@ -234,6 +234,8 @@ export async function handleTaskExecuteSyncRoute(
     return jsonResponse({
       success: false,
       turnDispatched: result.turnDispatched ?? false,
+      ...(result.turnDispatched === false && !result.terminationUnconfirmed && result.startupFailure
+        ? { startupFailure: result.startupFailure } : {}),
       error: result.error ?? 'Execution failed',
       ...(result.code ? { code: result.code } : {}),
       ...(result.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),

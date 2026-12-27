@@ -653,8 +653,18 @@ export interface WorkspaceTemplate {
 }
 
 export const DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID = 'mino';
+export const TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID = 'timo';
 export const DEFAULT_SYSTEM_PRESET_WORKSPACE_ID: SystemPresetWorkspaceId =
   'mino';
+
+/** Template provenance determines the initial mode only. The user can later leave Team AI. */
+export function workspacePurposeOnCreation(
+  input: Pick<Project, 'purpose' | 'templateId' | 'templateSource'>,
+): Project['purpose'] {
+  return input.templateSource === 'builtin' && input.templateId === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID
+    ? 'team-ai'
+    : input.purpose;
+}
 
 export function isSystemPresetProject(
   project: Pick<Project, 'workspaceType' | 'systemPresetId'> | null | undefined,
@@ -753,6 +763,40 @@ export const PRESET_TEMPLATES: WorkspaceTemplate[] = [
     isBuiltin: true,
     agentDefaults: {
       enabled: true,
+      heartbeat: {
+        enabled: true,
+        intervalMinutes: 240,
+        ackMaxChars: 300,
+        activeHours: {
+          start: '09:00',
+          end: '21:00',
+          timezone: 'Asia/Shanghai',
+        },
+      },
+      memoryAutoUpdate: {
+        enabled: true,
+        intervalHours: 24,
+        queryThreshold: 3,
+        updateWindowStart: '21:00',
+        updateWindowEnd: '09:00',
+        updateWindowTimezone: undefined,
+      },
+      memoryEvolution: {
+        enabled: true,
+      },
+    },
+  },
+  {
+    id: TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+    name: 'Timo',
+    description:
+      '面向团队协作、可持续演进的 AI 伙伴。用 6 份正交设定起步，在真实业务中越用越懂你们。',
+    icon: 'compass',
+    isBuiltin: true,
+    agentDefaults: {
+      // Team AI owns the primary and maintenance jobs via Project.purpose.
+      // Leaving a newly created team must not activate a personal assistant.
+      enabled: false,
       heartbeat: {
         enabled: true,
         intervalMinutes: 240,
@@ -1016,9 +1060,12 @@ export interface AppConfig {
   showDevTools: boolean; // 显示开发者工具 (Logs/System Info)
   /** 开发者开关：在 AI 对话页顶栏显示旧的工作区历史入口。默认关闭。 */
   showChatHistoryEntry?: boolean;
-  /** Agent 未明确选择运行环境时，新 Session 使用的 Integrated Runtime。
-   *  已有 Session 保持冻结 identity；Provider 固定运行要求仍优先。 */
+  /** Only ordinary HTTP(S) links inside Chat follow this preference. */
+  openChatLinksInSystemBrowser?: boolean;
+  /** 仅供 v3 迁移前的兼容读取。迁移将旧偏好固化到 Agent 后删除此字段。 */
   defaultIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
+  /** 开发者选项，仅初始化新工作区的 Agent，隐藏开发者入口不改变此值。 */
+  newAgentIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
   experimentalSplitView?: boolean; // 实验性：文件预览在右侧分屏而非弹窗
   /** 实验室：显示 Team AI 面板入口。默认关闭；只控制导航，不停用 Agent 或 Channel。 */
   teamAiPanelEnabled?: boolean;
@@ -1141,6 +1188,8 @@ export interface AppConfig {
   // Path to the default workspace shown on Launcher
   defaultWorkspacePath?: string;
   defaultWorkspaceProjectId?: string;
+  /** Set only for a positively identified new desktop profile. Missing on upgrades. */
+  firstRunGuidePending?: boolean;
 
   // ===== Launcher Last-Used Settings =====
   // Persisted on send from Launcher, restored on next app launch
@@ -2890,6 +2939,7 @@ export const DEFAULT_CONFIG: AppConfig = {
   chatQueueResponseMode: 'realtime',
   showDevTools: false,
   showChatHistoryEntry: false,
+  openChatLinksInSystemBrowser: false,
   teamAiPanelEnabled: false,
   teamSpaceDevGate: true, // 默认开放协作空间；开发者可关闭
   agentNetworkSelfhostDevGate: false,

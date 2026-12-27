@@ -110,7 +110,7 @@ describe("Agent Runtime preference migration", () => {
       agentRuntimePreferenceSchemaVersion: number;
       agents: Array<Record<string, unknown>>;
     };
-    expect(config.agentRuntimePreferenceSchemaVersion).toBe(2);
+    expect(config.agentRuntimePreferenceSchemaVersion).toBe(3);
     expect(config).not.toHaveProperty("defaultProviderId");
     const projects = JSON.parse(readFileSync(join(testHome, ".myagents", "projects.json"), "utf8"));
     expect(projects[0]).not.toHaveProperty("providerId");
@@ -132,19 +132,103 @@ describe("Agent Runtime preference migration", () => {
     expect(statSync(join(testHome, ".myagents", "projects.json")).mtimeMs).toBe(projectTime);
   });
 
+  it('pins the previous default before resetting it and preserves later developer choices', async () => {
+    const inherited = { id: "implicit", providerId: "deepseek", model: "example", permissionMode: "approval-required",
+      primarySessionId: "old-session", channels: [{ id: "bot", type: "feishu" }] };
+    const fixedProvider = { id: "archived", providerId: "anthropic-api", permissionMode: "plan" };
+    const keep = [
+      { id: "sdk", runtime: "builtin" },
+      { id: "sdk-pref", runtimePreference: { family: "integrated", id: "claude-agent-sdk" } },
+      { id: "native", runtime: "codex", runtimeConfig: { source: "system-cli" } },
+      { id: "managed", runtime: "codex", runtimePreference: { family: "managed-provider", id: "managed-codex" },
+        runtimeConfig: { source: "managed-provider", model: "native" } },
+      { id: "future", runtimePreference: { family: "integrated", id: "unknown" } },
+    ];
+    const original = { agentRuntimePreferenceSchemaVersion: 2, defaultIntegratedRuntime: "dsh",
+      showDevTools: false, agents: [inherited, fixedProvider, ...keep] };
+    writeFileSync(configPath, JSON.stringify(original));
+    const projectPath = join(testHome, ".myagents", "projects.json");
+    const projects = JSON.stringify([{ id: "p", agentId: "archived", archivedAt: "2026-01-01" }]);
+    writeFileSync(projectPath, projects);
+    const { snapshotForOwnedSession, snapshotForImSession } = await import("../utils/session-snapshot");
+    const before = (await import("../utils/admin-config")).loadConfig();
+    const { migratedAgents } = await migration.migrateAgentRuntimePreferences();
+    expect(migratedAgents).toBe(2);
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    const dsh = { runtime: "dsh", runtimePreference: { family: "integrated", id: "dsh" } };
+    expect(config).toMatchObject({ agentRuntimePreferenceSchemaVersion: 3, newAgentIntegratedRuntime: "claude-agent-sdk" });
+    expect(config).not.toHaveProperty("defaultIntegratedRuntime");
+    expect(config.agents).toEqual([{ ...inherited, ...dsh }, { ...fixedProvider, ...dsh }, ...keep]);
+    expect(readFileSync(projectPath, "utf8")).toBe(projects);
+    for (const snapshot of [snapshotForOwnedSession, snapshotForImSession]) {
+      for (const i of [0, 1]) {
+        const prior = snapshot(before.agents![i] as import("../../shared/types/agent").AgentConfig,
+          { runtimePolicy: { defaultIntegratedRuntime: before.defaultIntegratedRuntime } });
+        const after = snapshot(config.agents[i], { runtimePolicy: {} });
+        expect(after.runtime).toBe(i === 0 ? "dsh" : "builtin");
+        expect({ ...after, configSnapshotAt: null }).toEqual({ ...prior, configSnapshotAt: null });
+      }
+    }
+    config.newAgentIntegratedRuntime = "dsh";
+    writeFileSync(configPath, JSON.stringify(config));
+    await migration.migrateAgentRuntimePreferences();
+    expect(readFileSync(configPath, "utf8")).toBe(JSON.stringify(config));
+  });
+
+  it("retains the old default on write failure and pins it once when two processes retry", async () => {
+    const original = JSON.stringify({
+      agentRuntimePreferenceSchemaVersion: 2, defaultIntegratedRuntime: "dsh",
+      agents: [{ id: "implicit", runtime: null }],
+    });
+    writeFileSync(configPath, original);
+    const tmpPath = configPath + ".tmp";
+    mkdirSync(tmpPath);
+    try {
+      await expect(migration.migrateAgentRuntimePreferences()).rejects.toThrow();
+      expect(readFileSync(configPath, "utf8")).toBe(original);
+    } finally {
+      rmSync(tmpPath, { recursive: true });
+    }
+    const results = await Promise.all([
+      migration.migrateAgentRuntimePreferences(), migration.migrateAgentRuntimePreferences(),
+    ]);
+    expect(results.map(result => result.migratedAgents).sort()).toEqual([0, 1]);
+    const config = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(config).toMatchObject({
+      agentRuntimePreferenceSchemaVersion: 3, newAgentIntegratedRuntime: "claude-agent-sdk",
+      agents: [{ id: "implicit", runtime: "dsh", runtimePreference: { family: "integrated", id: "dsh" } }],
+    });
+    expect(config).not.toHaveProperty("defaultIntegratedRuntime");
+  });
+
+  it.each([undefined, "claude-agent-sdk", "unknown"])("defaults to SDK for %s without changing DSH", async old => {
+    writeFileSync(configPath, JSON.stringify({ agentRuntimePreferenceSchemaVersion: 2, defaultIntegratedRuntime: old,
+      agents: [{ id: "implicit" }, { id: "explicit", runtime: "dsh" }] }));
+    await migration.migrateAgentRuntimePreferences();
+    expect(JSON.parse(readFileSync(configPath, "utf8")).agents).toEqual([
+      { id: "implicit", runtime: "builtin", runtimePreference: { family: "integrated", id: "claude-agent-sdk" } },
+      { id: "explicit", runtime: "dsh" },
+    ]);
+  });
+
   it("retries the Projects phase after conversion without losing user edits or cleaning ambiguous ownership", async () => {
     const projectsPath = join(testHome, ".myagents", "projects.json");
-    writeFileSync(configPath, JSON.stringify({ agentRuntimePreferenceSchemaVersion: 1,
-      agents: ["one", "dup", "changed"].map(id => ({ id, name: id, enabled: true, runtime: "builtin", providerId: "codex-sub", model: "native" })) }));
+    writeFileSync(configPath, JSON.stringify({ agentRuntimePreferenceSchemaVersion: 1, defaultIntegratedRuntime: "dsh",
+      agents: [...["one", "dup", "changed"].map(id => ({ id, name: id, enabled: true, runtime: "builtin", providerId: "codex-sub", model: "native" })), { id: "unset" }] }));
     writeFileSync(projectsPath, "{");
     await expect(migration.migrateAgentRuntimePreferences()).rejects.toThrow();
     const partial = JSON.parse(readFileSync(configPath, "utf8"));
     expect(partial.agentRuntimePreferenceSchemaVersion).toBe(1);
+    expect(partial.defaultIntegratedRuntime).toBe("dsh");
+    expect(partial.agents[3]).not.toHaveProperty("runtime");
     expect(partial.agents[0].runtimeConfig.model).toBe("native");
     const project = (id: string, agentId: string, providerId: string) => ({ id, agentId, name: id, path: "/"+id, providerId, model: "saved" });
     const rows = [project("a", "one", "codex-sub"), project("b", "dup", "codex-sub"), project("c", "dup", "codex-sub"), project("d", "changed", "deepseek")];
     writeFileSync(projectsPath, JSON.stringify(rows));
     await migration.migrateAgentRuntimePreferences();
+    const completed = JSON.parse(readFileSync(configPath, "utf8"));
+    expect(completed).toMatchObject({ agentRuntimePreferenceSchemaVersion: 3, newAgentIntegratedRuntime: "claude-agent-sdk" });
+    expect(completed.agents[3]).toMatchObject({ runtime: "dsh" });
     const after = JSON.parse(readFileSync(projectsPath, "utf8"));
     expect(after[0]).not.toHaveProperty("providerId");
     expect(after.slice(1)).toEqual(rows.slice(1));

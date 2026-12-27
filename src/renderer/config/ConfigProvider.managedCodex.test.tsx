@@ -56,7 +56,7 @@ vi.mock('./services/providerService', () => ({
 vi.mock('./services/projectService', () => ({
     ensureBundledWorkspace: vi.fn(async () => {}),
     loadProjects: mocks.loadProjects,
-    saveProjects: vi.fn(async () => {}),
+    openProjectsForUpdate: async () => ({ projects: await mocks.loadProjects(), saveProjects: vi.fn() }),
     addProject: vi.fn(),
     updateProject: vi.fn(),
     patchProject: vi.fn(),

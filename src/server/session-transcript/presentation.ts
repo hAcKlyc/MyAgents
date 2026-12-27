@@ -12,6 +12,7 @@ export class TranscriptPresentation {
   private text: ProductBlockTarget | undefined;
   private thinking: ProductBlockTarget | undefined;
   private sequence = 0;
+  private publishedTextLength = 0;
   private nativeMessageId: string | undefined;
   private readonly childNativeMessages = new Map<string, string>();
   private readonly nativeMessages = new Map<string, NativeMessage>();
@@ -32,7 +33,14 @@ export class TranscriptPresentation {
         if (message.blocks.every(block => removed.has(block.target.messageId))) this.nativeMessages.delete(id);
       }
     });
-    if (publish) content.writer.subscribeOperations(publish);
+    if (publish) content.writer.subscribeOperations(operation => {
+      publish(operation);
+      // The client projection forwards every text append (including split
+      // Unicode payloads). Count only after synchronous publication succeeds.
+      if (operation.kind === 'text-append' && operation.field === 'text') {
+        this.publishedTextLength += operation.text.length;
+      }
+    });
   }
 
   get currentNativeMessageId(): string | undefined { return this.nativeMessageId; }
@@ -330,14 +338,19 @@ export class TranscriptPresentation {
     this.thinking = undefined;
   }
 
-  record(event: string, payload: unknown): void {
+  /** True only when this exact invocation has already sent the full text via V2. */
+  record(event: string, payload: unknown): true | void {
     if (this.nativeMessageId && this.retractedNativeMessages.has(this.nativeMessageId)
       && (event === 'chat:message-chunk' || event === 'chat:thinking-start' || event === 'chat:thinking-chunk'
         || event === 'chat:tool-use-start' || event === 'chat:server-tool-use-start')) return;
     if (event === 'chat:message-chunk') {
       if (typeof payload === 'string' && payload) {
         const target = this.textTarget();
-        if (!this.isConfirmed(target)) this.content.append(target, 'text', payload);
+        if (!this.isConfirmed(target)) {
+          const before = this.publishedTextLength;
+          this.content.append(target, 'text', payload);
+          if (this.publishedTextLength - before === payload.length) return true;
+        }
       }
       return;
     }

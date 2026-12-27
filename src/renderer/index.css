@@ -562,6 +562,130 @@ html[data-color-scheme='dark'] {
   --global-sidebar-row-bg: var(--paper-inset);
 }
 
+/* Keep the row lit when the pointer moves from navigation to its sibling action. */
+.global-sidebar-task-row:is(:hover, :focus-within) [data-global-sidebar-nav-button]:not([aria-current]) {
+  background-color: var(--hover-bg);
+  color: var(--ink);
+}
+
+/* A translucent local surface remains visible on selected rows. The disclosure
+   paints the same surface when the pointer is over its full-height padding. */
+.global-sidebar-inline-action {
+  border-radius: min(var(--radius-md), var(--space-2));
+  color: var(--ink-muted);
+  transition: color var(--duration-fast) var(--ease-default),
+    background-color var(--duration-fast) var(--ease-default),
+    opacity var(--duration-fast) var(--ease-default);
+}
+
+.global-sidebar-inline-action:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.global-sidebar-inline-action:is(:hover, :focus-visible),
+.global-sidebar-agent-disclosure:is(:hover, :focus-visible) > .global-sidebar-inline-action {
+  background-color: color-mix(in srgb, var(--ink) 8%, transparent);
+  color: var(--ink);
+}
+
+.global-sidebar-inline-action:active,
+.global-sidebar-agent-disclosure:active > .global-sidebar-inline-action {
+  background-color: color-mix(in srgb, var(--ink) 14%, transparent);
+}
+
+/* Clear the 30px avatar under the 14px Team AI mark. The gap shows the actual
+   row surface, including selection, instead of painting a ring over it. */
+.global-sidebar-team-avatar {
+  mask-image: radial-gradient(circle at 25px 25px, transparent 7.5px, currentColor 8.5px);
+}
+
+.global-sidebar-resource-row[data-global-sidebar-session-row][aria-current='page'] {
+  --global-sidebar-row-bg: var(--paper-inset);
+}
+
+/* Share the branch centre with the selected marker. The transparent hit
+   area belongs to the open button, including the part outside its bounds. */
+.global-sidebar-session-unread {
+  position: absolute;
+  inset-inline-start: calc(-1 * var(--space-1-5) - 10.5px);
+  inset-block: 0;
+  width: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.global-sidebar-session-unread [data-tab-activity-indicator] {
+  box-shadow: 0 0 0 2px var(--global-sidebar-surface);
+}
+
+[data-global-sidebar-workspace-list] {
+  container-type: inline-size;
+}
+
+.global-sidebar-channel {
+  flex: none;
+  max-width: 5em;
+  padding-inline: var(--space-1);
+  line-height: 18px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink-secondary);
+}
+
+.global-sidebar-channel-full {
+  display: none;
+}
+
+@container (min-width: 284px) {
+  .global-sidebar-channel-short { display: none; }
+  .global-sidebar-channel-full { display: inline; }
+}
+
+@container (max-width: 283px) {
+  [data-global-sidebar-session-star]:has(~ [data-global-sidebar-session-pinned]) { display: none; }
+}
+
+@container (max-width: 219px) {
+  [data-global-sidebar-session-row] > button { gap: var(--space-1); }
+  [data-global-sidebar-session-row]:has(.global-sidebar-channel, [data-global-sidebar-session-clock])
+    :is([data-global-sidebar-session-star], [data-global-sidebar-session-pinned]) {
+    display: none;
+  }
+  .global-sidebar-channel { padding-inline: 3px; }
+}
+
+.global-sidebar-session-end {
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.global-sidebar-channel ~ .global-sidebar-session-end {
+  min-width: 52px;
+}
+
+.global-sidebar-session-end[data-session-activity='running'] {
+  color: var(--success);
+  gap: var(--space-1-5);
+}
+
+.global-sidebar-session-end[data-session-activity='stopping'] {
+  gap: var(--space-1);
+}
+
+.global-sidebar-session-end[data-session-activity='waitingForUser'] {
+  color: var(--warning);
+  gap: var(--space-1);
+}
+
+/* Leave the live dot or attention icon visible alongside the row menu. */
+[data-global-sidebar-session-row]:hover [data-session-activity] > span:last-child,
+[data-global-sidebar-session-row]:focus-within [data-session-activity] > span:last-child,
+[data-global-sidebar-session-row][data-menu-open='true'] [data-session-activity] > span:last-child {
+  opacity: 0;
+}
+
 .global-sidebar-session-title {
   /* The smaller text needs less lift than 14px labels, including in the flyout. */
   translate: 0 -0.5px;
@@ -614,6 +738,10 @@ html[data-color-scheme='dark'] {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .global-sidebar-inline-action {
+    transition: none;
+  }
+
   .global-sidebar-resource-row[data-recently-created],
   .new-agent-panel-page[data-enter] {
     animation: none;
@@ -640,6 +768,7 @@ html[data-color-scheme='dark'] {
 }
 
 [data-global-sidebar-session-action-overlay] {
+  height: 100%;
   right: calc(var(--global-sidebar-action-inset) - var(--space-2));
 }
 
@@ -1182,12 +1311,28 @@ pre code {
   padding-left: 0 !important;
 }
 
-/* Settings sidebar floating divider */
-.settings-sidebar {
+/* Settings tab navigation */
+.settings-sidebar:not([data-layout="compact"]) {
   position: relative;
+  width: 208px;
+  padding-inline: 24px 20px;
 }
 
-.settings-sidebar::after {
+.settings-sidebar[data-layout="medium"] {
+  width: 196px;
+  padding-inline: 20px 16px;
+}
+
+.settings-sidebar[data-layout="narrow"] {
+  width: 178px;
+  padding-inline: 16px;
+}
+
+.settings-sidebar[data-layout="narrow"] .settings-nav-group button {
+  padding-inline: 14px 8px;
+}
+
+.settings-sidebar:not([data-layout="compact"])::after {
   content: '';
   position: absolute;
   right: 0;
@@ -1197,73 +1342,50 @@ pre code {
   background: var(--line);
 }
 
-/* Settings sidebar active indicator — left accent bar */
-.settings-nav-active {
+.settings-root:has(> .settings-sidebar[data-layout="compact"]) {
   position: relative;
+  flex-direction: column;
 }
 
-.settings-nav-active::before {
-  content: '';
+.settings-sidebar[data-layout="compact"] .settings-nav-panel {
   position: absolute;
-  left: 0;
-  top: 6px;
-  bottom: 6px;
-  width: 2px;
-  border-radius: 9999px;
-  background: color-mix(in srgb, var(--accent) 80%, transparent);
+  inset: 0 auto 0 0;
+  width: 220px;
+  padding-inline: 20px;
+  background: var(--paper);
+  box-shadow: var(--theme-shadow-lg);
+  z-index: 50;
 }
 
-@media (max-width: 640px) {
-  .settings-root {
-    flex-direction: column;
-  }
+.settings-nav-panel {
+  padding-top: 24px;
+}
 
-  .settings-sidebar {
-    width: 100%;
-    flex-shrink: 0;
-    padding: 16px;
-  }
+.settings-nav-group {
+  margin-top: clamp(24px, 3.5vh, 32px);
+}
 
-  .settings-sidebar::after {
-    left: 16px;
-    right: 16px;
-    top: auto;
-    bottom: 0;
-    width: auto;
-    height: 1px;
-  }
+.settings-nav-group button {
+  min-height: clamp(36px, 4.6vh, 44px);
+}
 
-  .settings-nav {
-    display: flex;
-    gap: 8px;
-    margin: 0 -4px;
-    overflow-x: auto;
-    padding: 0 4px 4px;
-    scrollbar-width: none;
-  }
+.settings-nav-group button + button {
+  margin-top: 2px;
+}
 
-  .settings-nav::-webkit-scrollbar {
-    display: none;
-  }
+@media (max-height: 796px) {
+  .settings-nav-panel { padding-top: 20px; }
+  .settings-nav-group { margin-top: 24px; }
+  .settings-nav-group h2 { margin-bottom: 6px; }
+  .settings-nav-group button { min-height: 36px; padding-block: 5px; }
+  .settings-nav-group button + button { margin-top: 0; }
+}
 
-  .settings-nav > button {
-    width: auto;
-    flex: 0 0 auto;
-    white-space: nowrap;
-  }
-
-  .settings-nav > :not([hidden]) ~ :not([hidden]) {
-    margin-top: 0;
-  }
-
-  .settings-nav-active::before {
-    left: 8px;
-    right: 8px;
-    top: auto;
-    bottom: 0;
-    width: auto;
-    height: 2px;
-  }
+@media (max-height: 739px) {
+  .settings-nav-panel { padding-top: 16px; }
+  .settings-nav-group { margin-top: 20px; }
+  .settings-nav-group h2 { margin-bottom: 4px; }
+  .settings-nav-group button { min-height: 34px; }
 }
 
 /* ============================================

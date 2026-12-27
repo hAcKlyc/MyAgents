@@ -1,4 +1,4 @@
-import { inboxHistoryRestrictions } from '../runtimes/external-session';
+import { getExternalBrowserExecution, inboxHistoryRestrictions } from '../runtimes/external-session';
 import { recordExternalNotificationEvent } from '../runtimes/external-session';
 import { getExternalChannelSnapshot } from '../runtimes/external-session';
 import { updateExternalRuntimeConfig } from '../runtimes/external-session';
@@ -188,7 +188,7 @@ function getRuntimeSessionId(): string {
 function sessionMessageToReplayMessage(message: SessionMessage): SessionEngineReplayMessage {
   return {
     ...message,
-    content: shrinkReplayContentForClient(message.content),
+    content: shrinkReplayContentForClient(message.content, message.role),
   };
 }
 
@@ -336,6 +336,15 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
 
     inspectRuntime: inspectExternalRuntime,
 
+    getBrowserExecution() { return getExternalBrowserExecution(); },
+    getBrowserContext() {
+      return {
+        sessionId: getRuntimeSessionId() || null,
+        workspacePath: getRuntimeWorkspacePath() || null,
+        mcpServerIds: getProductExtensionConfigSnapshot().mcpServerIds,
+      };
+    },
+
     getSessionConfigSnapshot() {
       const runtimeSessionId = getRuntimeSessionId();
       const session = runtimeSessionId ? getSessionMetadata(runtimeSessionId) : null;
@@ -453,6 +462,7 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
           asyncQuestionReply: request.asyncQuestionReply,
           desktopQuery: request.desktopQuery,
           retryHistoryScope: request.retryHistoryScope,
+          retryBrowserRoot: request.retryBrowserRoot,
           workspacePath: request.workspacePath,
           scenario: request.scenario,
           analyticsSource: request.analyticsSource,
@@ -785,6 +795,8 @@ export function createExternalSessionEngine(kind: 'external' | 'integrated' = 'e
         return {
           success: false,
           enqueued: false,
+          ...(result.startupFailure && !result.admissionUnconfirmed
+            ? { startupFailure: result.startupFailure } : {}),
           error: result.error ?? 'Failed to start external runtime turn',
           status: 503,
         };

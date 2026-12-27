@@ -5,8 +5,13 @@ use std::time::Duration;
 
 use crate::config_io::with_config_lock;
 use crate::cron_task::normalize_path;
-use crate::im::types::{HeartbeatConfig, MemoryAutoUpdateConfig};
+use crate::im::channel_messaging::{resolve_scope, ScopeRequest};
+use crate::im::types::{
+    AgentConfigRust, AgentWorkspaceMode, HeartbeatConfig, MemoryAutoUpdateConfig,
+};
+use crate::im::{ManagedAgents, ManagedImBots};
 use crate::sidecar::{self, ManagedSidecarManager, SidecarOwner};
+#[cfg(test)]
 use crate::utils::bom::strip_bom;
 use crate::utils::system_reminder::{leading_system_reminder_kind, strip_leading_system_reminder};
 use crate::{ulog_info, ulog_warn};
@@ -45,46 +50,12 @@ async fn normalize_managed_task_session_shape(
     if !managed_task_session_shape_drifted(task) {
         return Ok(task.clone());
     }
-    stop_managed_task(
-        store,
-        task,
-        "memory auto-update dispatcher Session binding normalized",
-    )
-    .await?;
     store
         .update(crate::task::TaskUpdateInput {
             id: task.id.clone(),
-            name: None,
-            executor: None,
-            description: None,
-            workspace_id: None,
-            workspace_path: None,
-            execution_mode: None,
             run_mode: Some(MANAGED_AUTO_UPDATE_RUN_MODE),
-            end_conditions: None,
-            interval_minutes: None,
-            cron_expression: None,
-            cron_timezone: None,
-            start_at: None,
-            recurring_window: None,
-            dispatch_at: None,
-            trigger: None,
-            clear_trigger: false,
-            model: None,
-            provider_id: None,
-            clear_provider_override: false,
-            permission_mode: None,
             preselected_session_id: Some(String::new()),
-            runtime: None,
-            runtime_config: None,
-            clear_runtime_override: false,
-            mcp_enabled_servers: None,
-            clear_mcp_override: false,
-            tags: None,
-            notification: None,
-            notification_patch: None,
-            prompt: None,
-            expected_prompt: None,
+            ..Default::default()
         })
         .await
 }
@@ -178,12 +149,30 @@ struct SessionJsonlAnalysis {
 #[derive(Debug)]
 struct SessionCandidate {
     id: String,
+    owner: MemoryUpdateOwner,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MemoryUpdateOwner {
+    Personal,
+    TeamPrimary,
+    TeamPeer(String),
+}
+
+#[derive(Debug)]
+struct MemoryUpdateWorkspace {
+    agent_id: String,
+    workspace_path: String,
+    project_id: Option<String>,
+    mode: AgentWorkspaceMode,
+    primary_session_id: Option<String>,
 }
 
 #[derive(Debug)]
 enum SessionUpdateOutcome {
     Updated,
     Busy,
+    Stale,
     Canceled,
     TerminationUnconfirmed(String),
     Failed(String),
@@ -352,13 +341,6 @@ pub async fn configure_memory_auto_update_task(
         }
     }
 
-    // Session ownership is an invariant of the dispatcher row, independent
-    // of whether the Agent is currently enabled. Normalize before the config
-    // gate so disabled, archived, and orphaned historical rows also converge.
-    if let Some(existing) = keep.take() {
-        keep = Some(normalize_managed_task_session_shape(store, &existing).await?);
-    }
-
     let Some(mut config) = request
         .memory_auto_update
         .clone()
@@ -366,6 +348,8 @@ pub async fn configure_memory_auto_update_task(
     else {
         if let Some(task) = keep {
             stop_managed_task(store, &task, "memory auto-update disabled").await?;
+            // Disabled and orphaned dispatchers must also release legacy bindings.
+            normalize_managed_task_session_shape(store, &task).await?;
             return Ok(ConfigureMemoryAutoUpdateTaskResult {
                 enabled: false,
                 task_id: Some(task.id),
@@ -378,87 +362,12 @@ pub async fn configure_memory_auto_update_task(
     };
 
     apply_heartbeat_timezone_fallback(&mut config, request.heartbeat.as_ref());
-    let desired_window = recurring_window(&config);
     let task = if let Some(existing) = keep {
-        let start_at = if existing.recurring_window.as_ref() == Some(&desired_window)
-            && existing
-                .start_at
-                .as_deref()
-                .is_some_and(|value| DateTime::parse_from_rfc3339(value).is_ok())
-        {
-            existing.start_at.clone().unwrap_or_default()
-        } else {
-            next_scan_start_at(&config).to_rfc3339()
-        };
-        let drifted = existing.name != MANAGED_AUTO_UPDATE_NAME
-            || existing.execution_mode != crate::task::TaskExecutionMode::Recurring
-            || existing.interval_minutes != Some(SCAN_CADENCE_MINUTES)
-            || existing.cron_expression.is_some()
-            || existing.start_at.as_deref() != Some(start_at.as_str())
-            || existing.recurring_window.as_ref() != Some(&desired_window)
-            || existing
-                .notification
-                .as_ref()
-                .is_some_and(|value| value.desktop)
-            || existing.managed_kind.as_deref()
-                != Some(crate::task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH);
-
-        if drifted {
-            stop_managed_task(
-                store,
-                &existing,
-                "memory auto-update settings changed; re-arming",
-            )
-            .await?;
-            store
-                .update(crate::task::TaskUpdateInput {
-                    id: existing.id,
-                    name: Some(MANAGED_AUTO_UPDATE_NAME.to_string()),
-                    executor: None,
-                    description: Some("System-managed memory auto-update dispatcher.".to_string()),
-                    workspace_id: None,
-                    workspace_path: None,
-                    execution_mode: Some(crate::task::TaskExecutionMode::Recurring),
-                    run_mode: Some(MANAGED_AUTO_UPDATE_RUN_MODE),
-                    end_conditions: Some(crate::task::TaskEndConditions::default()),
-                    interval_minutes: Some(SCAN_CADENCE_MINUTES),
-                    cron_expression: Some(String::new()),
-                    cron_timezone: Some(String::new()),
-                    start_at: Some(start_at),
-                    recurring_window: Some(desired_window),
-                    dispatch_at: None,
-                    trigger: None,
-                    clear_trigger: true,
-                    model: None,
-                    provider_id: None,
-                    clear_provider_override: true,
-                    permission_mode: Some(String::new()),
-                    preselected_session_id: Some(String::new()),
-                    runtime: None,
-                    runtime_config: None,
-                    clear_runtime_override: true,
-                    mcp_enabled_servers: None,
-                    clear_mcp_override: true,
-                    tags: Some(vec!["system".to_string(), "memory".to_string()]),
-                    notification: Some(crate::task::NotificationConfig {
-                        desktop: false,
-                        bot_channel_id: None,
-                        bot_thread: None,
-                        events: Some(vec![]),
-                        version: None,
-            ..Default::default()
-        }),
-                    notification_patch: None,
-                    prompt: Some(MANAGED_AUTO_UPDATE_PROMPT.to_string()),
-                    expected_prompt: None,
-                })
-                .await?
-        } else {
-            existing
-        }
+        reconcile_existing_dispatcher(store, &existing.id, &config).await?
     } else {
         store
             .create_system_managed_direct(crate::task::TaskCreateDirectInput {
+                options: Default::default(),
                 name: MANAGED_AUTO_UPDATE_NAME.to_string(),
                 executor: crate::task::TaskExecutor::Agent,
                 description: Some("System-managed memory auto-update dispatcher.".to_string()),
@@ -472,7 +381,7 @@ pub async fn configure_memory_auto_update_task(
                 cron_expression: None,
                 cron_timezone: None,
                 start_at: Some(next_scan_start_at(&config).to_rfc3339()),
-                recurring_window: Some(desired_window),
+                recurring_window: Some(recurring_window(&config)),
                 dispatch_at: None,
                 trigger: None,
                 model: None,
@@ -491,8 +400,8 @@ pub async fn configure_memory_auto_update_task(
                     bot_thread: None,
                     events: Some(vec![]),
                     version: None,
-            ..Default::default()
-        }),
+                    ..Default::default()
+                }),
             })
             .await?
     };
@@ -507,6 +416,71 @@ pub async fn configure_memory_auto_update_task(
     Ok(ConfigureMemoryAutoUpdateTaskResult {
         enabled: true,
         task_id: Some(task.id),
+    })
+}
+
+async fn reconcile_existing_dispatcher(
+    store: &std::sync::Arc<crate::task::TaskStore>,
+    id: &str,
+    config: &MemoryAutoUpdateConfig,
+) -> Result<crate::task::Task, String> {
+    store
+        .reconcile_managed_task(id, |current| dispatcher_update(current, config))
+        .await
+}
+
+fn dispatcher_update(
+    existing: &crate::task::Task,
+    config: &MemoryAutoUpdateConfig,
+) -> Option<crate::task::TaskUpdateInput> {
+    let desired_window = recurring_window(config);
+    let start_at = existing
+        .managed_start_at_patch(&desired_window, || next_scan_start_at(config).to_rfc3339());
+    let drifted = existing.name != MANAGED_AUTO_UPDATE_NAME
+        || existing.execution_mode != crate::task::TaskExecutionMode::Recurring
+        || existing.interval_minutes != Some(SCAN_CADENCE_MINUTES)
+        || existing.cron_expression.is_some()
+        || managed_task_session_shape_drifted(existing)
+        || start_at.is_some()
+        || existing.recurring_window.as_ref() != Some(&desired_window)
+        || existing
+            .notification
+            .as_ref()
+            .is_some_and(|value| value.desktop)
+        || existing.managed_kind.as_deref()
+            != Some(crate::task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH);
+
+    if !drifted {
+        return None;
+    }
+
+    Some(crate::task::TaskUpdateInput {
+        id: existing.id.clone(),
+        name: Some(MANAGED_AUTO_UPDATE_NAME.to_string()),
+        description: Some("System-managed memory auto-update dispatcher.".to_string()),
+        execution_mode: Some(crate::task::TaskExecutionMode::Recurring),
+        run_mode: Some(MANAGED_AUTO_UPDATE_RUN_MODE),
+        end_conditions: Some(crate::task::TaskEndConditions::default()),
+        interval_minutes: Some(SCAN_CADENCE_MINUTES),
+        cron_expression: Some(String::new()),
+        cron_timezone: Some(String::new()),
+        start_at,
+        recurring_window: Some(desired_window),
+        clear_trigger: true,
+        clear_provider_override: true,
+        permission_mode: Some(String::new()),
+        preselected_session_id: Some(String::new()),
+        clear_runtime_override: true,
+        clear_mcp_override: true,
+        tags: Some(vec!["system".to_string(), "memory".to_string()]),
+        notification: Some(crate::task::NotificationConfig {
+            desktop: false,
+            events: Some(vec![]),
+            version: None,
+            ..Default::default()
+        }),
+        prompt: Some(MANAGED_AUTO_UPDATE_PROMPT.to_string()),
+        ..Default::default()
     })
 }
 
@@ -643,7 +617,8 @@ async fn find_managed_tasks_for_agent(agent_id: &str) -> Vec<crate::task::Task> 
 
 pub(crate) async fn pause_tasks_for_removed_agent(agent_id: &str) -> Result<(), String> {
     let _configure_lifecycle = CONFIGURE_LIFECYCLES.acquire(&[agent_id]).await;
-    let store = crate::task::get_task_store().ok_or_else(|| "task store not initialized".to_string())?;
+    let store =
+        crate::task::get_task_store().ok_or_else(|| "task store not initialized".to_string())?;
     for task in find_managed_tasks_for_agent(agent_id).await {
         stop_managed_task(store, &task, "Agent removed").await?;
     }
@@ -654,11 +629,11 @@ pub async fn run_managed_task_batch(
     task: &crate::task::Task,
     queue_id: &str,
 ) -> Result<ManagedMemoryAutoUpdateOutcome, String> {
-    let Some((workspace_path, mut config, heartbeat)) =
-        load_enabled_memory_auto_update_agent_by_id(&task.workspace_id)?
+    let Some((workspace, config)) =
+        load_memory_update_workspace(&task.workspace_id, &task.workspace_path)
     else {
         let text = format!(
-            "Memory auto-update hidden batch skipped for agent {}: proactive Agent or memoryAutoUpdate is disabled.",
+            "Memory auto-update hidden batch skipped for agent {}: workspace unavailable or memoryAutoUpdate disabled.",
             task.workspace_id
         );
         return Ok(ManagedMemoryAutoUpdateOutcome {
@@ -668,12 +643,10 @@ pub async fn run_managed_task_batch(
             output_text: text,
         });
     };
-    apply_heartbeat_timezone_fallback(&mut config, heartbeat.as_ref());
-
     if !is_in_update_window(&config) {
         let text = format!(
             "Memory auto-update hidden batch skipped for {}: outside update window {}-{}.",
-            workspace_path, config.update_window_start, config.update_window_end
+            workspace.workspace_path, config.update_window_start, config.update_window_end
         );
         return Ok(ManagedMemoryAutoUpdateOutcome {
             success: true,
@@ -688,8 +661,7 @@ pub async fn run_managed_task_batch(
         .ok_or_else(|| "SidecarManager state not available".to_string())?;
     let summary = run_batch(
         handle,
-        &task.workspace_id,
-        &workspace_path,
+        &workspace,
         &config,
         &sidecar_state,
         &task.id,
@@ -708,15 +680,15 @@ fn managed_batch_outcome(summary: &MemoryAutoUpdateBatchSummary) -> ManagedMemor
     }
 }
 
-pub async fn run_batch<R: Runtime>(
+async fn run_batch<R: Runtime>(
     app_handle: &AppHandle<R>,
-    agent_id: &str,
-    workspace_path: &str,
+    workspace: &MemoryUpdateWorkspace,
     config: &MemoryAutoUpdateConfig,
     sidecar_manager: &ManagedSidecarManager,
     task_id: &str,
     queue_id: &str,
 ) -> MemoryAutoUpdateBatchSummary {
+    let workspace_path = &workspace.workspace_path;
     let mut summary = MemoryAutoUpdateBatchSummary {
         completed_at: Utc::now().to_rfc3339(),
         ..Default::default()
@@ -733,7 +705,10 @@ pub async fn run_batch<R: Runtime>(
         return summary;
     }
 
-    if let Err(error) = prepare_update_memory_file(workspace_path) {
+    if let Err(error) = crate::workspace_files::memory_rules::ensure_update_memory_file_for_mode(
+        workspace_path,
+        workspace.mode,
+    ) {
         ulog_warn!(
             "[memory-auto-update] failed to prepare UPDATE_MEMORY.md for {}: {}",
             workspace_path,
@@ -749,7 +724,18 @@ pub async fn run_batch<R: Runtime>(
         inflight.release().await;
         return summary;
     };
-    let candidates = match collect_candidates(&data_dir, workspace_path, config, &mut summary) {
+    let agents = app_handle.try_state::<ManagedAgents>();
+    let bots = app_handle.try_state::<ManagedImBots>();
+    let candidates = match collect_candidates(
+        &data_dir,
+        workspace,
+        config,
+        &mut summary,
+        agents.as_deref(),
+        bots.as_deref(),
+    )
+    .await
+    {
         Ok(candidates) => candidates,
         Err(error) => {
             summary.scan_error = Some(error);
@@ -768,15 +754,11 @@ pub async fn run_batch<R: Runtime>(
         // either wins first (and this stale candidate is skipped) or observes
         // the live batch and cannot remove the Session mid-update.
         let session_lifecycle = crate::sidecar::acquire_session_lifecycle(&[&candidate.id]).await;
-        match read_session_index(&data_dir) {
-            Ok(Some(rows)) if rows.iter().any(|row| row.id == candidate.id) => {}
-            Ok(Some(_)) => continue,
-            Ok(None) => {
-                summary.scan_error = Some("Session index disappeared during scan");
-                break;
-            }
-            Err(error) => {
-                summary.scan_error = Some(error);
+        match crate::session_index::one(&data_dir, &candidate.id) {
+            Ok(Some(_)) => {}
+            Ok(None) => continue,
+            Err(_) => {
+                summary.scan_error = Some("Cannot read session index");
                 break;
             }
         }
@@ -788,9 +770,22 @@ pub async fn run_batch<R: Runtime>(
             break;
         }
         drop(session_lifecycle);
+        // A router can take the Session lifecycle while holding its own lock.
+        // Resolve IM ownership only outside that fence, before waking a Sidecar.
+        match candidate
+            .still_current(&data_dir, workspace, agents.as_deref(), bots.as_deref())
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                summary.scan_error = Some(error);
+                break;
+            }
+        }
         match update_single_session(
-            &candidate.id,
-            workspace_path,
+            &candidate,
+            workspace,
             sidecar_manager,
             app_handle,
             &http_client,
@@ -813,6 +808,7 @@ pub async fn run_batch<R: Runtime>(
                     candidate.id
                 );
             }
+            SessionUpdateOutcome::Stale => continue,
             SessionUpdateOutcome::Canceled => break,
             SessionUpdateOutcome::TerminationUnconfirmed(error) => {
                 summary.failed += 1;
@@ -836,7 +832,7 @@ pub async fn run_batch<R: Runtime>(
     }
 
     if summary.updated > 0 {
-        update_successful_completion(app_handle, agent_id, summary.updated).await;
+        update_successful_completion(app_handle, &workspace.agent_id, summary.updated).await;
     }
 
     summary.completed_at = Utc::now().to_rfc3339();
@@ -915,32 +911,36 @@ fn apply_heartbeat_timezone_fallback(
     }
 }
 
-fn load_disk_memory_auto_update_agents() -> Result<Vec<DiskMemoryAutoUpdateAgent>, String> {
-    let mut agents = crate::im::read_agent_configs_from_disk();
-    for agent in &mut agents {
-        if crate::im::is_agent_workspace_archived(agent) {
-            // Keep the managed task record converged to disabled while the
-            // Project lifecycle gate is closed. Do not mutate config.json.
-            agent.enabled = false;
-        }
+fn memory_update_mode(agent: &AgentConfigRust) -> AgentWorkspaceMode {
+    if crate::im::is_agent_workspace_archived(agent) {
+        return AgentWorkspaceMode::Standard;
     }
-    Ok(collect_disk_memory_auto_update_agents(agents))
+    crate::im::primary_session::effective_mode(&agent.id, agent.enabled)
+}
+
+fn load_disk_memory_auto_update_agents() -> Result<Vec<DiskMemoryAutoUpdateAgent>, String> {
+    Ok(collect_disk_memory_auto_update_agents(
+        crate::im::read_agent_configs_from_disk(),
+        memory_update_mode,
+    ))
 }
 
 fn collect_disk_memory_auto_update_agents(
-    agents: Vec<crate::im::types::AgentConfigRust>,
+    agents: Vec<AgentConfigRust>,
+    mode_for: impl Fn(&AgentConfigRust) -> AgentWorkspaceMode,
 ) -> Vec<DiskMemoryAutoUpdateAgent> {
     let mut result = Vec::new();
     for agent in agents {
-        let Some(memory_auto_update) = agent.memory_auto_update else {
+        let memory_auto_update = agent.memory_auto_update_for(mode_for(&agent));
+        if memory_auto_update.is_none() && agent.memory_auto_update.is_none() {
             continue;
-        };
+        }
 
         result.push(DiskMemoryAutoUpdateAgent {
             request: ConfigureMemoryAutoUpdateTaskRequest {
                 agent_id: agent.id,
                 workspace_path: agent.resolved_workspace_path,
-                memory_auto_update: agent.enabled.then_some(memory_auto_update),
+                memory_auto_update,
                 heartbeat: agent.heartbeat,
             },
         });
@@ -948,16 +948,176 @@ fn collect_disk_memory_auto_update_agents(
     result
 }
 
-fn prepare_update_memory_file(workspace_path: &str) -> Result<(), String> {
-    crate::workspace_files::memory_rules::ensure_update_memory_file_for_workspace(workspace_path)
-        .map(|_| ())
+impl SessionMeta {
+    fn belongs_to(&self, workspace: &MemoryUpdateWorkspace) -> bool {
+        if !self
+            .agent_dir
+            .as_deref()
+            .is_some_and(|dir| normalize_path(dir) == normalize_path(&workspace.workspace_path))
+            || self
+                .other
+                .get("origin")
+                .and_then(|origin| origin.get("kind"))
+                .and_then(Value::as_str)
+                == Some("registered-agent")
+        {
+            return false;
+        }
+        match self.other.get("projectId") {
+            Some(id) => id
+                .as_str()
+                .is_some_and(|id| Some(id) == workspace.project_id.as_deref()),
+            // Only legacy personal Sessions predate Project ownership.
+            None => workspace.mode == AgentWorkspaceMode::PersonalProactive,
+        }
+    }
+
+    /// Reading one's own transcript for maintenance is independent of the
+    /// right to expose it to another Session. A mixed peer keeps "deny" but
+    /// still needs an unambiguous, current binding to this exact Agent.
+    async fn memory_update_owner(
+        &self,
+        workspace: &MemoryUpdateWorkspace,
+        agents: Option<&ManagedAgents>,
+        bots: Option<&ManagedImBots>,
+    ) -> Option<MemoryUpdateOwner> {
+        let history = self.other.get("historyScope").and_then(Value::as_str);
+        if workspace.mode == AgentWorkspaceMode::PersonalProactive {
+            return (!history.is_some_and(|scope| {
+                scope.starts_with("team:") || scope.starts_with("peer:") || scope == "deny"
+            }))
+            .then_some(MemoryUpdateOwner::Personal);
+        }
+        if workspace.mode != AgentWorkspaceMode::TeamAi
+            || self
+                .other
+                .get("workerOrigin")
+                .is_some_and(|origin| !origin.is_null())
+        {
+            return None;
+        }
+        let origin = self.other.get("origin")?.get("kind")?.as_str()?;
+        let history = history?;
+        if workspace.primary_session_id.as_deref() == Some(&self.id) {
+            return (origin == "desktop"
+                && history == crate::im::primary_session::team_scope(&workspace.agent_id))
+            .then_some(MemoryUpdateOwner::TeamPrimary);
+        }
+        if origin != "agent-channel" || !(history.starts_with("peer:") || history == "deny") {
+            return None;
+        }
+        let scope = resolve_scope(
+            agents,
+            bots,
+            &self.id,
+            Path::new(&workspace.workspace_path),
+            ScopeRequest::TurnContext(None),
+        )
+        .await
+        .ok()?;
+        let target = scope.binding.as_ref()?;
+        if scope.primary_bindings.is_some()
+            || target.id.trim().is_empty()
+            || scope.session_key.as_deref()?.trim().is_empty()
+            || !scope.channels.iter().any(|channel| {
+                channel.id == target.channel_id
+                    && channel.agent_id.as_deref() == Some(&workspace.agent_id)
+            })
+        {
+            return None;
+        }
+        let binding = scope.history_binding().ok()??;
+        (history == "deny" || history == binding).then_some(MemoryUpdateOwner::TeamPeer(binding))
+    }
+}
+
+async fn current_memory_update_owner(
+    data_dir: &Path,
+    agent_id: &str,
+    task_path: &str,
+    session_id: &str,
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
+) -> Result<Option<(Option<String>, MemoryUpdateOwner)>, &'static str> {
+    let Some(row) =
+        crate::session_index::one(data_dir, session_id).map_err(|_| "Cannot read session index")?
+    else {
+        return Ok(None);
+    };
+    let session: SessionMeta = serde_json::from_value(row).map_err(|_| "Invalid session index")?;
+    let Some((current, _)) = load_memory_update_workspace(agent_id, task_path) else {
+        return Ok(None);
+    };
+    if session.id != session_id || !session.belongs_to(&current) {
+        return Ok(None);
+    }
+    Ok(session
+        .memory_update_owner(&current, agents, bots)
+        .await
+        .map(|owner| (current.project_id, owner)))
+}
+
+impl SessionCandidate {
+    async fn still_current(
+        &self,
+        data_dir: &Path,
+        workspace: &MemoryUpdateWorkspace,
+        agents: Option<&ManagedAgents>,
+        bots: Option<&ManagedImBots>,
+    ) -> Result<bool, &'static str> {
+        let current = current_memory_update_owner(
+            data_dir,
+            &workspace.agent_id,
+            &workspace.workspace_path,
+            &self.id,
+            agents,
+            bots,
+        )
+        .await?;
+        Ok(current.is_some_and(|(project_id, owner)| {
+            project_id == workspace.project_id && owner == self.owner
+        }))
+    }
+}
+
+/// The scheduler independently verifies the active queue and its exact Session.
+/// Re-read the Project and current IM route at admission, after Node preparation.
+pub(crate) async fn can_dispatch_memory_update(
+    task: &crate::task::Task,
+    session_id: &str,
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
+) -> bool {
+    let Some(data_dir) = crate::app_dirs::myagents_data_dir() else {
+        return false;
+    };
+    task.managed_kind.as_deref() == Some(crate::task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH)
+        && matches!(
+            current_memory_update_owner(
+                &data_dir,
+                &task.workspace_id,
+                &task.workspace_path,
+                session_id,
+                agents,
+                bots,
+            )
+            .await,
+            Ok(Some(_))
+        )
 }
 
 fn read_session_index(dir: &Path) -> Result<Option<Vec<SessionMeta>>, &'static str> {
-    decode_session_index(std::fs::read_to_string(dir.join("sessions.json")))
+    let rows =
+        crate::session_index::list(dir, None, None).map_err(|_| "Cannot read session index")?;
+    rows.into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+        .map_err(|_| "Invalid session index")
 }
 
 // Never include paths, raw row values or serde error text in Task history.
+#[cfg(test)]
 fn decode_session_index(
     contents: std::io::Result<String>,
 ) -> Result<Option<Vec<SessionMeta>>, &'static str> {
@@ -974,16 +1134,17 @@ fn decode_session_index(
     }
 }
 
-fn collect_candidates(
+async fn collect_candidates(
     myagents_dir: &Path,
-    workspace_path: &str,
+    workspace: &MemoryUpdateWorkspace,
     config: &MemoryAutoUpdateConfig,
     summary: &mut MemoryAutoUpdateBatchSummary,
+    agents: Option<&ManagedAgents>,
+    bots: Option<&ManagedImBots>,
 ) -> Result<Vec<SessionCandidate>, &'static str> {
     // SessionStore creates the index lazily on first use.
     let sessions = read_session_index(myagents_dir)?.unwrap_or_default();
 
-    let normalized_workspace = normalize_path(workspace_path);
     let now = Utc::now();
     let active_session_cutoff = now - chrono::Duration::days(ACTIVE_SESSION_LOOKBACK_DAYS);
     let idle_cutoff = now - chrono::Duration::minutes(IDLE_COOLDOWN_MINUTES);
@@ -991,15 +1152,12 @@ fn collect_candidates(
     let mut candidates = Vec::new();
 
     for session in sessions {
-        let Some(agent_dir) = session.agent_dir.as_ref() else {
-            continue;
-        };
-        if normalize_path(agent_dir) != normalized_workspace {
+        if !session.belongs_to(workspace) {
             continue;
         }
         summary.checked_sessions += 1;
 
-        // sessions.json is only a coarse I/O prefilter. A recent value cannot
+        // SQLite session index is only a coarse I/O prefilter. A recent value cannot
         // make a session eligible because automatic turns may have polluted
         // it; eligibility is always decided from the last human JSONL row.
         // Missing/malformed metadata fails open. A recent JSONL mtime also
@@ -1038,6 +1196,11 @@ fn collect_candidates(
             continue;
         }
 
+        // Resolve active chats only after the inexpensive age filter, but
+        // before reading any transcript. A worker's scope is not a binding.
+        let Some(owner) = session.memory_update_owner(workspace, agents, bots).await else {
+            continue;
+        };
         let analysis = analyze_session_history(&jsonl_path, &session.id, format);
         if !is_within_active_session_lookback(&analysis, now) {
             summary.skipped_inactive += 1;
@@ -1063,7 +1226,10 @@ fn collect_candidates(
             continue;
         }
 
-        candidates.push(SessionCandidate { id: session.id });
+        candidates.push(SessionCandidate {
+            id: session.id,
+            owner,
+        });
     }
 
     Ok(candidates)
@@ -1173,14 +1339,15 @@ fn should_scan_session_history(
 }
 
 async fn update_single_session<R: Runtime>(
-    session_id: &str,
-    workspace_path: &str,
+    candidate: &SessionCandidate,
+    workspace: &MemoryUpdateWorkspace,
     sidecar_manager: &ManagedSidecarManager,
     app_handle: &AppHandle<R>,
     http_client: &reqwest::Client,
     task_id: &str,
     queue_id: &str,
 ) -> SessionUpdateOutcome {
+    let session_id = candidate.id.as_str();
     let owner = SidecarOwner::Task(task_id.to_string());
 
     let target = {
@@ -1212,7 +1379,7 @@ async fn update_single_session<R: Runtime>(
             let ah = app_handle.clone();
             let sm = sidecar_manager.clone();
             let sid = session_id.to_string();
-            let ws = workspace_path.to_string();
+            let ws = workspace.workspace_path.clone();
             let own = owner.clone();
             let started =
                 sidecar::ensure_session_sidecar_with_lifecycle(ah, sm, sid, PathBuf::from(ws), own)
@@ -1238,6 +1405,21 @@ async fn update_single_session<R: Runtime>(
         .await
     {
         return SessionUpdateOutcome::Canceled;
+    }
+
+    // Starting a cold Sidecar can outlive a channel rotation or mode change.
+    let Some(data_dir) = crate::app_dirs::myagents_data_dir() else {
+        return SessionUpdateOutcome::Failed("Session data directory unavailable".into());
+    };
+    let agents = app_handle.try_state::<ManagedAgents>();
+    let bots = app_handle.try_state::<ManagedImBots>();
+    match candidate
+        .still_current(&data_dir, workspace, agents.as_deref(), bots.as_deref())
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return SessionUpdateOutcome::Stale,
+        Err(error) => return SessionUpdateOutcome::Failed(error.into()),
     }
 
     // From this point the HTTP request may reach the runtime even if this
@@ -1352,32 +1534,54 @@ async fn update_successful_completion<R: Runtime>(
     }
 }
 
-fn enabled_memory_auto_update_agent_by_id_with_archive_gate(
+fn enabled_memory_auto_update_agent_by_id(
     agent_id: &str,
-    agents: Vec<crate::im::types::AgentConfigRust>,
-    is_archived: impl Fn(&crate::im::types::AgentConfigRust) -> bool,
-) -> Option<(String, MemoryAutoUpdateConfig, Option<HeartbeatConfig>)> {
-    let agent = agents
-        .into_iter()
-        .find(|agent| agent.id == agent_id && agent.enabled)?;
-    if is_archived(&agent) {
+    agents: Vec<AgentConfigRust>,
+    mode_for: impl Fn(&AgentConfigRust) -> AgentWorkspaceMode,
+) -> Option<(AgentConfigRust, MemoryAutoUpdateConfig, AgentWorkspaceMode)> {
+    let mut matches = agents.into_iter().filter(|agent| agent.id == agent_id);
+    let agent = matches.next()?;
+    let mode = mode_for(&agent);
+    if matches.next().is_some() || !agent.primary_matches(mode) {
         return None;
     }
-    let memory_auto_update = agent.memory_auto_update.filter(|config| config.enabled)?;
-    Some((
-        agent.resolved_workspace_path,
-        memory_auto_update,
-        agent.heartbeat,
-    ))
+    let mut config = agent
+        .memory_auto_update_for(mode)
+        .filter(|config| config.enabled)?;
+    apply_heartbeat_timezone_fallback(&mut config, agent.heartbeat.as_ref());
+    Some((agent, config, mode))
 }
 
-fn load_enabled_memory_auto_update_agent_by_id(
+fn load_memory_update_workspace(
     agent_id: &str,
-) -> Result<Option<(String, MemoryAutoUpdateConfig, Option<HeartbeatConfig>)>, String> {
-    Ok(enabled_memory_auto_update_agent_by_id_with_archive_gate(
+    task_path: &str,
+) -> Option<(MemoryUpdateWorkspace, MemoryAutoUpdateConfig)> {
+    let (agent, config, mode) = enabled_memory_auto_update_agent_by_id(
         agent_id,
         crate::im::read_agent_configs_from_disk(),
-        crate::im::is_agent_workspace_archived,
+        memory_update_mode,
+    )?;
+    let workspace_path = agent.resolved_workspace_path;
+    if normalize_path(&workspace_path) != normalize_path(task_path) {
+        return None;
+    }
+    let project_id = crate::im::project_id_for_agent(agent_id);
+    if mode == AgentWorkspaceMode::TeamAi {
+        let current =
+            crate::session_metadata::current_project_workspace(project_id.as_deref()?).ok()??;
+        if normalize_path(&workspace_path) != normalize_path(&current.agent_dir) {
+            return None;
+        }
+    }
+    Some((
+        MemoryUpdateWorkspace {
+            agent_id: agent.id,
+            workspace_path,
+            project_id,
+            mode,
+            primary_session_id: agent.primary_session_id,
+        },
+        config,
     ))
 }
 
@@ -1502,6 +1706,10 @@ fn is_human_user_message(message: &MessageLine, text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn non_team_mode(agent: &AgentConfigRust) -> AgentWorkspaceMode {
+        crate::im::types::resolve_agent_workspace_mode(None, agent.enabled)
+    }
+
     fn runtime_agent(
         id: &str,
         workspace: &str,
@@ -1564,6 +1772,98 @@ mod tests {
 
         legacy.preselected_session_id = Some("legacy-session".to_string());
         assert!(managed_task_session_shape_drifted(&legacy));
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_refreshes_dispatcher_window_without_stopping() {
+        crate::task::ensure_test_docs_root();
+        for fired in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut row = managed_memory_task("agent", "/repo");
+            row.id = uuid::Uuid::new_v4().to_string();
+            row.interval_minutes = Some(SCAN_CADENCE_MINUTES);
+            row.run_mode = Some(crate::task::TaskRunMode::SingleSession);
+            row.preselected_session_id = Some("legacy".into());
+            row.start_at = (!fired).then(|| "2099-01-01T00:00:00Z".to_owned());
+            // Older rows only have lastExecutedAt. Use the recovered anchor under the control lock.
+            row.last_executed_at = fired.then(|| Utc::now().timestamp_millis() - 60_000);
+            let mut config = base_config();
+            row.recurring_window = Some(recurring_window(&config));
+            config.update_window_start = "01:00".to_owned();
+            std::fs::write(
+                dir.path().join("tasks.jsonl"),
+                serde_json::to_string(&row).unwrap(),
+            )
+            .unwrap();
+            let store = std::sync::Arc::new(crate::task::TaskStore::new(dir.path().to_owned()));
+            let result = reconcile_existing_dispatcher(&store, &row.id, &config).await;
+            let persisted = crate::task::TaskStore::new(dir.path().to_owned())
+                .get(&row.id)
+                .await
+                .unwrap();
+            assert_eq!(persisted.status, crate::task::TaskStatus::Running);
+            assert!(persisted.status_history.is_empty());
+            let saved = result.unwrap();
+            assert!(!managed_task_session_shape_drifted(&persisted));
+            assert_eq!(persisted.recurring_window, Some(recurring_window(&config)));
+            assert_eq!(persisted.last_scheduled_at, row.last_executed_at);
+            if fired {
+                assert!(persisted.start_at.is_none());
+            } else {
+                assert_ne!(persisted.start_at, row.start_at);
+                assert!(DateTime::parse_from_rfc3339(persisted.start_at.as_ref().unwrap()).is_ok());
+            }
+            assert!(dispatcher_update(&saved, &config).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_preserves_live_execution_and_rolls_back_failed_write() {
+        crate::task::ensure_test_docs_root();
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = managed_memory_task("agent", "/repo");
+        row.id = uuid::Uuid::new_v4().to_string();
+        row.interval_minutes = Some(SCAN_CADENCE_MINUTES);
+        row.start_at = Some("2099-01-01T00:00:00Z".into());
+        let config = base_config();
+        row.recurring_window = Some(recurring_window(&config));
+        row.run_mode = Some(crate::task::TaskRunMode::SingleSession);
+        let path = crate::task::task_docs_dir(&row.id).unwrap().join("task.md");
+        crate::task::write_atomic_text(&path, "previous instructions").unwrap();
+        let original = serde_json::to_string(&row).unwrap();
+        let index = dir.path().join("tasks.jsonl");
+        std::fs::write(&index, &original).unwrap();
+        let store = std::sync::Arc::new(crate::task::TaskStore::new(dir.path().to_owned()));
+        let scheduler = crate::task_scheduler::get_task_scheduler();
+        let queue = scheduler.claim_execution_for_test(&row.id).await.unwrap();
+        let busy = reconcile_existing_dispatcher(&store, &row.id, &config).await;
+        assert!(busy.is_err());
+        assert!(scheduler.is_executing(&row.id).await);
+        scheduler.release_execution_for_test(&row.id, &queue).await;
+
+        // Fail the row write after task.md was staged. Both must stay unchanged.
+        let obstacle = dir.path().join("tasks.jsonl.tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        let error = reconcile_existing_dispatcher(&store, &row.id, &config)
+            .await
+            .unwrap_err();
+        assert!(error.contains("open tasks tmp"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "previous instructions"
+        );
+        assert_eq!(std::fs::read_to_string(&index).unwrap(), original);
+        assert_eq!(
+            serde_json::to_string(&store.get(&row.id).await.unwrap()).unwrap(),
+            original
+        );
+        std::fs::remove_dir(obstacle).unwrap();
+        let saved = reconcile_existing_dispatcher(&store, &row.id, &config)
+            .await
+            .unwrap();
+        assert_eq!(saved.start_at, row.start_at);
+        assert_eq!(saved.status, crate::task::TaskStatus::Running);
+        assert!(!managed_task_session_shape_drifted(&saved));
     }
 
     #[tokio::test]
@@ -1719,9 +2019,9 @@ mod tests {
         };
         let dir = PathBuf::from(home);
         assert_eq!(dirs::home_dir().unwrap(), dir);
-        let index = dir.join(".myagents/sessions.json");
+        let index = dir.join(".myagents/sessions.sqlite/identity");
         let workspace = dir.join("workspace");
-        std::fs::create_dir_all(index.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.join(".myagents")).unwrap();
         std::fs::create_dir(&workspace).unwrap();
         let app = tauri::test::mock_app();
         let manager = ManagedSidecarManager::default();
@@ -1729,18 +2029,30 @@ mod tests {
         let task = "scan-test";
         let queue = scheduler.claim_execution_for_test(task).await.unwrap();
         let config = base_config();
-        let run = || run_batch(
-            app.handle(), "a", workspace.to_str().unwrap(), &config, &manager, task, &queue,
-        );
-        for (contents, error) in [
-            (None, None),
-            (Some("[]"), None),
-            (Some("[{\"id\":\"private-id\""), Some("Invalid session index")),
-            (Some("[{\"id\":42}]"), Some("Invalid session index")),
-            (Some("\u{feff}[]"), None),
+        let target = MemoryUpdateWorkspace {
+            agent_id: "a".into(),
+            workspace_path: workspace.to_str().unwrap().to_owned(),
+            project_id: None,
+            mode: AgentWorkspaceMode::PersonalProactive,
+            primary_session_id: None,
+        };
+        let run = || run_batch(app.handle(), &target, &config, &manager, task, &queue);
+        let root = dir.join(".myagents");
+        let mut identity = Vec::new();
+        for (stage, error) in [
+            (0, Some("Cannot read session index")),
+            (1, None),
+            (2, Some("Cannot read session index")),
+            (3, None),
         ] {
-            if let Some(contents) = contents {
-                std::fs::write(&index, contents).unwrap();
+            match stage {
+                1 => {
+                    crate::session_index::seed(&root, &serde_json::json!([]));
+                    identity = std::fs::read(&index).unwrap();
+                }
+                2 => std::fs::write(&index, "private-id").unwrap(),
+                3 => std::fs::write(&index, &identity).unwrap(),
+                _ => {}
             }
             let summary = run().await;
             assert!(workspace.join("UPDATE_MEMORY.md").is_file());
@@ -1762,13 +2074,18 @@ mod tests {
         let message = serde_json::json!({
             "role": "user", "content": "question", "timestamp": Utc::now() - chrono::Duration::hours(1)
         });
-        std::fs::write(history.join("candidate.jsonl"), format!("{message}\n{message}\n")).unwrap();
+        std::fs::write(
+            history.join("candidate.jsonl"),
+            format!("{message}\n{message}\n"),
+        )
+        .unwrap();
         let rows = serde_json::json!([{"id": "candidate", "agentDir": workspace}]);
         for (replacement, expected_success) in [("[", false), ("[]", true)] {
-            std::fs::write(&index, rows.to_string()).unwrap();
+            std::fs::write(&index, &identity).unwrap();
+            crate::session_index::seed(&root, &rows);
             let guard = crate::sidecar::acquire_session_lifecycle(&["candidate"]).await;
             let (summary, ()) = tokio::join!(biased; run(), async {
-                std::fs::write(&index, replacement).unwrap();
+                if expected_success {crate::session_index::seed(&root,&serde_json::json!([]));} else {std::fs::write(&index, replacement).unwrap();}
                 drop(guard);
             });
             assert_eq!(summary.eligible_sessions, 1);
@@ -2259,12 +2576,15 @@ mod tests {
     fn disk_reconcile_uses_agent_enabled_as_the_proactive_memory_gate() {
         let mut disabled = base_config();
         disabled.enabled = false;
-        let agents = collect_disk_memory_auto_update_agents(vec![
-            runtime_agent("missing", "/tmp/missing", None),
-            runtime_agent("enabled", "/tmp/enabled", Some(base_config())),
-            paused_runtime_agent("agent-paused", "/tmp/paused", Some(base_config())),
-            runtime_agent("memory-disabled", "/tmp/disabled", Some(disabled)),
-        ]);
+        let agents = collect_disk_memory_auto_update_agents(
+            vec![
+                runtime_agent("missing", "/tmp/missing", None),
+                runtime_agent("enabled", "/tmp/enabled", Some(base_config())),
+                paused_runtime_agent("agent-paused", "/tmp/paused", Some(base_config())),
+                runtime_agent("memory-disabled", "/tmp/disabled", Some(disabled)),
+            ],
+            non_team_mode,
+        );
 
         assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].request.agent_id, "enabled");
@@ -2289,16 +2609,190 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn team_memory_scan_and_dispatch_follow_the_current_project_and_chat() {
+        use serde_json::json;
+        if !crate::session_index::run_in_empty_profile() {
+            return;
+        }
+        let root = crate::app_dirs::myagents_data_dir().unwrap();
+        let path = root.join("projects/team");
+        let dir = path.to_str().unwrap();
+        let write = |name: &str, value: &Value| {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, serde_json::to_vec(value).unwrap()).unwrap();
+        };
+        std::fs::create_dir_all(&path).unwrap();
+        let mut projects = json!([
+            {"id":"p","path":path,"agentId":"a","purpose":"team-ai"},
+            {"id":"foreign","path":root.join("projects/other"),"agentId":"b"}
+        ]);
+        let mut config = json!({"agentChannelIndependenceMigrationV1":true, "agents":[
+            {"id":"a","name":"Team","enabled":false,"teamPrimary":true,"primarySessionId":"main",
+                "channels":[{"id":"channel","type":"feishu","enabled":true}]},
+            {"id":"b","name":"Other","enabled":false,
+                "channels":[{"id":"foreign","type":"feishu","enabled":true}]}
+        ]});
+        write("projects.json", &projects);
+        write("config.json", &config);
+        let task = managed_memory_task("a", dir);
+        let (workspace, settings) = load_memory_update_workspace("a", dir).unwrap();
+        assert!(settings.enabled);
+        assert!(load_disk_memory_auto_update_agents()
+            .unwrap()
+            .iter()
+            .any(|agent| {
+                agent.request.agent_id == "a"
+                    && agent
+                        .request
+                        .memory_auto_update
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.enabled)
+            }));
+        let peer = |id: &str, kind: &str, source: &str| {
+            json!({
+                "sessionId":id, "sessionKey":format!("agent:a:feishu:{kind}:{source}"),
+                "sourceType":kind, "sourceId":source, "workspacePath":dir,
+                "messageCount":3, "metadataIndexed":true, "lastActive":Utc::now()
+            })
+        };
+        let health = |sessions: Value| {
+            let mut state = json!(crate::im::types::ImHealthState::default());
+            state["activeSessions"] = sessions;
+            state
+        };
+        let private = peer("dm", "private", "one");
+        let group = peer("group", "group", "room");
+        let routes = "agents/a/channels/channel/state.json";
+        write(
+            routes,
+            &health(json!([
+                private,
+                group,
+                peer("wrong-hash", "private", "two")
+            ])),
+        );
+        write(
+            "agents/b/channels/foreign/state.json",
+            &health(json!([peer("other-agent", "group", "other")])),
+        );
+        let team = crate::im::primary_session::team_scope("a");
+        // Existing history-context wire identity for the private chat.
+        let dm = "peer:c7a08772fc93cdcaff27f902878815bf4e725d4e455625d6c0ec112774725410";
+        let row = |id: &str, origin: &str, history: &str| {
+            json!({
+                "id":id,"agentDir":dir,"projectId":"p","origin":{"kind":origin},"historyScope":history
+            })
+        };
+        let rows = json!([
+            row("main","desktop",&team),
+            row("previous","desktop",&team),
+            row("personal","desktop","primary"),
+            row("worker","automation",&team),
+            row("dm","agent-channel",dm),
+            row("group","agent-channel","deny"),
+            row("wrong-hash","agent-channel",dm),
+            row("old-group","agent-channel","deny"),
+            row("other-agent","agent-channel","deny"),
+            {"id":"unknown","agentDir":dir}
+        ]);
+        crate::session_index::seed(&root, &rows);
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        let message = json!({"role":"user","content":"question","timestamp":Utc::now() - chrono::Duration::hours(1)});
+        for row in rows.as_array().unwrap() {
+            let file = root
+                .join("sessions")
+                .join(format!("{}.jsonl", row["id"].as_str().unwrap()));
+            std::fs::write(file, format!("{message}\n").repeat(3)).unwrap();
+        }
+        let candidates = collect_candidates(
+            &root,
+            &workspace,
+            &settings,
+            &mut MemoryAutoUpdateBatchSummary::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut ids = candidates
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>();
+        ids.sort();
+        assert_eq!(ids, ["dm", "group", "main"]);
+        for item in &candidates {
+            assert!(item
+                .still_current(&root, &workspace, None, None)
+                .await
+                .unwrap());
+            assert!(can_dispatch_memory_update(&task, &item.id, None, None).await);
+        }
+        let can_run = |id| can_dispatch_memory_update(&task, id, None, None);
+        let mixed = candidates.iter().find(|item| item.id == "group").unwrap();
+        write(
+            routes,
+            &health(json!([private, peer("group", "group", "changed")])),
+        );
+        assert!(!mixed
+            .still_current(&root, &workspace, None, None)
+            .await
+            .unwrap());
+        write(
+            routes,
+            &health(json!([private, peer("new", "group", "room")])),
+        );
+        assert!(!can_run("group").await);
+        write(
+            routes,
+            &health(json!([private, peer("dm", "group", "room")])),
+        );
+        assert!(!can_run("dm").await);
+
+        let mut changed = rows.clone();
+        changed[0]["projectId"] = json!("foreign");
+        crate::session_index::seed(&root, &changed);
+        assert!(!can_run("main").await);
+        crate::session_index::seed(&root, &rows);
+        config["agents"][0]["primarySessionId"] = json!("previous");
+        write("config.json", &config);
+        assert!(!can_run("main").await);
+        assert!(can_run("previous").await);
+        config["agents"][0]["memoryAutoUpdate"] = json!({"enabled":false});
+        write("config.json", &config);
+        assert!(!can_run("previous").await);
+        config["agents"][0]["memoryAutoUpdate"]["enabled"] = json!(true);
+        write("config.json", &config);
+        projects[0]["archivedAt"] = json!("2026-12-01");
+        write("projects.json", &projects);
+        assert!(!can_run("previous").await);
+        projects[0]["archivedAt"] = Value::Null;
+        projects[0]["purpose"] = json!("agent");
+        config["agents"][0]["enabled"] = json!(true);
+        config["agents"][0]["teamPrimary"] = json!(false);
+        config["agents"][0]["primarySessionId"] = json!("personal");
+        write("projects.json", &projects);
+        write("config.json", &config);
+        assert!(can_run("personal").await);
+        assert!(!can_run("previous").await);
+        assert!(!can_run("dm").await);
+        assert!(!can_run("group").await);
+    }
+
     #[test]
     fn configure_request_uses_exact_agent_id_not_shared_workspace_order() {
         let mut first_config = base_config();
         first_config.interval_hours = 1;
         let mut exact_config = base_config();
         exact_config.interval_hours = 24;
-        let disk_agents = collect_disk_memory_auto_update_agents(vec![
-            runtime_agent("agent-first", "/repo/current", Some(first_config)),
-            runtime_agent("agent-exact", "/repo/current", Some(exact_config)),
-        ]);
+        let disk_agents = collect_disk_memory_auto_update_agents(
+            vec![
+                runtime_agent("agent-first", "/repo/current", Some(first_config)),
+                runtime_agent("agent-exact", "/repo/current", Some(exact_config)),
+            ],
+            non_team_mode,
+        );
         let stale_request = ConfigureMemoryAutoUpdateTaskRequest {
             agent_id: "agent-exact".to_string(),
             workspace_path: "/repo/old".to_string(),
@@ -2315,11 +2809,14 @@ mod tests {
 
     #[test]
     fn configure_request_fails_closed_when_exact_agent_has_no_memory_config() {
-        let disk_agents = collect_disk_memory_auto_update_agents(vec![runtime_agent(
-            "agent-other",
-            "/repo/shared",
-            Some(base_config()),
-        )]);
+        let disk_agents = collect_disk_memory_auto_update_agents(
+            vec![runtime_agent(
+                "agent-other",
+                "/repo/shared",
+                Some(base_config()),
+            )],
+            non_team_mode,
+        );
         let stale_request = ConfigureMemoryAutoUpdateTaskRequest {
             agent_id: "agent-exact".to_string(),
             workspace_path: "/repo/shared".to_string(),
@@ -2340,38 +2837,38 @@ mod tests {
         let mut exact_config = base_config();
         exact_config.interval_hours = 24;
 
-        let resolved = enabled_memory_auto_update_agent_by_id_with_archive_gate(
+        let resolved = enabled_memory_auto_update_agent_by_id(
             "agent-exact",
             vec![
                 runtime_agent("agent-first", "/repo/shared", Some(first_config)),
                 runtime_agent("agent-exact", "/repo/shared", Some(exact_config)),
             ],
-            |_| false,
+            non_team_mode,
         )
         .expect("exact Agent is eligible");
 
-        assert_eq!(resolved.0, "/repo/shared");
+        assert_eq!(resolved.0.resolved_workspace_path, "/repo/shared");
         assert_eq!(resolved.1.interval_hours, 24);
 
-        assert!(enabled_memory_auto_update_agent_by_id_with_archive_gate(
+        assert!(enabled_memory_auto_update_agent_by_id(
             "agent-exact",
             vec![paused_runtime_agent(
                 "agent-exact",
                 "/repo/shared",
                 Some(base_config()),
             )],
-            |_| false,
+            non_team_mode,
         )
         .is_none());
 
-        assert!(enabled_memory_auto_update_agent_by_id_with_archive_gate(
+        assert!(enabled_memory_auto_update_agent_by_id(
             "agent-exact",
             vec![runtime_agent(
                 "agent-exact",
                 "/repo/shared",
                 Some(base_config()),
             )],
-            |_| true,
+            |_| AgentWorkspaceMode::Standard,
         )
         .is_none());
     }

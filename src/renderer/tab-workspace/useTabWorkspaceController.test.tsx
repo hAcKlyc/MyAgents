@@ -3,6 +3,8 @@ import { describe, expect, it, vi } from 'vitest';
 
 import { builtinTabModules, builtinTabWorkspacePolicy } from './builtinComposition';
 import { useTabWorkspaceController } from './useTabWorkspaceController';
+import { canRetargetTeamAi } from '@/features/team-ai/tabModule';
+import { useBulkCloseGuards } from './bulkClose';
 import type { ChatTab, Tab } from '@/types/tab';
 
 function setup(maxTabs = 12, onCapacityRejected = vi.fn()) {
@@ -26,6 +28,36 @@ function setup(maxTabs = 12, onCapacityRejected = vi.fn()) {
 }
 
 describe('useTabWorkspaceController', () => {
+  it('protects an inactive Team AI dialog while allowing its own settings to open the panel', () => {
+    const { result } = setup();
+    const { result: guards } = renderHook(useBulkCloseGuards);
+    const { controller } = result.current;
+    const allowed = () => canRetargetTeamAi(controller.getSnapshot(), guards.current.canClose);
+    expect(allowed()).toBe(true);
+    act(() => { controller.open('teamai', { title: 'Team AI' }); });
+    const teamId = controller.getSnapshot().activeTabId;
+    const unregister = guards.current.register(teamId, () => true);
+    expect(allowed()).toBe(true);
+    act(() => { controller.focus('launcher-1'); });
+    expect(allowed()).toBe(false);
+    unregister();
+    expect(allowed()).toBe(true);
+  });
+
+  it('retargets the single Team AI tab even at capacity and clears stale filters on general entry', () => {
+    const { result } = setup(2);
+    const filter = { channelId: 'feishu-a', kind: 'pending' } as const;
+    act(() => { result.current.controller.open('teamai', { title: 'Team AI', projectId: 'a', filter }); });
+    const id = result.current.state.activeTabId;
+    expect(result.current.state.tabs.at(-1)).toMatchObject({ view: 'teamai', projectId: 'a', filter });
+    act(() => { result.current.controller.open('teamai', { title: 'Team AI', projectId: 'b' }); });
+    expect(result.current.state.tabs).toHaveLength(2);
+    expect(result.current.state.tabs.at(-1)).toMatchObject({ id, projectId: 'b', filter: undefined });
+    act(() => { result.current.controller.open('teamai', { title: 'Team AI', projectId: 'b', filter }); });
+    act(() => { result.current.controller.open('teamai', { title: 'Team AI' }); });
+    expect(result.current.state.tabs.at(-1)).toMatchObject({ id, projectId: 'b', filter: undefined });
+  });
+
   it('atomically creates, focuses and reopens singleton navigation intents', () => {
     const hook = setup();
     act(() => {

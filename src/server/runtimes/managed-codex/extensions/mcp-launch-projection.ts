@@ -65,6 +65,7 @@ export interface ManagedCodexMcpLaunchProjection {
 export interface ResolvedStdioMcpLaunch {
   command: string;
   args: string[];
+  env: Record<string, string>;
 }
 
 class ManagedCodexMcpProjectionError extends Error {
@@ -185,12 +186,12 @@ export function resolveStdioMcpLaunch(
   if (server.command === '__browser_host__') reject('Browser Host marker has no subprocess launch');
   if (isRetiredBundledMcpServer(server)) reject('retired bundled MCP server');
   if (!server.command) reject('missing stdio command');
-  const { command, args } = buildMcpStdioLaunchConfig(server);
+  const { command, args, env } = buildMcpStdioLaunchConfig(server);
   const commandReason = unsafeCodexMcpStdioValueReason(command);
   if (commandReason) reject(`stdio command ${commandReason}`);
   const argsReason = unsafeCodexMcpStdioArgsReason(args);
   if (argsReason) reject(`stdio args unsafe for argv (${argsReason})`);
-  return { command, args };
+  return { command, args, env };
 }
 
 function unsafeCodexMcpUrlReason(rawUrl: string): string | null {

@@ -8,7 +8,7 @@ pub const MAX_PENDING: usize = 32;
 pub const MAX_RETAINED: usize = 32;
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 pub const DEFAULT_EVENTS: &[&str] = &["execution", "done", "blocked", "endCondition"];
-pub(crate) const PRIMARY_UNAVAILABLE: &str = "Primary chat notifications require an Agent assistant workspace";
+pub(crate) const PRIMARY_UNAVAILABLE: &str = "Primary chat notifications require an available Agent assistant or Team AI workspace";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -107,6 +107,7 @@ impl TryFrom<serde_json::Value> for NotificationTarget {
 
 #[derive(Debug, Clone, Default)]
 pub struct CreationContext {
+    pub direct_team_primary: Option<String>,
     pub history_scope: Option<String>,
     pub conversation: Option<ConversationRef>,
     pub parent_policy: Option<NotificationConfig>,
@@ -114,7 +115,28 @@ pub struct CreationContext {
     pub parent_workspace_id: Option<String>,
 }
 
+impl NotificationConfig {
+    pub(crate) fn matches_primary(&self, owner: &crate::im::types::AgentConfigRust) -> bool {
+        self.primary_team_agent_id.as_deref() == owner.team_primary.then_some(owner.id.as_str())
+    }
+}
+
 impl CreationContext {
+    pub(crate) fn resolve_primary(&self, policy: &mut NotificationConfig, project: &str, owner: &crate::im::types::AgentConfigRust) {
+        let inherited = self.parent_primary_for(project).map(|enabled| enabled
+            && self.parent_policy.as_ref().is_some_and(|parent| parent.matches_primary(owner)));
+        // A team turn (including delegated work) may finish after the Project
+        // has returned to personal mode. It cannot inherit the personal default.
+        let default = if owner.team_primary {
+            self.direct_team_primary.as_ref() == Some(&owner.id)
+        } else {
+            !self.history_scope.as_deref().is_some_and(|scope| scope.starts_with("team:"))
+        };
+        let enabled = policy.primary_session.or(inherited).unwrap_or(default);
+        policy.primary_session = Some(enabled);
+        policy.primary_team_agent_id = (enabled && owner.team_primary).then(|| owner.id.clone());
+    }
+
     pub(crate) fn parent_primary_for(&self, workspace_id: &str) -> Option<bool> {
         if self.parent_workspace_id.as_deref() != Some(workspace_id) {
             return None;
@@ -270,6 +292,7 @@ pub fn normalize_replacement(
 ) -> Result<NotificationConfig, String> {
     if config.primary_session.is_none() {
         config.primary_session = existing.and_then(|old| old.primary_session);
+        config.primary_team_agent_id = existing.and_then(|old| old.primary_team_agent_id.clone());
     }
     validate(&config)?;
     if config.im.is_none() && config.bot_channel_id.is_none() && config.bot_thread.is_none() {
@@ -386,6 +409,48 @@ impl DeliveryState {
     }
 }
 
+/// Receipts from this exact execution. Match the final text and destination
+/// together, so a progress update or a send to a different peer cannot swallow
+/// the report. Never persist the other peers' addresses or message bodies.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExplicitTextReceipt {
+    pub key: String,
+    pub state: DeliveryState,
+    pub ids: Vec<String>,
+    pub accepted: usize,
+}
+
+pub(crate) fn text_delivery_state(
+    result: &Result<
+        crate::im::channel_send::SendProgress,
+        (crate::im::channel_send::SendProgress, String),
+    >,
+) -> DeliveryState {
+    match result {
+        Ok(p) if p.accepted > 0 => DeliveryState::Sent,
+        Ok(_) => DeliveryState::Unknown,
+        Err((p, _)) if p.accepted > 0 => DeliveryState::Partial,
+        Err((_, error)) if crate::im::channel_send::failure_status(error) == "failed" => {
+            DeliveryState::Failed
+        }
+        Err(_) => DeliveryState::Unknown,
+    }
+}
+
+pub(crate) fn receipt_key(
+    target: &crate::im::channel_messaging::ChannelTarget,
+    text: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let data = serde_json::to_vec(target).expect("string fields serialize");
+    format!(
+        "{:x}:{:x}",
+        Sha256::digest(text.trim()),
+        Sha256::digest(data)
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NotificationDelivery {
@@ -410,6 +475,8 @@ pub struct NotificationDelivery {
     pub prepared_text: Option<String>,
     pub message_ids: Vec<String>,
     pub accepted_parts: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) explicit_sends: Vec<ExplicitTextReceipt>,
     pub error: Option<String>,
     pub retry_at: Option<i64>,
 }
@@ -466,6 +533,15 @@ pub fn record_event(
     task: &mut Task,
     transition: Option<&StatusTransition>,
     execution: Option<(&str, Option<&str>)>,
+) -> Option<NotificationDelivery> {
+    record_execution_event(task, transition, execution, Vec::new())
+}
+
+pub(crate) fn record_execution_event(
+    task: &mut Task,
+    transition: Option<&StatusTransition>,
+    execution: Option<(&str, Option<&str>)>,
+    explicit_sends: Vec<ExplicitTextReceipt>,
 ) -> Option<NotificationDelivery> {
     if task.deleted {
         return None;
@@ -550,6 +626,13 @@ pub fn record_event(
             transition.map(|t| t.to.as_str()).unwrap_or("状态更新")
         }
     );
+    // Only the final result can be relayed. Don't copy progress receipts to disk.
+    let mut explicit_sends = explicit_sends;
+    if !explicit_sends.is_empty() {
+        use sha2::{Digest, Sha256};
+        let prefix = format!("{:x}:", Sha256::digest(result.trim()));
+        explicit_sends.retain(|r| r.key.starts_with(&prefix));
+    }
     let mut delivery = NotificationDelivery {
         id: Uuid::new_v4().to_string(),
         events: events.clone(),
@@ -569,6 +652,7 @@ pub fn record_event(
         prepared_text: None,
         message_ids: Vec::new(),
         accepted_parts: 0,
+        explicit_sends,
         error: None,
         retry_at: None,
     };
@@ -592,8 +676,9 @@ pub fn record_event(
         let target = crate::im::primary_session::primary_task_project(&task.workspace_id, &task.workspace_path);
         primary.primary_workspace_id = Some(target.as_ref().map_or_else(|| task.workspace_id.clone(), |(project, _)| project.clone()));
         primary.policy.im = Some(NotificationTarget::Off);
+        primary.explicit_sends.clear();
         primary.policy.error = None;
-        primary.agent_id = target.map(|(_, agent)| agent.id);
+        primary.agent_id = target.filter(|(_, agent)| primary.policy.matches_primary(agent)).map(|(_, agent)| agent.id);
         if primary.agent_id.is_none() {
             primary.state = DeliveryState::Failed;
             primary.error = Some(PRIMARY_UNAVAILABLE.into());
@@ -686,17 +771,27 @@ pub(crate) struct PreparationReceipt<'a> {
 }
 
 impl TaskStore {
-    pub(crate) async fn retire_primary_notifications(&self, agent_id: &str) -> Result<(), String> {
+    pub(crate) async fn retire_primary_notifications(&self, agent_id: &str, project: Option<&str>, team: bool, inactive: bool) -> Result<(), String> {
         let mut inner = self.inner.write().await;
         let mut next = inner.clone();
         let mut changed = Vec::new();
         for task in next.values_mut() {
             let mut updated = false;
+            let team_owner = team.then_some(agent_id);
+            if Some(task.workspace_id.as_str()) == project || task.workspace_id == agent_id {
+                if let Some(policy) = task.notification.as_mut().filter(|p|
+                    p.primary_session == Some(true) && p.primary_team_agent_id.as_deref() != team_owner) {
+                    policy.primary_session = Some(false);
+                    policy.primary_team_agent_id = None;
+                    updated = true;
+                }
+            }
             for d in &mut task.notification_deliveries {
-                if d.primary_workspace_id.is_some() && d.agent_id.as_deref() == Some(agent_id) && d.state.pending() {
+                if d.primary_workspace_id.is_some() && d.agent_id.as_deref() == Some(agent_id) && d.state.pending()
+                    && (inactive || d.policy.primary_team_agent_id.as_deref() != team_owner) {
                     if d.state == DeliveryState::Preparing {
                         d.state = DeliveryState::Unknown;
-                        d.error = Some("Agent assistant mode ended while Session admission was awaiting confirmation".into());
+                        d.error = Some("The main chat role changed while Session admission was awaiting confirmation".into());
                     } else {
                         d.state = DeliveryState::Cancelled;
                         d.error = Some(PRIMARY_UNAVAILABLE.into());
@@ -814,7 +909,7 @@ impl TaskStore {
             match action {
                 "cancel" if !matches!(d.state, DeliveryState::Sending | DeliveryState::Sent | DeliveryState::HandedOff) => { d.state = DeliveryState::Cancelled; d.attempt_id = None; }
                 "retry" if matches!(d.state, DeliveryState::Failed | DeliveryState::Waiting | DeliveryState::Suppressed) && (d.attempt_id.is_none() || d.state == DeliveryState::Suppressed) => { d.state = DeliveryState::Waiting; d.attempt_id = None; d.prepared_text = None; d.error = None; d.retry_at = None; }
-                "resend" if matches!(d.state, DeliveryState::Unknown | DeliveryState::Partial) => { d.state = DeliveryState::Waiting; d.prepared_text = None; d.attempt_id = None; d.error = None; d.retry_at = None; d.paired_delivery_id = None; }
+                "resend" if matches!(d.state, DeliveryState::Unknown | DeliveryState::Partial) => { d.state = DeliveryState::Waiting; d.prepared_text = None; d.attempt_id = None; d.error = None; d.retry_at = None; d.paired_delivery_id = None; d.explicit_sends.clear(); }
                 _ => return Err("This notification cannot perform that action; unknown/partial delivery requires explicit resend (may duplicate)".into()),
             }
             Ok(())
@@ -826,6 +921,50 @@ impl TaskStore {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn team_primary_requires_direct_authority_and_inheritance_stays_in_role() {
+        let mut owner: crate::im::types::AgentConfigRust = serde_json::from_value(serde_json::json!({
+            "id":"agent", "name":"Team", "enabled":false, "teamPrimary":true
+        })).unwrap();
+        let direct = CreationContext { direct_team_primary: Some(owner.id.clone()), ..Default::default() };
+        let mut team_policy = NotificationConfig::default();
+        direct.resolve_primary(&mut team_policy, "project", &owner);
+        assert_eq!(team_policy.primary_session, Some(true));
+        assert!(team_policy.matches_primary(&owner));
+        let mut manual = NotificationConfig::default();
+        CreationContext::default().resolve_primary(&mut manual, "project", &owner);
+        assert_eq!(manual.primary_session, Some(false));
+        direct.resolve_primary(&mut manual, "project", &owner);
+        assert_eq!(manual.primary_session, Some(false), "explicit off wins");
+        let snapshot: NotificationConfig = serde_json::from_value(serde_json::to_value(&team_policy).unwrap()).unwrap();
+        let child = CreationContext { parent_policy:Some(snapshot.clone()), parent_workspace_id:Some("project".into()), ..Default::default() };
+        for team in [true, false] {
+            owner.team_primary = team;
+            let mut next = NotificationConfig::default();
+            child.resolve_primary(&mut next, "project", &owner);
+            assert_eq!(next.primary_session, Some(team));
+            assert_eq!(snapshot.matches_primary(&owner), team);
+        }
+        let mut personal = NotificationConfig::default();
+        CreationContext::default().resolve_primary(&mut personal, "project", &owner);
+        assert_eq!(personal.primary_session, Some(true));
+        let retired = CreationContext {
+            history_scope: Some(crate::im::primary_session::team_scope(&owner.id)),
+            ..Default::default()
+        };
+        let mut late = NotificationConfig::default();
+        retired.resolve_primary(&mut late, "project", &owner);
+        assert_eq!(late.primary_session, Some(false));
+        late.primary_session = Some(true);
+        retired.resolve_primary(&mut late, "project", &owner);
+        assert_eq!(late.primary_session, Some(true), "the new recipient can be explicitly selected");
+        owner.team_primary = true;
+        assert!(!personal.matches_primary(&owner));
+        let mut restored = NotificationConfig::default();
+        CreationContext {parent_policy:Some(personal), ..child}.resolve_primary(&mut restored, "project", &owner);
+        assert_eq!(restored.primary_session, Some(false));
+    }
+
     fn policy(value: serde_json::Value) -> NotificationConfig {
         serde_json::from_value(value).unwrap()
     }

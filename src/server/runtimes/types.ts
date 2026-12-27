@@ -1,3 +1,4 @@
+export type { RuntimeStartupFailure } from '../../shared/types/runtime';
 import type { TurnProviderAnalytics } from '../session-core/turn-analytics';
 import type { AskUserQuestionAnswers } from '../../shared/types/askUserQuestion';
 import type { RuntimeAgentWorkControl, RuntimeAgentWorkTree } from '../../shared/types/subagent-lifecycle';
@@ -9,6 +10,7 @@ import type { ProviderRoute } from '../../shared/providerRoute';
 import {
   isRuntimeModelCatalogErrorCode,
   type RuntimeType,
+  type RuntimeStartupFailure,
   type RuntimeModelCatalogErrorCode,
   type RuntimeModelInfo,
   type RuntimePermissionMode,
@@ -97,6 +99,8 @@ export function isInlineImagePayload(img: ImagePayload): img is InlineImagePaylo
  * Options for starting a runtime session
  */
 export interface SessionStartOptions {
+  /** Only the owning promotion can cancel native startup, never a later turn. */
+  startupSignal?: AbortSignal;
   sessionId: string;
   workspacePath: string;
   relatedWorkspacePaths?: readonly string[];
@@ -435,7 +439,7 @@ export type UnifiedEvent = (
   // === Turn lifecycle ===
   | { kind: 'turn_started' }
   | { kind: 'background_work_settled' }
-  | { kind: 'root_turn_admitted'; runtimeTurnId: string; clientUserMessageId: string; origin?: 'user' }
+  | { kind: 'root_turn_admitted'; runtimeTurnId: string; clientUserMessageId: string; clientOperationId?: string; origin?: 'user' }
   | { kind: 'root_turn_admitted'; runtimeTurnId: string; clientOperationId: string; origin: 'collaboration'; clientUserMessageId?: never }
 
   // === Permission delegation ===
@@ -468,12 +472,16 @@ export type UnifiedEvent = (
 
   // === Session lifecycle ===
   | { kind: 'session_init'; sessionId: string; model: string; tools: string[]; supportsImageInput?: boolean }
-  | { kind: 'status_change'; state: 'idle' | 'running' | 'waiting_permission' | 'error' }
+  | { kind: 'status_change'; state: 'idle' | 'running' | 'waiting_permission' | 'compacting' | 'error' }
   | {
     kind: 'turn_complete';
+    /** Outcome of a standalone native command, separate from prompt completion. */
+    compactResult?: 'success' | 'unconfirmed';
     result?: string;
     status?: string;
     error?: string;
+    /** Structured low-cardinality error code exposed by the Runtime when available (e.g. DSH terminal.code). */
+    errorCode?: string;
     /** Exact durable operation owner when the Runtime exposes one. */
     clientOperationId?: string;
   }
@@ -811,6 +819,13 @@ export interface AgentRuntime {
    * rereads SessionStartOptions.reasoningEffort on the next per-turn spawn.
    */
   setReasoningEffort?(process: RuntimeProcess, effort: string | undefined): Promise<void>;
+}
+
+export class RuntimeStartupError extends Error {
+  constructor(message: string, readonly startupFailure: RuntimeStartupFailure) {
+    super(message);
+    this.name = 'RuntimeStartupError';
+  }
 }
 
 /**

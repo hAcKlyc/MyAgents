@@ -2,7 +2,7 @@ use super::*;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-/// Opt-in, synthetic data only: each input directory contains sessions.json,
+/// Opt-in, synthetic data only: each input directory contains sessions.sqlite,
 /// sessions/ and sessions-v2/ with one 10 or 100 MiB conversation named bench.
 #[test]
 #[ignore = "Requires MYAGENTS_TRANSCRIPT_INDEX_BENCH_DIR synthetic v1/v2 fixtures"]
@@ -11,7 +11,9 @@ fn benchmark_v1_v2_indexing() {
         .expect("synthetic fixture directory required");
     for mib in [10, 100] {
         for version in [1, 2] {
-            let data = Path::new(&root).join(format!("v{version}-{mib}"));
+            let data = Path::new(&root)
+                .join(format!("v{version}-{mib}"))
+                .join(".myagents");
             let mut full_ms = Vec::new();
             let mut unchanged_ms = Vec::new();
             for _ in 0..3 {
@@ -61,11 +63,7 @@ fn setup() -> (tempfile::TempDir, SessionIndex, Vec<Value>) {
         json!({"id":"first","transcriptFormat":2,"title":"firsttitle","agentDir":"/workspace","lastActiveAt":"2026-09-12T00:00:00Z"}),
         json!({"id":"second","transcriptFormat":2,"title":"secondtitle","agentDir":"/workspace","lastActiveAt":"2026-09-12T00:00:00Z"}),
     ];
-    fs::write(
-        dir.path().join("sessions.json"),
-        serde_json::to_vec(&metadata).unwrap(),
-    )
-    .unwrap();
+    crate::session_index::seed(&dir.path(), &json!(metadata));
     fs::write(
         dir.path().join("sessions-v2/first.jsonl"),
         initial("first", "g1", "originalunique"),
@@ -103,11 +101,7 @@ fn v2_updates_original_message_without_deleting_other_session_and_removes_old_ti
     assert_eq!(original.hits[0].session_id, "second");
     assert_eq!(index.search("confirmedunique", 10).unwrap().total_count, 1);
     metadata[0]["title"] = json!("renamedtitleunique");
-    fs::write(
-        dir.path().join("sessions.json"),
-        serde_json::to_vec(&metadata).unwrap(),
-    )
-    .unwrap();
+    crate::session_index::seed(&dir.path(), &json!(metadata));
     assert_eq!(index.reindex_one("first").errors, 0);
     assert_eq!(index.search("firsttitle", 10).unwrap().total_count, 0);
     assert_eq!(
@@ -246,8 +240,7 @@ async fn benchmark_session_startup() {
         bytes += wire.len();
         fs::write(v2.join(format!("{id}.jsonl")), wire).unwrap();
     }
-    let file = data.join("sessions.json");
-    fs::write(&file, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    crate::session_index::seed(data, &json!(metadata));
     for phase in ["initial", "unchanged", "changed"] {
         if phase == "changed" {
             use std::io::Write;
@@ -264,7 +257,7 @@ async fn benchmark_session_startup() {
             )
             .unwrap();
             metadata[2]["title"] = json!("renamedtitle");
-            fs::write(&file, serde_json::to_vec(&metadata).unwrap()).unwrap();
+            crate::session_index::seed(data, &json!(metadata));
         }
         let start = std::time::Instant::now();
         let index = SessionIndex::new(data.join("search_index/sessions"), data.to_owned()).unwrap();
@@ -331,18 +324,18 @@ async fn startup_rechecks_scanned_rows_before_ready_without_waiting_for_debounce
     use std::sync::atomic::Ordering;
     let root = tempfile::tempdir().unwrap();
     let data = root.path();
+    crate::session_index::seed(data, &json!([]));
     let engine = SearchEngine::new(data.to_owned()).unwrap();
     let index = &engine.session_index;
     let start = std::time::Instant::now();
     let _subscription = watcher::subscribe(data).unwrap();
     let v2 = data.join("sessions-v2");
-    let file = data.join("sessions.json");
     let ids = ["append", "rename", "replace", "remove", "last"];
     let rows: Vec<_> = ids.iter().map(|id| {
         fs::write(v2.join(format!("{id}.jsonl")), initial(id, "g1", &format!("{id}body"))).unwrap();
         json!({"id":id,"title":format!("{id}title"),"agentDir":"/workspace","transcriptFormat":2})
     }).collect();
-    fs::write(&file, serde_json::to_vec(&rows).unwrap()).unwrap();
+    crate::session_index::seed(data, &json!(rows));
 
     // Interleave a real writer *after* four rows have been indexed but
     // before the last one is read. No sleeps or OS delivery assumptions.
@@ -364,11 +357,11 @@ async fn startup_rechecks_scanned_rows_before_ready_without_waiting_for_debounce
                     fs::rename(v2.join("candidate.tmp"), v2.join("replace.jsonl")).unwrap();
                     fs::write(v2.join("born.jsonl"), initial("born","g1","newbornbody")).unwrap();
                     next.push(json!({"id":"born","title":"born","transcriptFormat":2,"agentDir":"/workspace"}));
-                    fs::write(&file, serde_json::to_vec(&next).unwrap()).unwrap();
+                    crate::session_index::seed(data, &json!(next));
                 });
             });
         });
-        state.apply_batch(data, scan, None, &mut writer, &mut cursors)
+        state.apply_batch(data, scan, None, None, &mut writer, &mut cursors)
     };
     assert_eq!(baseline.as_ref().unwrap().rebuilt, 5);
     assert_eq!(index.search("duringstartup", 10).unwrap().total_count, 0);
@@ -477,11 +470,7 @@ fn restart_handles_truncation_broken_tail_repair_and_visibility() {
         assert_eq!(fs::read_to_string(&path).unwrap(), *text);
     }
     metadata[0]["materializationState"] = json!("prepared");
-    fs::write(
-        data.join("sessions.json"),
-        serde_json::to_vec(&metadata).unwrap(),
-    )
-    .unwrap();
+    crate::session_index::seed(&data, &json!(metadata));
     let index = SessionIndex::new(data.join("index"), data.to_owned()).unwrap();
     assert_eq!(index.reconcile(None).unwrap().deleted, 1);
     assert_eq!(index.doc_count().unwrap(), 2);
@@ -489,11 +478,7 @@ fn restart_handles_truncation_broken_tail_repair_and_visibility() {
         .as_object_mut()
         .unwrap()
         .remove("materializationState");
-    fs::write(
-        data.join("sessions.json"),
-        serde_json::to_vec(&metadata).unwrap(),
-    )
-    .unwrap();
+    crate::session_index::seed(&data, &json!(metadata));
     assert_eq!(index.reconcile(Some(&HashSet::new())).unwrap().rebuilt, 1);
     assert_eq!(index.doc_count().unwrap(), 4);
 }

@@ -256,7 +256,7 @@ async fn run_once(goal_id: &str) -> Option<u64> {
                 &queue_id,
                 GoalTurnFinalizationRequest {
                     success: false,
-                    error: error.clone(),
+                    error,
                     output_text: None,
                     duration_ms: 0,
                     consumed_tokens: 0,
@@ -281,7 +281,7 @@ async fn run_once(goal_id: &str) -> Option<u64> {
     }
 
     let updated = match manager
-        .record_dispatch_failure(goal_id, expected_control_revision, error.clone())
+        .record_dispatch_failure(goal_id, expected_control_revision, error)
         .await
     {
         Ok(goal) => goal,
@@ -299,11 +299,10 @@ async fn run_once(goal_id: &str) -> Option<u64> {
     }
     let delay = failure_backoff(updated.consecutive_failures);
     ulog_warn!(
-        "[Goal] Continuation {} failure #{}; retrying in {}s: {}",
+        "[Goal] Continuation {} failure #{}; retrying in {}s",
         goal_id,
         updated.consecutive_failures,
-        delay,
-        error.as_deref().unwrap_or("unknown failure")
+        delay
     );
     Some(delay)
 }
@@ -314,7 +313,7 @@ fn next_failure_delay(goal: super::SessionGoal) -> Option<u64> {
 
 fn continuation_work_pending(response: &crate::sidecar::GoalExecuteResponse) -> bool {
     !response.success
-        && !response.turn_dispatched
+        && !response.turn_dispatched.unwrap_or(false)
         && !response.termination_unconfirmed
         && response.code.as_deref() == Some("goal_work_pending")
 }
@@ -329,9 +328,9 @@ mod tests {
             serde_json::json!({ "success": false, "code": "goal_work_pending", "sessionId": "session-1" }),
         ).unwrap();
         assert!(continuation_work_pending(&response));
-        response.turn_dispatched = true;
+        response.turn_dispatched = Some(true);
         assert!(!continuation_work_pending(&response));
-        response.turn_dispatched = false;
+        response.turn_dispatched = Some(false);
         response.termination_unconfirmed = true;
         assert!(!continuation_work_pending(&response));
         response.termination_unconfirmed = false;

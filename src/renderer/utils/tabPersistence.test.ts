@@ -323,7 +323,7 @@ describe('pickDurableOverride', () => {
 });
 
 describe('planRestoreTabs (Issue #309 — pill restore merge)', () => {
-  const launcher: Tab = { id: 'launch-1', view: 'launcher', title: 'New Tab' };
+  const launcher: Tab = { id: 'launch-1', view: 'launcher', title: 'New Tab', replaceOnRestore: true };
   function restored(id: string, session: string): Tab {
     return {
       id,
@@ -338,6 +338,20 @@ describe('planRestoreTabs (Issue #309 — pill restore merge)', () => {
     tabs: [restored('r1', 's-1'), restored('r2', 's-2'), restored('r3', 's-3')],
     activeTabId: 'r2',
   };
+
+  it('restores a full window and the last active session after default workspace resolution', () => {
+    const tabs = Array.from({ length: MAX_TABS }, (_, i) => chatTab({ id: 't' + i, sessionId: 's' + i }));
+    const full = { tabs, activeTabId: tabs[MAX_TABS - 1].id };
+    const boot = { ...launcher, launcherWorkspacePath: '/auto-selected' };
+    expect(planRestoreTabs([boot], full)).toEqual(full);
+  });
+
+  it('keeps an interacted launcher even before its workspace resolves, and preserves other launchers', () => {
+    for (const replaceOnRestore of [false, undefined]) {
+      const inUse = { ...launcher, replaceOnRestore };
+      expect(planRestoreTabs([inUse], candidate, 2)?.tabs).toEqual([inUse, candidate.tabs[0]]);
+    }
+  });
 
   it('replaces a pristine lone launcher and keeps the candidate active tab', () => {
     const plan = planRestoreTabs([launcher], candidate);

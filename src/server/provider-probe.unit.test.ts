@@ -203,4 +203,17 @@ describe('parseProviderError — structured retryability + billing regression', 
   it('does not guess permanent billing from generic quota wording without a status', () => {
     expect(parseProviderError('allocated quota exceeded').error).toBe('allocated quota exceeded');
   });
+  it('returns low-cardinality errorCategory for every structured and fallback bucket', () => {
+    expect(parseProviderError('unauthorized', undefined, 401).errorCategory).toBe('auth_failed');
+    expect(parseProviderError('forbidden', undefined, 403).errorCategory).toBe('auth_failed');
+    expect(parseProviderError('not found', undefined, 404).errorCategory).toBe('model_not_found');
+    expect(parseProviderError('rate limited', undefined, 429).errorCategory).toBe('rate_limited');
+    expect(parseProviderError('billing', undefined, 402).errorCategory).toBe('quota');
+    expect(parseProviderError('bad request', undefined, 400).errorCategory).toBe('invalid_config');
+    expect(parseProviderError('gateway timeout', undefined, 504).errorCategory).toBe('timeout');
+    expect(parseProviderError('bad gateway', undefined, 502).errorCategory).toBe('network');
+    expect(parseProviderError('econnrefused').errorCategory).toBe('network');
+    expect(parseProviderError('request timed out').errorCategory).toBe('timeout');
+    expect(parseProviderError('unclassified error').errorCategory).toBe('unknown');
+  });
 });

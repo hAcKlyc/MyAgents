@@ -502,8 +502,7 @@ pub(crate) fn start(
                 .await;
                 continue;
             }
-            let retry_after;
-            match owner
+            let failure = match owner
                 .account
                 .clone()
                 .map(Ok)
@@ -512,6 +511,7 @@ pub(crate) fn start(
                 Ok(account) => {
                     let principal = account.principal_id().ok().map(str::to_owned);
                     let binding = account.binding_id().to_owned();
+                    let last = owner.snapshot();
                     owner.publish(
                         &app,
                         phase.generation,
@@ -520,7 +520,12 @@ pub(crate) fn start(
                             principal_id: principal.clone(),
                             network_id: None,
                             device_name: None,
-                            error: None,
+                            error: last.error.filter(|e| {
+                                last.auth_generation == phase.auth_generation
+                                    && last.principal_id == principal
+                                    && last.state == "disconnected"
+                                    && e.stage.is_some()
+                            }),
                             revision: 0,
                             auth_generation: 0,
                             connection_id: String::new(),
@@ -584,9 +589,10 @@ pub(crate) fn start(
                             // if its eventual disconnect returned an error.
                             if owner.snapshot().state == "ready" {
                                 reconnect.reset();
+                                error.at_stage("connected")
+                            } else {
+                                error.at_stage("ready")
                             }
-                            retry_after = error.retry_after;
-                            Some(error)
                         }
                     };
                     owner.publish(
@@ -597,15 +603,16 @@ pub(crate) fn start(
                             principal_id: principal,
                             network_id: None,
                             device_name: None,
-                            error,
+                            error: Some(error.clone()),
                             revision: 0,
                             auth_generation: 0,
                             connection_id: String::new(),
                         },
                     );
+                    error
                 }
                 Err(error) => {
-                    retry_after = error.retry_after;
+                    let error = error.at_stage("account");
                     owner.publish(
                         &app,
                         phase.generation,
@@ -618,17 +625,18 @@ pub(crate) fn start(
                             principal_id: None,
                             network_id: None,
                             device_name: None,
-                            error: Some(error),
+                            error: Some(error.clone()),
                             revision: 0,
                             auth_generation: 0,
                             connection_id: String::new(),
                         },
                     );
+                    error
                 }
-            }
+            };
             let random = uuid::Uuid::new_v4();
             let jitter = u16::from_le_bytes([random.as_bytes()[0], random.as_bytes()[1]]);
-            let delay = reconnect.next(jitter, retry_after);
+            let delay = reconnect.next(jitter, &failure);
             offline_returns(
                 &app,
                 &owner,
@@ -722,11 +730,12 @@ async fn send_control(
     .map_err(|_| NetworkError::new("NETWORK_CONNECTION_CLOSED"))?;
     Ok(())
 }
-async fn initial_hello(
-    socket: &mut NetworkSocket,
-    identity: &NetworkIdentity,
+async fn initial_hello<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    expected: &super::crypto::KeyScope,
 ) -> Result<(ConnectionScope, DeviceScope, PreviousConnection), NetworkError> {
     let read = async {
+        let mut announced = None;
         loop {
             match socket.next().await {
                 Some(Ok(Message::Ping(bytes))) => socket
@@ -736,19 +745,31 @@ async fn initial_hello(
                 Some(Ok(Message::Text(text))) => {
                     let envelope = ServerEnvelope::parse(text.as_bytes())
                         .map_err(|_| NetworkError::new("CONTROL_INVALID"))?;
+                    // The relay broadcasts changes to every attached socket, including
+                    // those still awaiting hello. Initial hydration reads fresh state.
+                    if let Some(scope) = envelope.message.scope() {
+                        if scope.service_id != expected.service_id
+                            || announced.as_ref().is_some_and(|first| first != scope)
+                        {
+                            return Err(NetworkError::new("CONTROL_SCOPE_MISMATCH"));
+                        }
+                    }
                     return match envelope.message {
+                        ServerMessage::Changed { scope, .. } => {
+                            announced = Some(scope);
+                            continue;
+                        }
                         ServerMessage::Hello {
                             scope,
                             identity: local,
                             connector_nonce,
                             ..
-                        } if scope.service_id == identity.scope.service_id
-                            && local.service_id == scope.service_id
+                        } if local.service_id == scope.service_id
                             && local.network_id == scope.network_id
-                            && local.environment == identity.scope.environment
-                            && local.principal_id == identity.scope.principal_id
-                            && local.device_id == identity.scope.device_id
-                            && local.key_generation == identity.scope.key_generation =>
+                            && local.environment == expected.environment
+                            && local.principal_id == expected.principal_id
+                            && local.device_id == expected.device_id
+                            && local.key_generation == expected.key_generation =>
                         {
                             let previous = PreviousConnection {
                                 connection_epoch: scope.connection_epoch.clone(),
@@ -827,6 +848,35 @@ enum Work {
         result: Result<CallableAgent, NetworkError>,
     },
 }
+/// The relay confirms a catalog sequence. A settings change can invalidate
+/// local policy while that acknowledgement is in flight.
+#[derive(Default, PartialEq, Eq)]
+enum CatalogReady {
+    #[default]
+    Unsent,
+    Pending,
+    Confirmed,
+    Published,
+}
+
+impl CatalogReady {
+    fn confirm(&mut self, accepted: u64, current: u64) -> Result<(), NetworkError> {
+        if *self != Self::Pending || accepted != current {
+            return Err(NetworkError::new("CONTROL_UNEXPECTED"));
+        }
+        *self = Self::Confirmed;
+        Ok(())
+    }
+
+    fn take_ready(&mut self, policy_current: bool) -> bool {
+        if *self != Self::Confirmed || !policy_current {
+            return false;
+        }
+        *self = Self::Published;
+        true
+    }
+}
+
 async fn connect(
     app: &tauri::AppHandle,
     owner: &AgentNetwork,
@@ -848,16 +898,16 @@ async fn connect(
                 account.ensure_current()?;
                 identity
             }
-            _ => NetworkIdentity::initialize(account, None).await?,
+            _ => NetworkIdentity::initialize(account, None).await.map_err(|e| e.at_stage("identity"))?,
         };
         let transport = Arc::new(NetworkTransport::new(
             &identity.network_url,
             identity.device_key(),
             owner.memory.clone(),
-        )?);
+        ).map_err(|e| e.at_stage("transport"))?);
         let metadata = transport
             .json(NetworkRoute::Network, &identity.token, None)
-            .await?;
+            .await.map_err(|e| e.at_stage("metadata"))?;
         let recovery = metadata["capabilities"]
             .as_array()
             .is_some_and(|caps| caps.iter().any(|c| c == "return-resume-v1"));
@@ -867,7 +917,7 @@ async fn connect(
         if recovery {
             capabilities.push("return-resume-v1".into());
         }
-        let mut socket = transport.websocket(&identity.token).await?;
+        let mut socket = transport.websocket(&identity.token).await.map_err(|e| e.at_stage("upgrade"))?;
         send(
             &mut socket,
             ClientMessage::Hello {
@@ -876,8 +926,9 @@ async fn connect(
                 previous_connection: previous,
             },
         )
-        .await?;
-        let (scope, local, resume) = initial_hello(&mut socket, &identity).await?;
+        .await.map_err(|e| e.at_stage("hello"))?;
+        let (scope, local, resume) = initial_hello(&mut socket, &identity.scope)
+            .await.map_err(|e| e.at_stage("hello"))?;
         Ok::<_, NetworkError>((identity, transport, socket, scope, local, resume, recovery))
     };
     tokio::pin!(prepared);
@@ -921,7 +972,7 @@ async fn connect(
     let mut local_policy = None::<LocalPolicy>;
     let mut hydrate_busy = false;
     let mut hydrate_dirty = false;
-    let mut ready_requested = false;
+    let mut ready = CatalogReady::default();
     let mut last_server = Instant::now();
     let mut last_ping = Instant::now();
     let mut next_identity_check = None::<Instant>;
@@ -948,12 +999,7 @@ async fn connect(
                         let envelope = ServerEnvelope::parse(text.as_bytes()).map_err(|_| NetworkError::new("CONTROL_INVALID"))?;
                         if envelope.message.scope().is_some_and(|current| current != &scope) { return Err(NetworkError::new("CONTROL_SCOPE_MISMATCH")); }
                         match envelope.message {
-                            ServerMessage::Ready { catalog_seq: accepted, .. } if ready_requested && accepted == catalog_seq && local_policy.is_some() => {
-                                hydrated = true;
-                                reconnect.recovered();
-                                owner.publish(app, generation, NetworkSnapshot { connection_id:owner.connection_id.clone(),state: "ready", principal_id: Some(local.principal_id.clone()),
-                                    network_id: Some(local.network_id.clone()), device_name: local_policy.as_ref().map(|policy| policy.device_name.clone()), error: None, revision: 0, auth_generation: 0 });
-                            }
+                            ServerMessage::Ready { catalog_seq: accepted, .. } => ready.confirm(accepted, catalog_seq)?,
                             ServerMessage::Changed { change, .. } => {
                                 if matches!(change, myagents_agent_network_protocol::ChangeScope::Settings | myagents_agent_network_protocol::ChangeScope::Catalog) {
                                     local_policy = None; hydrate_dirty = true;
@@ -1101,7 +1147,7 @@ async fn connect(
                                 }
                             },
                             ServerMessage::RouteOpened {..} => {},
-                            ServerMessage::Hello {..} | ServerMessage::Ready {..} | ServerMessage::AuthRefreshed {..} => return Err(NetworkError::new("CONTROL_UNEXPECTED")),
+                            ServerMessage::Hello {..} | ServerMessage::AuthRefreshed {..} => return Err(NetworkError::new("CONTROL_UNEXPECTED")),
                         }
                     }
                     Some(Ok(Message::Binary(bytes))) => {
@@ -1213,8 +1259,8 @@ async fn connect(
                         if let Err(error) = result.and_then(|target| { source_returns.resolved(&op_id,&target); calls.resolved(&op_id, target, &local) }) { calls.fail(&op_id, error); }
                     }
                     Work::Catalog(result) => {
-                        catalog_busy = false; let accepted = result?;
-                        if accepted != catalog_seq { return Err(NetworkError::new("CATALOG_NOT_CURRENT")); }
+                        catalog_busy = false; let accepted = result.map_err(|e| e.at_stage("catalog"))?;
+                        if accepted != catalog_seq { return Err(NetworkError::new("CATALOG_NOT_CURRENT").at_stage("catalog")); }
                         local_policy = None; hydrate_dirty = true;
                     }
                     Work::Hydrate { catalog_seq: hydrated_seq, result } => {
@@ -1222,7 +1268,7 @@ async fn connect(
                         // A later catalog/settings notification invalidates this
                         // projection even if its HTTP response arrives last.
                         if hydrated_seq == catalog_seq && !hydrate_dirty {
-                            local_policy = Some(result?);
+                            local_policy = Some(result.map_err(|e| e.at_stage("policy"))?);
                             if hydrated {
                                 let mut snapshot = owner.snapshot();
                                 let name = local_policy.as_ref().map(|policy| policy.device_name.clone());
@@ -1231,9 +1277,9 @@ async fn connect(
                                     owner.publish(app, generation, snapshot);
                                 }
                             }
-                            if !catalog_busy && !ready_requested {
+                            if !catalog_busy && ready == CatalogReady::Unsent {
                                 send(&mut socket, ClientMessage::Ready { scope: scope.clone(), catalog_seq }).await?;
-                                ready_requested = true;
+                                ready = CatalogReady::Pending;
                             }
                         }
                     }
@@ -1336,10 +1382,10 @@ async fn connect(
                     Work::Metadata { allocation, reply: command.reply, result }
                 }.boxed());
             }
-            _ = owner.catalog_changed.notified(), if !catalog_busy => {
+            _ = owner.catalog_changed.notified(), if !catalog_busy && ready != CatalogReady::Pending => {
                 catalog_seq = catalog_seq.checked_add(1).filter(|value| *value <= 9_007_199_254_740_991)
                     .ok_or_else(|| NetworkError::new("CATALOG_SEQUENCE_EXHAUSTED"))?;
-                catalog_busy = true; ready_requested = false;
+                catalog_busy = true; ready = CatalogReady::Unsent;
                 local_policy = None;
                 work.push(catalog_work(manager.clone(), transport.clone(), identity.token.clone(), scope.clone(), catalog_seq));
             }
@@ -1380,6 +1426,20 @@ async fn connect(
                 }
 
             }
+        }
+        if ready.take_ready(local_policy.is_some()) {
+            hydrated = true;
+            reconnect.recovered();
+            owner.publish(app, generation, NetworkSnapshot {
+                connection_id: owner.connection_id.clone(),
+                state: "ready",
+                principal_id: Some(local.principal_id.clone()),
+                network_id: Some(local.network_id.clone()),
+                device_name: local_policy.as_ref().map(|policy| policy.device_name.clone()),
+                error: None,
+                revision: 0,
+                auth_generation: 0,
+            });
         }
         source_returns.prune_unsent(&calls);
         deliver_unavailable(app, manager, source_returns);
@@ -1517,6 +1577,64 @@ fn metadata_response_lost(mutation: bool, auth_changed: bool) -> NetworkError {
     } else {
         "NETWORK_TRANSPORT_FAILED"
     })
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use serde_json::json;
+    use tokio_tungstenite::{tungstenite::protocol::Role, WebSocketStream};
+
+    #[test]
+    fn ready_during_policy_refresh_waits_for_current_policy_without_sending_again() {
+        let mut ready = CatalogReady::Pending;
+        assert!(ready.confirm(1, 2).is_err());
+        assert!(!ready.take_ready(true));
+        ready.confirm(2, 2).unwrap();
+        assert!(!ready.take_ready(false));
+        assert!(ready.take_ready(true));
+        assert!(!ready.take_ready(true));
+        assert!(ready.confirm(2, 2).is_err());
+    }
+
+    #[tokio::test]
+    async fn change_before_hello_does_not_drop_the_socket_or_authorize_another_epoch() {
+        let id = || uuid::Uuid::new_v4().to_string();
+        let expected = crate::agent_network::crypto::KeyScope {
+            issuer: "https://fixture.invalid".into(),
+            environment: "production".into(),
+            principal_id: "fixture".into(),
+            service_id: id(),
+            device_id: id(),
+            key_generation: 1,
+        };
+        let network = id();
+        let epoch = id();
+        let boot = id();
+        for same in [true, false] {
+            let (client, server) = tokio::io::duplex(8192);
+            let mut client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
+            let mut server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
+            for frame in [
+                json!({"version":1,"type":"change.available","controlId":id(),"scope":"presence","revision":2,
+                    "serviceId":expected.service_id,"networkId":network,"bootEpoch":boot,
+                    "connectionEpoch":if same {epoch.clone()} else {id()}}),
+                json!({"version":1,"type":"hello.result","controlId":id(),"connectorNonce":id(),
+                    "serviceId":expected.service_id,"networkId":network,"bootEpoch":boot,"connectionEpoch":epoch,
+                    "networkRevision":2,"membershipRevision":1,"identity":{
+                        "serviceId":expected.service_id,"environment":expected.environment,"networkId":network,
+                        "principalId":expected.principal_id,"deviceId":expected.device_id,"keyGeneration":1}}),
+            ] {
+                server.send(Message::Text(frame.to_string())).await.unwrap();
+            }
+            let result = initial_hello(&mut client, &expected).await;
+            if same {
+                assert_eq!(result.unwrap().0.connection_epoch, epoch);
+            } else {
+                assert_eq!(result.err().unwrap().code, "CONTROL_SCOPE_MISMATCH");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

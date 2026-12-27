@@ -793,22 +793,12 @@ mod workspace_projection_tests {
     #[test]
     fn runner_admission_depends_on_mode_and_archive() {
         use super::super::types::AgentWorkspaceMode::*;
-        assert_eq!(
-            hosted_heartbeat_mode(PersonalProactive, false, true, false),
-            Some(PersonalProactive)
-        );
-        assert_eq!(
-            hosted_heartbeat_mode(PersonalProactive, false, false, true),
-            None
-        );
-        assert_eq!(
-            hosted_heartbeat_mode(PersonalProactive, true, true, true),
-            None
-        );
-        assert_eq!(hosted_heartbeat_mode(Standard, false, true, true), None);
-        assert_eq!(hosted_heartbeat_mode(TeamAi, false, true, false), None);
-        assert_eq!(hosted_heartbeat_mode(TeamAi, false, true, true), Some(TeamAi));
-        assert_eq!(hosted_heartbeat_mode(TeamAi, false, false, true), Some(TeamAi));
+        for mode in [PersonalProactive, TeamAi] {
+            assert_eq!(hosted_heartbeat_mode(mode, false, true), Some(mode));
+            assert_eq!(hosted_heartbeat_mode(mode, false, false), None);
+            assert_eq!(hosted_heartbeat_mode(mode, true, true), None);
+        }
+        assert_eq!(hosted_heartbeat_mode(Standard, false, true), None);
     }
 
     #[test]
@@ -3614,14 +3604,12 @@ pub(crate) struct AgentHeartbeatRoute {
     pub wake_tx: Option<mpsc::Sender<types::HeartbeatWake>>,
     pub pending_cron_events: Arc<Mutex<Vec<types::PendingCronEvent>>>,
     pub model_work_gate: Arc<ChannelModelWorkGate>,
-    pub router: Arc<Mutex<SessionRouter>>,
 }
 
 type HeartbeatRouteResources = (
     Option<mpsc::Sender<types::HeartbeatWake>>,
     Arc<Mutex<Vec<types::PendingCronEvent>>>,
     Arc<ChannelModelWorkGate>,
-    Arc<Mutex<SessionRouter>>,
 );
 
 pub(crate) enum AgentHeartbeatRouteResolution {
@@ -3704,7 +3692,6 @@ pub(crate) async fn resolve_agent_heartbeat_route(
                 wake_tx.clone(),
                 Arc::clone(pending_cron_events),
                 Arc::clone(model_work_gate),
-                Arc::clone(router),
             ),
         );
     }
@@ -3738,60 +3725,15 @@ pub(crate) async fn resolve_agent_heartbeat_route(
     }
 
     match routes.remove(&target.channel_id) {
-        Some((wake_tx, pending_cron_events, model_work_gate, router)) => {
+        Some((wake_tx, pending_cron_events, model_work_gate)) => {
             AgentHeartbeatRouteResolution::Target(AgentHeartbeatRoute {
                 target,
                 wake_tx,
                 pending_cron_events,
                 model_work_gate,
-                router,
             })
         }
         None => AgentHeartbeatRouteResolution::NoPrivateTarget,
-    }
-}
-
-pub(super) async fn route_agent_heartbeat_once(
-    agent_state: &ManagedAgents,
-    agent_id: &str,
-    reason: types::WakeReason,
-) -> bool {
-    let route = match resolve_agent_heartbeat_route(agent_state, agent_id).await {
-        AgentHeartbeatRouteResolution::AgentMissing => return false,
-        AgentHeartbeatRouteResolution::NoPrivateTarget => return true,
-        AgentHeartbeatRouteResolution::Target(route) => route,
-    };
-
-    let delegated_reason = if reason.is_high_priority() {
-        reason
-    } else {
-        types::WakeReason::Manual
-    };
-    if let Some(wake_tx) = route.wake_tx {
-        let wake =
-            types::HeartbeatWake::targeted(delegated_reason, route.target.session_key.clone());
-        if let Err(e) = wake_tx.send(wake).await {
-            ulog_warn!(
-                "[agent-heartbeat] Failed to route heartbeat to channel {} for agent {}: {}",
-                route.target.channel_id,
-                agent_id,
-                e
-            );
-            return true;
-        }
-        ulog_debug!(
-            "[agent-heartbeat] Routed heartbeat to channel {} session {} for agent {}",
-            route.target.channel_id,
-            route.target.session_key,
-            agent_id
-        );
-        true
-    } else {
-        ulog_debug!(
-            "[agent-heartbeat] Channel {} has no heartbeat runner, skipping",
-            route.target.channel_id
-        );
-        true
     }
 }
 
@@ -3954,12 +3896,10 @@ fn hosted_heartbeat_mode(
     mode: types::AgentWorkspaceMode,
     archived: bool,
     has_visible_project: bool,
-    has_live_channel: bool,
 ) -> Option<types::AgentWorkspaceMode> {
     use types::AgentWorkspaceMode::*;
     match mode {
-        PersonalProactive if !archived && has_visible_project => Some(PersonalProactive),
-        TeamAi if !archived && has_live_channel => Some(TeamAi),
+        PersonalProactive | TeamAi if !archived && has_visible_project => Some(mode),
         _ => None,
     }
 }
@@ -3985,7 +3925,6 @@ pub(crate) async fn reconcile_agent_heartbeat_runner<R: Runtime>(
             super::primary_session::effective_mode_in(&projects, config),
             is_agent_workspace_archived_in(config, &projects),
             has_visible_heartbeat_project(&projects, agent_id),
-            has_channels,
         )
     });
 
@@ -4018,7 +3957,7 @@ pub(crate) async fn reconcile_agent_heartbeat_runner<R: Runtime>(
             Some(Arc::new(RwLock::new(config.memory_evolution.clone())));
     }
     if let Some(sender) = &agent.heartbeat_config {
-        let effective = config.effective_heartbeat();
+        let effective = config.heartbeat_for(mode);
         sender.send_if_modified(|previous| {
             if *previous == effective {
                 return false;
@@ -4028,7 +3967,7 @@ pub(crate) async fn reconcile_agent_heartbeat_runner<R: Runtime>(
         });
         return;
     }
-    let (config_tx, config_rx) = watch::channel(config.effective_heartbeat());
+    let (config_tx, config_rx) = watch::channel(config.heartbeat_for(mode));
     let (wake_tx, wake_rx) = mpsc::channel(64);
     agent.heartbeat_handle = Some(tauri::async_runtime::spawn(heartbeat::run_agent_heartbeat(
         app.clone(),
@@ -4047,6 +3986,7 @@ pub(crate) async fn reconcile_agent_heartbeat_runner<R: Runtime>(
 pub(crate) async fn wake_primary_agent(
     state: &ManagedAgents,
     id: &str,
+    source_session: Option<&str>,
     text: Option<String>,
 ) -> Option<Result<(), String>> {
     let configs = read_agent_configs_from_disk();
@@ -4056,27 +3996,38 @@ pub(crate) async fn wake_primary_agent(
             .find(|agent| agent.channels.iter().any(|channel| channel.id == id))
     })?;
     let projects = read_projects_for_agent_projection();
-    match super::primary_session::effective_mode_in(&projects, config) {
+    let mode = super::primary_session::effective_mode_in(&projects, config);
+    match mode {
+        types::AgentWorkspaceMode::PersonalProactive if source_session.is_some() || config.team_primary => {
+            return Some(Err("Team AI main chat changed".into()));
+        }
         types::AgentWorkspaceMode::PersonalProactive => {}
         types::AgentWorkspaceMode::Standard => {
             return Some(Err("Heartbeat disabled for this Agent".into()))
         }
-        types::AgentWorkspaceMode::TeamAi => return None,
+        types::AgentWorkspaceMode::TeamAi => {
+            if !config.team_primary || source_session.is_none() || config.primary_session_id.as_deref() != source_session {
+                return Some(Err("Only the current Team AI primary Session can wake this Agent".into()));
+            }
+        }
     }
     let sender = state
         .lock()
         .await
         .get(&config.id)
-        .filter(|agent| agent.heartbeat_mode == Some(types::AgentWorkspaceMode::PersonalProactive))
+        .filter(|agent| agent.heartbeat_mode == Some(mode))
         .and_then(|agent| agent.heartbeat_wake_tx.clone());
-    if !config.effective_heartbeat().enabled || is_agent_workspace_archived_in(config, &projects)
+    if !config.heartbeat_for(mode).enabled || is_agent_workspace_archived_in(config, &projects)
         || !has_visible_heartbeat_project(&projects, &config.id)
     {
         return Some(Err("Heartbeat disabled for this Agent".into()));
     }
     Some(match sender {
         Some(sender) => sender
-            .send(text)
+            .send(heartbeat::ManualPrimaryWake {
+                team_session: source_session.map(str::to_owned),
+                text,
+            })
             .await
             .map_err(|_| "Heartbeat runner stopped".to_owned()),
         None => Err("Heartbeat runner unavailable for this Agent".into()),

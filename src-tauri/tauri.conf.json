@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "MyAgents",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "identifier": "com.myagents.app",
   "build": {
     "frontendDist": "../dist",
@@ -43,6 +43,8 @@
     ],
     "resources": {
       "../src-tauri/resources/server-dist.js": "server-dist.js",
+      "../src-tauri/resources/browser-worker.mjs": "browser-worker.mjs",
+      "../src-tauri/resources/pdfjs": "pdfjs",
       "../src-tauri/resources/plugin-bridge-dist.mjs": "plugin-bridge-dist.mjs",
       "../src/server/plugin-bridge/sdk-shim": "plugin-bridge-sdk-shim",
       "../src-tauri/resources/claude-agent-sdk": "claude-agent-sdk",

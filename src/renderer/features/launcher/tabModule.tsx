@@ -3,6 +3,7 @@ import { lazy, memo, Suspense } from 'react';
 import type { Project } from '@/config/types';
 import type { InitialMessage, LaunchSessionBirthHint } from '@/features/chat/tabContract';
 import type { LauncherTab } from '@/features/launcher/tabContract';
+import type { GuideRequest } from './onboarding/useStartupGuide';
 import type { TabModuleDefinition } from '@/tab-workspace/contracts';
 import { PAGE_FALLBACK } from '@/tab-workspace/PageFallback';
 import { createPendingSessionId } from '@/../shared/constants';
@@ -16,8 +17,11 @@ export interface LauncherOpenIntent {
 }
 
 export interface LauncherRenderBinding {
+  guideRequest?: GuideRequest;
+  openGuideSettings?: (section: 'providers' | 'general') => Promise<boolean>;
   isStarting: (tabId: string) => boolean;
   startError: (tabId: string) => string | null;
+  onInteraction: (tabId: string) => void;
   onWorkspaceSelectionChange: (tabId: string, workspacePath: string | null) => void;
   onLaunchProject: (
     project: Project,
@@ -52,12 +56,15 @@ const LauncherTabRenderer = memo(function LauncherTabRenderer({
   return (
     <Suspense fallback={PAGE_FALLBACK}>
       <Launcher
+        guideRequest={binding.guideRequest?.tabId === tab.id ? binding.guideRequest : undefined}
+        openGuideSettings={binding.openGuideSettings}
         onLaunchProject={binding.onLaunchProject}
         isStarting={binding.isStarting(tab.id)}
         startError={binding.startError(tab.id)}
         isActive={isActive}
         attachmentSessionId={createPendingSessionId(tab.id)}
         selectedWorkspacePath={tab.launcherWorkspacePath}
+        onInteraction={tab.replaceOnRestore ? () => binding.onInteraction(tab.id) : undefined}
         onWorkspaceSelectionChange={(workspacePath) => binding.onWorkspaceSelectionChange(tab.id, workspacePath)}
         onStartRecording={(selection) => binding.onStartRecording(tab.id, selection)}
         onOpenRecord={binding.onOpenRecord}

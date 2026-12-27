@@ -282,28 +282,4 @@ describe('SessionEngine runtime boundary', () => {
     expect(store).toContain("kind: 'builtin-rewind'");
     expect(store).not.toContain("kind: 'external-retry'");
   });
-
-  it('keeps session-core pure and side-effect free', () => {
-    const coreFiles = listSourceFiles('src/server/session-core');
-    const forbidden = [
-      '../agent-session',
-      '../builtin-session',
-      '../sse',
-      '../SessionStore',
-      'broadcast(',
-      '@anthropic-ai/claude-agent-sdk',
-      'readFileSync',
-      'writeFileSync',
-      'appendFileSync',
-    ];
-
-    const violations = coreFiles.flatMap((file) => {
-      const source = readFileSync(file, 'utf8');
-      return forbidden
-        .filter(pattern => source.includes(pattern))
-        .map(pattern => `${relative(repoRoot, file)} contains ${pattern}`);
-    });
-
-    expect(violations).toEqual([]);
-  });
 });

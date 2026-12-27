@@ -220,6 +220,8 @@ export interface NotificationConfig {
   version?: 1;
   desktop: boolean;
   primarySession?: boolean;
+  /** Selected team recipient. The host verifies this against the current Project. */
+  primaryTeamAgentId?: string;
   im?: NotificationTarget;
   source?: string;
   error?: string;
@@ -273,6 +275,8 @@ export interface TaskLastExecution {
   at: number;
   trigger: 'scheduled' | 'manual';
   success: boolean;
+  /** A confirmed interruption retains success=false for existing consumers. */
+  interrupted?: boolean;
   durationMs: number;
   sessionId?: string;
   error?: string;
@@ -368,6 +372,8 @@ export interface Task {
   /** TaskStore-owned current execution summary. Run history is audit-only. */
   /** Read-only scheduler projection, never inferred from the cron expression. */
   nextExecutionAt?: number | null;
+  /** A command detector may already have fired and be waiting to hand off to AI. */
+  nextExecutionKind?: 'ai' | 'check' | null;
   lastExecution?: TaskLastExecution;
   /** Internal durable receipt for the last admitted command-trigger event. */
   lastActivationEventId?: string;
@@ -385,6 +391,14 @@ export interface Task {
   deletedAt?: number;
   /** Current concrete turn state. Separate from persisted scheduling status. */
   executionState?: TaskExecutionState;
+  admission?: 'queued' | 'unknown' | 'admitted' | null;
+  automation?: {
+    fixedSession?: boolean;
+    firstAfterInterval?: boolean;
+    progress?: string;
+    pending?: { targetAt?: number | null };
+    lastDecision?: string;
+  };
   /** Stop confirmation failure for the current concrete turn. */
   executionError?: string;
   /** Read-time projection owned by Rust TaskStore; not persisted in tasks.jsonl. */

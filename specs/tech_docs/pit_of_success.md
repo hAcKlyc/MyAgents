@@ -84,7 +84,8 @@
 
 **不变量。**
 - Server 测试文件名必须为 `*.unit.test.ts`、`*.integration.test.ts` 或 `*.credentialed.test.ts`；裸 `src/server/**/*.test.ts` 直接失败。
-- `integration` 与 `credentialed` 的 include 规则不重叠。
+- `test:classification` 从 Vitest 读取实际文件清单，核对 `src` 下每个 TS/TSX 测试的归属。集成套件串行运行，`npm run test:integration` 在文件之间释放进程。
+- 使用真实 SessionStore 的隔离用例可复用 [openTestSessionStore](../../src/server/__tests__/fixtures/session-store.ts)。在临时 HOME 仍生效时停止新工作、等待正文写入、关闭同一实例的索引，最后恢复环境和删除目录。故障注入须先解除阻塞，禁止吞掉排空失败。
 - `unit` 与 `integration` 禁止访问非 loopback 网络；`fetch`、undici、`http(s)`、`net`、`tls`、`dns` 出口均由 no-egress 拦截。
 - 非 `credentialed` 测试禁止直接导入 `child_process`；确需跨进程验证时必须在 `scripts/check-test-classification.mjs` 中登记窄白名单并注明理由。
 - 真实 Provider / SDK / 上游烟雾测试只进入 `credentialed`，不被 `npm test` 或公开 CI 执行。
@@ -252,12 +253,12 @@
 
 **问题。** Session 搜索索引与侧边栏导航列表需要感知所有写入来源（Sidecar、IM、定时任务、CLI、数据迁移）的变更。如果依赖每个写入方手动发通知，新增写入路径一旦遗漏就会导致索引漂移或侧边栏长期停留在旧数据。
 
-**接口。** 两个不同延迟与生命周期的 `notify-debouncer-full` 监听器分别观察同一份权威数据目录：
+**接口。** 两个不同延迟与生命周期的 `notify-debouncer-full` 监听器分别观察 [SQLite 元数据目录](session_architecture.md#session-index)和所需正文目录。数据库主文件与 WAL 事件只触发核对。两个观察者独立维护上次成功版本，合并正文变化，发生删除再读取 ID 集合。等待超时每 5 秒核对版本。
 - 搜索 watcher：5 秒滑动去抖更新 Tantivy 索引；
 - 应用级 metadata watcher：300 毫秒去抖汇总历史元数据，发出携带受影响工作区的 `session:metadata-changed` 事件；独立于可选 `SearchEngine`，Renderer 仅定向刷新所需工作区切片。
 
 **不变量。**
-- 搜索和侧边栏新鲜度仅由“监听权威数据目录”保证，与写入入口、Runtime、渠道和当前打开的 Tab 完全解耦。
+- 搜索和侧栏的持久历史通过监听权威数据目录刷新，不依赖写入入口、Runtime、渠道或当前 Tab。侧栏的实时活动另见[会话活动](session_architecture.md#侧栏会话活动)。
 - Tauri 事件与 OS watcher 都不回放注册前的变更：Rust 在建立监听与基线后发出一次全量失效信号；若 OS 监听异常退出，由同一应用生命周期线程重建；Renderer 每次监听注册成功后须从磁盘权威数据对账一次，覆盖异步注册窗口与零订阅者间隔。
 - 启动基线不可读时记为 unknown，首次恢复可读时即使为空也要发一次全量失效信号。
 
@@ -290,7 +291,9 @@
 <a id="withfilelock"></a>
 ## `withFileLock` / `with_file_lock`
 
-**问题。** 单写者文件（`tasks.jsonl`、`session_goals.json`、`sessions/*.jsonl`、MCP OAuth 状态、Provider JSON 等）裸追加或读-改-写会在多模块并发时损坏；使用 `Atomics.wait` 同步忙等则会阻塞事件循环。
+**问题。** 单写者文件（`tasks.jsonl`、`session_goals.json`、MCP OAuth 状态、Provider JSON 等）裸追加或读-改-写会在多模块并发时损坏；使用 `Atomics.wait` 同步忙等则会阻塞事件循环。
+
+会话正文由 `SessionStore` 统一使用[按会话独立的文件锁](session_architecture.md#session-index)。进程退出自动释放，禁止为正文重新创建 PID 目录锁。旧版会话锁的专用启动恢复规则不适用于其他文件。
 
 **接口。**
 - Node：`withFileLock({ lockPath, timeoutMs?, staleMs?, pollMs? }, op)`（`src/server/utils/file-lock.ts`，异步，超时抛 `FileBusyError`；**注意首参为配置对象，与 Renderer 版本参数顺序不同**）
@@ -418,9 +421,9 @@ useEffect(() => {
 - Node `maybeSpill(value, { mimetype, sessionId })`（`src/server/utils/large-value-store.ts`）：≤ 256 KiB 内联返回；超过阈值落盘至 `~/.myagents/refs/<id>`，返回 `LargeValueRef`（1 小时 TTL，8 KiB 头部预览），消费方用 `fetchRef(id)` / `getRefStreamPath(id)` 拉取。
 - `/refs/:id` 路由：通过 `createReadStream` 流式返回并绕过 deferred-init 门控；新写入生成 32 位小写十六进制 ID，读取兼容 `^[a-f0-9]{8,32}$`。
 - Node 与 Rust 共用不可覆盖提交协议：独占创建 `<id>.part` → 刷盘 → hard link 发布 body → 独占创建 `<id>.meta.json.part` → 刷盘 → hard link 发布 meta；读侧只消费完整的 body + meta 组合。
-- `startRefsGc` 定期执行 `clearExpiredRefs` 并清理残留 `.part`、`.meta.json.part` 及无 meta 的 body；`builtin` 故障重置可通过 `clearSessionRefs` 提前释放。
+- Global 或开发合并进程独占周期 `startRefsGc`，以有限并发清理过期引用和超过宽限期的临时文件。读失败或短读保留到下一轮。重置会话不能证明最后一个消费者已释放，提前释放由具体交互的持有者按引用 ID 执行。
 - Rust `src-tauri/src/proxy_spill.rs` 边读边判定：loopback 超过 1 MiB 落盘、单响应上限 512 MiB；外部源上限 8 MiB 且仅在内存返回，不创建本地 ref。`ProxySpillManager` 仅统计在途写入与删除失败残留（合计上限 1 GiB），按物理文件身份去重不重复计费；启动清点须等前实例退出后执行一次，若清点或恢复失败则本次运行拒绝新的 Rust spill，不运行长期后台配额任务，仅在后续请求到来且到重试时间时有上限重试。
-- SSE 三档优先级（`src/server/sse.ts`）：`critical`（错误、状态、停止等）、`coalescible`（chunk/delta 等同类合并替换）、`droppable`（日志）；单客户端软上限 1000、硬上限 10×，`critical` 破硬上限时断开慢客户端。
+- SSE 由 `src/server/sse.ts` 按连接排队。已编号事件、正文和工具增量保持原顺序，只有明确登记且未编号的调试日志可丢弃。已有文本时间窗合并发生在编号前。单连接超过 1,000 项时记录慢读，已有 10,000 项仍无法排出时终止该连接。字节和等待年龄是诊断指标，当前没有独立的字节硬上限。
 
 **不变量。**
 - 超过阈值的大载荷走 ref 数据面，不进 SSE / IPC base64；ref 写入不得覆盖已有文件，碰撞时换 128-bit ID 有界重试；`Content-Length` 仅作提前拒绝，实际流式字节仍强制执行上限；外部源绝不返回本地 `/refs/<id>`。
@@ -715,6 +718,8 @@ useEffect(() => {
 - Renderer 的 Provider 历史上下文转换使用 `src/renderer/utils/optionResolve.ts::toProviderHistoryEnv`，保留宿主托管 OAuth 的 API endpoint后再交由共享历史策略判断（订阅计费方式不能替代执行身份，详见 [`third_party_providers.md#session-切换与-history-boundary`](./third_party_providers.md#session-切换与-history-boundary)）。
 
 **不变量。** `eslint.config.js` 禁止非 adapter 入口从 `agent-session` 导入 `setMcpServers`、`setAgents`、`forceReloadActiveSession`、`schedulePluginDeferredRestart` 或通过动态导入绕过（由 `session-runtime-boundary.unit.test.ts` 验证）。SDK 预热与 transcript 绑定在入口严格校验 `runtime === 'builtin'`，集成测试确保 DSH / Claude Code / Codex 不启动 SDK 且不重复发布正文。
+
+`session-core/` 只保留策略与数据契约。SDK 预检和 MCP 等待归 [内置会话](../../src/server/builtin-session/mcp-prewarm.ts)，跨 Runtime 的渠道上下文读取、端口状态和管理客户端归 `server/utils/`。dependency-cruiser 检查解析后的本地运行时依赖，ESLint 拦截直接使用 SDK、进程环境和 IO 等操作。会话元数据通过 SessionStore 读写，旧索引仅由 [Rust 迁移](session_architecture.md#session-index) 处理。
 
 **禁止事项。** 禁止在路由中自行判断 builtin/external，禁止用“不是外部 CLI”推导 SDK 归属，禁止在前端按文本去重掩盖多发布器缺陷。正文生命周期见 [`session_transcript_v2.md`](./session_transcript_v2.md)。
 

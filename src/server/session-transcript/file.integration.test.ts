@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyTranscriptOperation, createTranscriptProjection, transcriptMessages } from '../../shared/sessionTranscript';
-import { withFileLock } from '../utils/file-lock';
+import { withTranscriptLock } from './lock';
 import { TranscriptFile } from './file';
 import { decodeTranscript, encodeTranscriptBatch, TRANSCRIPT_MAX_LINE_BYTES, type TranscriptBatch } from './codec';
 import { TranscriptWriter } from './writer';
@@ -51,7 +51,7 @@ async function setup(publishBirth?: () => Promise<void>) {
   const filePath = join(root, 'session-test.jsonl');
   const file = new TranscriptFile({
     sessionId: 'session-test', filePath, generation: 'g1', allowCreate: true,
-    withLock: run => withFileLock({ lockPath: join(root, 'session.lock') }, run), publishBirth,
+    withLock: run => withTranscriptLock(root, 'session-test', run), publishBirth,
   });
   const initial: TranscriptBatch = {
     id: 'b1', mode: 'delta', fromRevision: 1, revision: 1,

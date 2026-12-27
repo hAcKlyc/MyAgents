@@ -34,6 +34,17 @@ describe('ExternalLink primary action', () => {
     expect(mocks.openExternal).not.toHaveBeenCalled();
   });
 
+  it('honors the system browser preference for ordinary chat links', () => {
+    render(
+      <BrowserPanelContext.Provider value={{ openUrl: mocks.openUrl, preferSystemBrowser: true }}>
+        <ExternalLink href="https://example.com">Example</ExternalLink>
+      </BrowserPanelContext.Provider>,
+    );
+    fireEvent.click(screen.getByRole('link', { name: 'Example' }));
+    expect(mocks.openExternal).toHaveBeenCalledWith('https://example.com');
+    expect(mocks.openUrl).not.toHaveBeenCalled();
+  });
+
   it('uses the system handler for an explicit Cmd/Ctrl click', () => {
     render(
       <BrowserPanelContext.Provider value={{ openUrl: mocks.openUrl }}>

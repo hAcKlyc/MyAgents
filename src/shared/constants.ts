@@ -87,6 +87,8 @@ export const CUSTOM_EVENTS = {
      *  任务」 tab's search icon to continue the search intent across
      *  tabs instead of forcing the user to re-click). */
     OPEN_TASK_CENTER: 'open-task-center',
+    /** From Agent settings to the existing Team AI tab (TeamAiOpenRequest). */
+    OPEN_TEAM_AI: 'open-team-ai',
     /** Fired to open App's singleton Task creation overlay. */
     OPEN_TASK_CREATE: 'open-task-create',
     /** Fired to open the Team Space singleton tab when the build/runtime gates allow it. */

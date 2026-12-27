@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-const mocks = vi.hoisted(() => ({ metadata: vi.fn(), data: vi.fn(), fetch: vi.fn() }));
-vi.mock('../SessionStore', () => ({ getSessionMetadata: mocks.metadata, getSessionData: mocks.data }));
+const mocks = vi.hoisted(() => ({ metadata: vi.fn(), data: vi.fn(), fetch: vi.fn(), management: vi.fn() }));
+vi.mock('../SessionStore', () => ({ getSessionMetadata: mocks.metadata, getSessionData: mocks.data, isHistoryVisibleSession: () => true }));
+vi.mock('../utils/management-api-client', () => ({ managementApi: mocks.management, managementRequestHeaders: () => ({}) }));
 vi.mock('../utils/cancellation', () => ({ cancellableFetch: mocks.fetch }));
 import { handleAdminSessionWatch, projectSessionWatchManagement } from './watch-handler';
 import { clearPendingSessionWatchesForTest, manageLocalSessionWatches, registerPendingSessionWatch } from './watch-registry';
@@ -11,10 +12,48 @@ beforeEach(() => {
   mocks.metadata.mockReset().mockImplementation(id => id === 'caller' ? { id, agentDir: '/synthetic' } : null);
   mocks.data.mockReset().mockResolvedValue(null);
   mocks.fetch.mockReset();
+  mocks.management.mockReset();
 });
 afterEach(() => vi.unstubAllEnvs());
 
 describe('cross-process Session watch existence', () => {
+  it.each([
+    ['error', 'unknown', 0, 0, 404],
+    ['already_idle', 'idle', 0, 1, 404],
+    ['already_idle', 'idle', 1, 2, 404],
+    ['already_idle', 'idle', 2, 2, 200],
+  ] as const)('revalidates the watcher for %s with %s state and %i valid checks', async (
+    delivery, targetStateAtRegistration, validChecks, expectedChecks, status,
+  ) => {
+    vi.stubEnv('MYAGENTS_SIDECAR_ID', 'watcher');
+    const scope = 'team:' + 'a'.repeat(64);
+    mocks.metadata.mockImplementation(id => ({
+      id, historyScope: scope, workerOrigin: id === 'target' ? {} : undefined,
+    }));
+    mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ ok: true, result: {
+      watchId: 'watch', targetSessionId: 'target', targetStateAtRegistration, delivery,
+    } })));
+    mocks.management.mockImplementation(async () => ({
+      ok: true, sessionId: 'caller', observerBinding: mocks.management.mock.calls.length <= validChecks ? scope : null,
+    }));
+    mocks.data.mockResolvedValue({ messages: [{ role: 'assistant', content: 'sensitive' }] });
+    const result = await handleAdminSessionWatch('caller', { targetSessionId: 'target' }, scope);
+    expect(result.status).toBe(status);
+    expect(mocks.management).toHaveBeenCalledTimes(expectedChecks);
+    expect(mocks.data).toHaveBeenCalledTimes(validChecks > 0 ? 1 : 0);
+    if (status === 404) expect(result.response).not.toHaveProperty('latestResult');
+    else expect(result.response.latestResult?.text).toBe('sensitive');
+  });
+
+  it('uses a neutral label without opening private turns for a restricted observation', async () => {
+    mocks.metadata.mockImplementation(id => ({id, title:'private-title'}));
+    mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ ok:true, result:{
+      watchId:'watch', targetSessionId:'target', targetStateAtRegistration:'running', delivery:'registered',
+    }})));
+    await handleAdminSessionWatch('caller', {targetSessionId:'target'}, 'team:' + 'a'.repeat(64));
+    expect(mocks.data).not.toHaveBeenCalled();
+    expect(JSON.parse(mocks.fetch.mock.calls[0][1].body).targetLabel).toBe('Session');
+  });
   it('watches an accepted live target whose V2 metadata is unpublished in the caller process', async () => {
     mocks.fetch.mockResolvedValue(new Response(JSON.stringify({ ok: true, result: {
       watchId: 'watch', targetSessionId: 'target', targetStateAtRegistration: 'running', delivery: 'registered',

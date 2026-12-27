@@ -1,5 +1,4 @@
 //! Offline legacy preservation. Complete snapshots are written by the Session engine.
-use crate::utils::file_lock::{with_file_lock, FileLockOptions};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,7 +34,7 @@ pub(crate) fn resolve_peer_file_lock_freeze_outcome(
             Ok(PeerFileLockFreezeDisposition::MissingUnindexedPeerSession)
         }
         FileLockFreezeOutcome::Missing => {
-            Err(format!("session {} not found in sessions.json", session_id))
+            Err(format!("session {} not found in session index", session_id))
         }
     }
 }
@@ -49,65 +48,25 @@ pub(crate) async fn freeze_via_file_lock_status(
     let myagents_dir = dirs::home_dir()
         .ok_or_else(|| "home_dir unavailable".to_string())?
         .join(".myagents");
-    let sessions_path = myagents_dir.join("sessions.json");
-    let lock_path = myagents_dir.join("sessions.lock");
-
-    let session_id_owned = session_id.to_string();
-
-    let result = with_file_lock(
-        &lock_path,
-        FileLockOptions::default(),
-        move || -> Result<FileLockFreezeOutcome, crate::utils::file_lock::FileLockError> {
-            let content = match std::fs::read_to_string(&sessions_path) {
-                Ok(s) => s,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(FileLockFreezeOutcome::Missing);
-                }
-                Err(e) => {
-                    return Err(crate::utils::file_lock::FileLockError::Io(e));
-                }
-            };
-            let sessions: Value = serde_json::from_str(&content).map_err(|e| {
-                crate::utils::file_lock::FileLockError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("parse sessions.json: {}", e),
-                ))
-            })?;
-            let arr = match sessions.as_array() {
-                Some(a) => a,
-                None => {
-                    return Err(crate::utils::file_lock::FileLockError::Io(
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "sessions.json must contain a SessionMetadata array",
-                        ),
-                    ));
-                }
-            };
-            for entry in arr {
-                if entry.get("id").and_then(Value::as_str) == Some(session_id_owned.as_str()) {
-                    return Ok(
-                        if entry
-                            .get("configSnapshotAt")
-                            .and_then(Value::as_str)
-                            .is_some()
-                        {
-                            FileLockFreezeOutcome::Frozen
-                        } else {
-                            FileLockFreezeOutcome::PreservedLegacy
-                        },
-                    );
-                }
-            }
-            Ok(FileLockFreezeOutcome::Missing)
-        },
-    )
-    .await;
-
-    match result {
-        Ok(outcome) => Ok(outcome),
-        Err(e) => Err(e.to_string()),
-    }
+    let id = session_id.to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(row) = crate::session_index::one(&myagents_dir, &id)? else {
+            return Ok(FileLockFreezeOutcome::Missing);
+        };
+        Ok(
+            if row
+                .get("configSnapshotAt")
+                .and_then(Value::as_str)
+                .is_some()
+            {
+                FileLockFreezeOutcome::Frozen
+            } else {
+                FileLockFreezeOutcome::PreservedLegacy
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -154,6 +113,6 @@ mod tests {
             "persisted-session",
         )
         .unwrap_err();
-        assert_eq!(err, "session persisted-session not found in sessions.json");
+        assert_eq!(err, "session persisted-session not found in session index");
     }
 }

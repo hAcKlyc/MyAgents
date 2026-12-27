@@ -30,11 +30,12 @@ channel.enabled
   && 所属 Project 未归档
 ```
 
-- `agent.enabled` 仅控制 Heartbeat、Memory Update 与 Memory Evo 等主动能力，不影响 Channel 开关；关闭主动能力不得隐式停掉渠道。
+- `agent.enabled` 控制个人助理模式。Team AI 按 `Project.purpose` 识别，心跳、记忆更新和长期记忆进化各自读取子开关。两种模式都不影响 Channel 开关；关闭主动能力不得隐式停掉渠道。
 - 工作区归档在持久化归档意图后显式停止全部 Channel 与托管任务；取消归档不修改 `channel.enabled`，由标准自动启动与监控循环恢复符合条件的渠道。
 - 启动、停止、热配置、监控重启、代理重建与删除共用按 `{ agentId, channelId }` 定位的生命周期锁；取锁后必须重读磁盘最新配置，防止凭过期快照并发拉起重复实例。
 - 历史数据兼容迁移在配置锁内幂等执行，迁移标记只记录已提交状态，不得在后续读取时覆盖用户对主动能力或渠道开关的修改。
-- **Agent 模式与主对话绑定**：`Project.purpose === 'team-ai'` 优先进入 Team AI 模式，其余工作区按 `AgentConfig.enabled` 区分 Agent 助理（个人主动）与普通项目工作区模式。Agent 助理模式的 `primarySessionId`、`primarySessionImBindings`、`primaryImAutoBindState` 持久化于 `config.json`，由 Rust 同步至在线 Router 与离线状态。旧主动 Agent 迁移有效的 `lastActivePrivateTarget`；新开启且待首次绑定的 Agent 只自动绑定首个全新私聊，其余由用户手动调整。退出 Agent 助理模式会清空主对话指针并保留绑定配置，原会话仅保留最近活跃的一路普通私聊关联（在线与离线规则一致）。
+- **Agent 模式与主对话绑定**：`Project.purpose === 'team-ai'` 优先进入 Team AI 模式，其余工作区按 `AgentConfig.enabled` 区分 Agent 助理（个人主动）与普通项目工作区模式。Agent 助理模式的 `primarySessionId`、`primarySessionImBindings`、`primaryImAutoBindState` 持久化于 `config.json`，由 Rust 同步至在线 Router 与离线状态。旧主动 Agent 迁移有效的 `lastActivePrivateTarget`；新开启且待首次绑定的 Agent 只自动绑定首个全新私聊，其余由用户手动调整。切到项目工作区时清空指针，保留绑定配置和最近活跃的一路普通私聊关联。进入 Team AI 时停用所有旧绑定，不把原主对话投影到任何私聊。
+- **团队主对话**与个人共用主指针和创建锁。Rust 在发布时把 `teamPrimary` 与 `primarySessionId` 一起提交，旧指针按个人处理。先核对当前用途，跨角色时先清旧指针。团队会话创建时持久化 `team:` 范围，换新后仍与个人历史分开。Team AI 主对话没有渠道绑定、镜像和兄弟会话背景板。联系成员复用指定目标与背景的渠道交接，咨询沿用 `session send`。
 
 ### 2.1 Project 归属冲突与旧 Bot 迁移
 
@@ -116,7 +117,7 @@ channel.enabled
 IM 与桌面共享「Session 拥有自身快照」策略：`configSnapshotAt` 之后，模型、Runtime/source、推理强度、权限、MCP、插件与官方工具均以该 Session 快照为准，恢复、普通消息与 Heartbeat 不再读取最新 Agent 模板覆盖它；`SidecarManager` 拒绝与持久化执行身份冲突的覆盖请求。
 
 - **默认变更与「全部同步」**：修改 Agent 默认配置仅更新未来新建会话的模板，不自动向普通或 Team AI 渠道推送变更。桌面端「全部同步」为显式本地操作：仅按本次变更字段生成目标值，提交前由 Rust 核对当前路由与 Team AI 专属配置（在线渠道走 Router 与 `per-peer fence`，停用渠道在生命周期锁内读 `state.json`）；兼容更新写入 SessionStore 并应用至活跃 `SessionEngine`，不兼容项经用户确认后新建并持久换绑（主对话走主指针入口）。
-- **跨文件锁序**：在线加入主对话、普通路由修改与 SessionStore 持久写统一按 `projects.json.lock → config.json.lock → 渠道 state.json.lock → Session 索引锁` 执行短时 CAS 落盘（Rust Health 写入遵守同序），确保请求超时释放前置锁后仍能拦截过期写入。配置保存与 Runtime 应用结果分开反馈。
+- **跨文件锁序**。在线加入主对话、普通路由修改与 Rust Health 写入按 `projects.json.lock → config.json.lock → 渠道 state.json.lock` 的顺序取得所需锁。涉及会话配置同步时，SessionStore 在这些锁内开启 [SQLite 索引写事务](./session_architecture.md#session-index)，重新核对绑定后提交，拦截过期写入。配置保存与 Runtime 应用结果分开反馈。
 - **旧数据兼容**：已有完整快照原样使用；活跃旧版会话由对应 Sidecar 冻结有效配置；离线数据无法证明完整配置时拒绝恢复并提示 `/new`，绝不拿当前默认模板伪造旧快照。
 
 ### 4.4 私聊模型命令
@@ -160,7 +161,7 @@ IM 与桌面共享「Session 拥有自身快照」策略：`configSnapshotAt` �
 
 `ChannelConfig.messageDeliveryMode` 支持 `auto`（默认）与 `tool_only`，通过配置写入口更新，下一轮生效且不重建 Session。模式在轮次实际开始执行时从 Rust 能力视图读取并冻结（实时追加复用当前轮，排队项在自身轮次开始时冻结），不可凭提示词或全局最近请求推断。
 
-- **规则区分**：自动推送（流式、终态、输入占位、失败提示、桌面镜像、Heartbeat、Goal 待投递）仅在 `auto` 模式发送；显式工具调用与必要控制流（管理命令、权限审批、必答提问）在两种模式下均放行（仍须过权限与目标校验）。`tool_only` 仍正常结束请求流、消费 Heartbeat 待发快照与 Goal outbox，不把执行失败改写为成功。
+- **规则区分**：自动推送（流式、终态、输入占位、失败提示、桌面镜像、Heartbeat、Goal 待投递）仅在 `auto` 模式发送；显式工具调用、用户明确指定的同会话 Task IM 结果回报与必要控制流（管理命令、权限审批、必答提问）在两种模式下均放行（仍须过权限与目标校验）。`tool_only` 仍正常结束请求流、消费 Heartbeat 待发快照与 Goal outbox，不把执行失败改写为成功。
 - **显式发送工具（`myagents im send-message`）**：统一走 Node handler → Rust Management API。Rust 校验调用 Sidecar 代次，按精确在线绑定（离线才读持久绑定）解析默认目标（有歧义即拒绝）；高级 `target` 仅限本 Agent 渠道且已绑定会话不可借 `channelId` 跨连接切换；无绑定会话仅经 `Project.agentId` 找所属 Agent，不凭工作目录反查认领其他 Agent 的 Bot。钉钉显式文本走单次 `send_text_message`（不误用流式开流接口），因无上传能力，`mediaTypes` 为空，混合媒体请求在发送前直接拒绝。附件先过工作区/临时目录规范路径、类型与体积校验；当前会话顺序发送、遇错即停；跨会话先导入目标工作区副本再交给目标 Session，不直接外发。工具能力与 Runtime 生命周期见 [自定义工具指南](sdk_custom_tools_guide.md#统一渠道消息工具)。
 
 ### 5.4 跨会话发送与协议身份归一化
@@ -220,14 +221,15 @@ OpenClaw 第三方渠道运行在独立 Node 进程中，绝不加载进 Rust �
 
 ### 9.1 Heartbeat 路由与执行
 
-- **Agent 助理模式**由 `AgentInstance` 持有单一 Heartbeat 运行器。定时 tick 与 `/api/im/wake` 取得已发布的主对话，经 `SessionEngine` 唤醒，携带预期 Session、Sidecar 代次与手动文本。就绪后由 Rust 复核工作区可见性、角色、开关与代次。无在线 IM 绑定时仍可执行。非静默成功回复按各在线绑定渠道的发送设置分发。主对话换新后已入队轮次继续归属原 Session。隐藏、归档或退出助理模式时停止个人运行器。隐藏的 Project 保留身份占用，恢复可见后按原配置重新协调。单纯的可见性变化在写锁释放后调用 `cmd_reconcile_agent_heartbeat`，只协调心跳运行器，保留已有 IM 绑定。
-- **按私聊选址模式（如 Team AI）**：复用 `lastActivePrivateTarget { channelId, sessionKey }`（仅由真实私聊消息或交接更新，群聊不覆盖）。解析顺序：① 已有精确目标时只校验该目标，失效即跳过不回退；② 缺失时可从在线且明确的旧私聊记录一次性初始化；③ 完全无历史时在在线渠道中选最近活跃私聊；④ `/wake` 须带精确目标，渠道运行器不得再次猜测。
+- **Agent 助理与 Team AI** 均由 `AgentInstance` 持有单一 Heartbeat 运行器。定时 tick 与 `/api/im/wake` 取得已发布的主对话，经 `SessionEngine` 唤醒，携带预期 Session、Sidecar 代次与手动文本。就绪后由 Rust 复核工作区可见性、角色、开关与代次。无在线 IM 绑定时仍可执行。非静默成功回复按各在线绑定渠道的发送设置分发。接纳前重新核对工作区和指针，已接纳轮次继续归属原 Session。隐藏、归档或切到项目工作区时停止运行器。隐藏的 Project 保留身份占用，恢复可见后按原配置重新协调。单纯的可见性变化在写锁释放后调用 `cmd_reconcile_agent_heartbeat`，只协调心跳运行器，保留已有 IM 绑定。
+- **团队心跳**由 `heartbeat.enabled` 独立控制。新建默认开启，首次升级按旧总开关与子开关的交集写入，`teamHeartbeatIndependent` 标记已迁移。进入团队时重新计算切换前的有效值。只允许当前团队主对话的直接轮次手动唤醒。无回退私聊。显式选择最近私聊的 Task 继续使用 `lastActivePrivateTarget`。
 
 ### 9.2 Task 通知
 
-Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持久化待发记录并由 `src-tauri/src/im/task_notification.rs` 经 Inbox / `SessionEngine` 转述（状态机与重试策略见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)）：
+Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持久化待发记录并由 `src-tauri/src/im/task_notification.rs` 按目标选择直接发送或经 Inbox / `SessionEngine` 转述（状态机与重试策略见 [Task 通知策略与投递记录](task_center.md#task-通知策略与投递记录)）：
 
 - **稳定地址解析**：自动回报使用 `ConversationRef { channelId, sessionKey }`。固定渠道的 `recent-private` 仅在该连接内选私聊，Agent 范围允许跨连接并复用 §9.1 的最近私聊规则（均不经 Heartbeat 队列）。首次解析后由 `TaskStore` 锁定聊天地址与连接归属：目标离线时等待，归属变化时失败，不改投其他联系人。
+- **同会话结果**。执行 Session 与目标相同时，渠道在绑定校验后直接发送 Task 结果，不广播给其他绑定，不再发起 Inbox 自我转述。工具发送模式仅放行显式配置的回报。既有显式发送回执按执行轮、准确目标和正文匹配，单独的进度更新不影响结果通知。
 - **交接与版本校验**：交接前在 `ChannelOwner` 的 `per-peer fence` 内准备目标 Session 并复用 Inbox 租约；排队与执行前按同一投递授权核对当前配置、Router 与主对话 `PrimaryPeerSessions`（回调复检期间不重取交接方 `per-peer fence`）。换绑使旧队列项失效并由通知作业重新解析同一聊天；`auto` / `tool_only` 均允许交接输入，仅控制外发方式。
 - **绑定文件版本一致性**：Task 与个人 Heartbeat 的最终 Rust 授权附带本地绑定文件版本，Sidecar 入队前比对版本；DSH 准备完原生输入后按 §4.3 文件锁序核对版本并写恢复日志（Rust 授权调用在文件锁外，Native RPC 在提交后发出）。Task 遇未确认原生回执一律按 `unknown` 结束，即便进程随后停止。
 
@@ -259,7 +261,7 @@ Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持�
 <a id="team-ai-管理投影"></a>
 ## 11. Team AI 会话管理
 
-Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，实验开关只控制侧栏入口，不影响后台执行（界面规范见 [App Shell](../design/app_shell.md#team-ai)）。
+Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，以内置 Timo 新建时直接设置团队用途并显示侧栏入口。同名用户模板不推断用途，之后切换模式以当前 Project 为准。实验开关只控制侧栏入口，不影响后台执行（界面规范见 [App Shell](../design/app_shell.md#team-ai)）。
 
 ### 11.1 聊天身份与历史
 
@@ -269,6 +271,8 @@ Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器�
 - `peer_history` 持久化为 health 快照中的 `peerSessionHistory`，仅作可重建历史索引（未提交候选不入历史，删除 Session 后保留失效引用不重建）。状态观测按进程代次限量读取且优先当前 Session，浏览不启动 Sidecar 或注册 Tab 租约，明确区分「未运行」与「观测失败」；最近活动时间取 Session 元数据 `lastActiveAt`（Router 的 `last_active` 仅用于进程内 Heartbeat 选择）。
 
 ### 11.2 聊天专属配置
+
+聊天历史按来源隔离。同一团队 Bot 从各自的业务对话中积累工作区记忆，回复时核对受众与分享范围。记忆内容不赋予消息发送权或其他聊天的历史读取权。详见[系统记忆维护](./task_center.md#4-managed-task系统记忆维护)。
 
 仅 Team AI 使用 `config.json` 中的 `agents[].channels[].peerProfiles[sessionKey]` 定义该聊天未来新建 Session 的配置（不替代已有 Session 快照，也不修改 Agent 默认值；普通渠道写入受 `channelExecutionConfigChangeError` 保护不可修改该字段）。数据结构定义于 `src/shared/teamAi.ts::TeamPeerProfile`，由 `src/server/utils/peer-profile.ts` 验证与组合（含 Runtime/source、Provider、模型、推理强度与工具，不含权限）。
 
@@ -305,7 +309,7 @@ Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器�
 | `src-tauri/src/im/channel_handoff.rs` | 跨会话发送目标解析、协议身份核对与 Inbox 交接 |
 | `src-tauri/src/im/task_notification.rs` | Task 通知稳定地址解析、绑定版本校验与交接 |
 | `src-tauri/src/im/team_ai.rs`、`team_ai/sync_defaults.rs` | Team AI 会话名单、专属配置读写与默认设置显式同步 |
-| `src-tauri/src/im/primary_session.rs` | Agent 助理主对话发布、绑定配置与路由同步 |
+| `src-tauri/src/im/primary_session.rs` | Agent 助理与 Team AI 主对话发布、角色核对，以及 Agent 助理的私聊绑定与路由同步 |
 | `src-tauri/src/im/model_commands.rs` | 私聊 `/model` 菜单缓存、选择与会话切换 |
 | `src-tauri/src/im/{telegram,feishu,dingtalk}.rs` | 原生平台适配器 |
 | `src-tauri/src/im/bridge.rs` | OpenClaw Plugin Bridge 进程与 HTTP 传输管理 |

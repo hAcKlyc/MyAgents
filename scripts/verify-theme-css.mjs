@@ -1,5 +1,6 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import postcss from 'postcss';
 
 const assetsDirectory = join(process.cwd(), 'dist', 'assets');
 const cssFiles = (await readdir(assetsDirectory))
@@ -58,5 +59,18 @@ if (missing.length > 0) {
 if (css.includes('@theme')) {
   throw new Error('[theme-css] raw @theme directive leaked into the browser bundle');
 }
+
+// Check the emitted cascade after Tailwind, Monaco and minification. These
+// two unscoped selectors caused page-wide invalidation on WebKit focus changes.
+postcss.parse(css).walkRules(/:focus-within/, rule => {
+  for (const selector of rule.selectors) {
+    const group = selector.includes('group-focus-within') && selector.includes('):focus-within *');
+    const locked = selector.includes('.workbench-hover-container:not(:focus-within).locked')
+      && selector.includes('.workbench-hover-pointer');
+    if (group || locked) {
+      throw new Error('[theme-css] unscoped WebKit focus selector reached the bundle: ' + selector);
+    }
+  }
+});
 
 console.log(`[theme-css] verified ${requiredFragments.length} runtime Theme utility mappings`);

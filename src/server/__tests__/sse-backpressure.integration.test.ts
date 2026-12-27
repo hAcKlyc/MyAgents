@@ -73,7 +73,7 @@ describe('SSE backpressure — critical events', () => {
   });
 });
 
-describe('SSE backpressure — coalescible events', () => {
+describe('SSE backpressure — ordered events', () => {
   it('allocates one revision for the independently applied coalesced text chunk', async () => {
     const { client, response } = createSseClient(() => { /* noop */ });
     const reader = response.body!.getReader();
@@ -149,28 +149,25 @@ describe('SSE backpressure — coalescible events', () => {
     expect(revision).toBe(2);
   });
 
-  it('coalescible delta events do not pile up unboundedly under pressure', async () => {
-    // The exact "replace tail" behavior only kicks in once the queue reaches
-    // the COALESCE_HIGH_WATER (256). We send 2000 coalescible chunks without
-    // ever reading the stream; the queue should never exceed MAX_QUEUE_PER_CLIENT
-    // (1000) of un-dropped entries — i.e. drains + coalesce keep it bounded.
-    const { client, response } = createSseClient(() => { /* noop */ });
-    const reader = response.body!.getReader();
-
-    for (let i = 0; i < 2000; i++) {
-      client.send('chat:tool-input-delta', { idx: i, delta: 'x' });
+  it('keeps two readers in order through both pressure thresholds', async () => {
+    const fast = createSseClient(() => {});
+    const slow = createSseClient(() => {});
+    const reading = fast.response.body!.getReader();
+    const expected = [];
+    for (let i = 1; i <= 2000; i++) {
+      const data = { sessionId: 'sid', liveRevision: i, payload: { toolId: i % 3, delta: 'x' } };
+      const name = i % 17 ? 'chat:tool-input-delta' : 'chat:log';
+      slow.client.send(name, data);
+      fast.client.send(name, data);
+      expected.push(data);
+      expect(new TextDecoder().decode((await reading.read()).value)).toContain(JSON.stringify(data));
     }
-    client.close();
-
-    const raw = await drain(reader);
-
-    // We don't assert an exact count (depends on TS controller internals),
-    // but we DO assert: the total delivered is strictly less than 2000
-    // (proving coalesce/drop happened) and at least 1 (proving forward
-    // progress when downstream eventually drained on close).
-    const delivered = countEvent(raw, 'chat:tool-input-delta');
-    expect(delivered).toBeGreaterThan(0);
-    expect(delivered).toBeLessThanOrEqual(2000);
+    expect(getSseMetrics().backlogs.some(queue => queue.count >= 1999 && queue.bytes > 0)).toBe(true);
+    fast.client.close();
+    slow.client.close();
+    const raw = await drain(slow.response.body!.getReader());
+    expect(raw.split('\n').filter(line => line.startsWith('data:'))
+      .map(line => JSON.parse(line.slice(5)))).toEqual(expected);
   });
 });
 
@@ -306,11 +303,11 @@ describe('OpenAI bridge — pull-driven backpressure', () => {
 });
 
 describe('SSE event priority registration', () => {
-  it('classifies streaming deltas as coalescible', () => {
-    expect(SSE_EVENT_PRIORITIES['chat:message-chunk']).toBe('coalescible');
-    expect(SSE_EVENT_PRIORITIES['chat:tool-result-delta']).toBe('coalescible');
-    expect(SSE_EVENT_PRIORITIES['chat:runtime-tool-catalog']).toBe('coalescible');
-    expect(SSE_EVENT_PRIORITIES['chat:mcp-effective-snapshot']).toBe('coalescible');
+  it('classifies streaming deltas as critical', () => {
+    expect(SSE_EVENT_PRIORITIES['chat:message-chunk']).toBe('critical');
+    expect(SSE_EVENT_PRIORITIES['chat:tool-result-delta']).toBe('critical');
+    expect(SSE_EVENT_PRIORITIES['chat:runtime-tool-catalog']).toBe('critical');
+    expect(SSE_EVENT_PRIORITIES['chat:mcp-effective-snapshot']).toBe('critical');
   });
 
   it('classifies error / completion / init events as critical', () => {

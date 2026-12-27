@@ -7,7 +7,6 @@ export { createAsyncLock, withConfigLock, withProjectsLock } from './services/co
 // appConfigService
 export {
     loadAppConfig,
-    saveAppConfig,
     atomicModifyConfig,
     ensureSelfAwarenessWorkspace,
     mergePresetCustomModels,
@@ -56,7 +55,6 @@ export {
 export {
     ensureBundledWorkspace,
     loadProjects,
-    saveProjects,
     addProject,
     updateProject,
     patchProject,

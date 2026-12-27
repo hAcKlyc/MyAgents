@@ -113,6 +113,16 @@ export const TeamIcon = createAppIcon('team', (
     <path d="M14.4 11.65c1.75.45 2.85 2 2.85 4.1" />
   </>
 ));
+// The outer stroke of the @ turns into a speech bubble. Keep mention actions on AtIcon.
+export const TeamAiIcon = createAppIcon('team-ai', (
+  <path d="M12.55 7.85C12.1 7 11.25 6.55 10.15 6.55
+    C8.2 6.55 6.7 8.2 6.7 10.2C6.7 11.85 7.75 13 9.3 13
+    C11 13 12.2 11.6 12.45 9.9L12.85 6.85 12.3 11
+    C12.1 12.35 12.9 13 14 13C15.7 13 17 11.4 17 9.2
+    C17 5.7 14 3 10.25 3C6.2 3 3 6 3 10
+    C3 11.4 3.4 12.65 4.15 13.75L3.45 17 6.8 16
+    C7.85 16.5 9 16.8 10.3 16.8C11.4 16.8 12.45 16.6 13.5 16.1" />
+));
 export const UserPlusIcon = createAppIcon('user-plus', (
   <>
     <circle cx="8.75" cy="7" r="3.25" />

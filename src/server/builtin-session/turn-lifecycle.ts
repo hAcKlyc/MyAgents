@@ -64,11 +64,15 @@ import {
 } from './transcript-persistence';
 import { shouldRecordTerminalActivity } from '../session-core/session-activity-policy';
 import {
+  classifyTurnErrorCategory,
+  type TurnErrorClassificationInput,
+} from '../session-core/turn-analytics';
+import {
   buildImCancelledPayload,
   buildImCompletePayload,
   buildImErrorPayload,
 } from '../utils/im-terminal-payload';
-import { formatTextPreviewForLog } from '../utils/log-summary';
+import { formatAssistantOutputForLog } from '../utils/log-summary';
 
 export type BuiltinTurnTraceSnapshot = {
   turnId: string;
@@ -438,7 +442,44 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     return completionTerminal;
   };
 
-  const failTurn = (error: string, localizedError?: string): SessionCompletionTerminal | null => {
+  const emitBuiltinTurnError = (
+    errorInput: TurnErrorClassificationInput,
+    durationMsOverride?: number,
+    modelOverride?: string | null,
+    providerAnalyticsOverride?: TurnProviderAnalytics,
+  ): void => {
+    const scenario = deps.getCurrentScenario();
+    const turnAnalyticsSource = getCurrentTurnAnalyticsSource() ?? scenario.type;
+    const turnOrigin = getCurrentTurnAnalyticsOrigin()
+      ?? originFromTurnAttribution({
+        source: turnAnalyticsSource,
+        scenarioType: scenario.type,
+        desktopSurface: scenario.type === 'desktop' ? scenario.surface : undefined,
+      });
+    const turnStartTime = getCurrentTurnStartTime();
+    const durationMs = durationMsOverride ?? (turnStartTime ? Date.now() - turnStartTime : 0);
+    const providerAnalytics = providerAnalyticsOverride
+      ?? getCurrentTurnProviderAnalytics()
+      ?? deps.buildTurnProviderAnalytics(deps.getProviderEnv());
+    track('ai_turn_error', {
+      source: turnAnalyticsSource,
+      ...originAnalyticsFields(turnOrigin),
+      session_id: deps.getSessionId() || null,
+      platform: scenario.type === 'im' ? scenario.platform : null,
+      runtime: 'builtin',
+      runtime_source: null,
+      model: modelOverride ?? getCurrentTurnUsage().model ?? deps.getCurrentModel() ?? null,
+      ...providerAnalytics,
+      error_category: classifyTurnErrorCategory(errorInput),
+      duration_ms: durationMs,
+    });
+  };
+
+  const failTurn = (
+    error: string,
+    localizedError?: string,
+    errorMeta?: TurnErrorClassificationInput,
+  ): SessionCompletionTerminal | null => {
     deps.setStreamingMessage(false);
     const terminalOutcome = snapshotCurrentTurnTerminalOutcome('error', {
       error: localizedError ?? error,
@@ -448,7 +489,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     const errorTrace = deps.snapshotTrace();
     deps.emitTrace('final', {
       status: 'error',
-      detail: { source: 'message_error', error },
+      detail: { source: 'message_error' },
     }, errorTrace);
     if (getInFlightQueueId() !== null) {
       if (deps.terminalEventAppliesToCurrentInFlight()) {
@@ -466,6 +507,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
 
     const product = getBuiltinProductContent();
     if (!isExpectedTermination) {
+      emitBuiltinTurnError(errorMeta ?? { rawError: error });
       if (product) product.appendDiagnostic(`Error: ${error}`);
       else appendMessage({
         id: allocateMessageId(),
@@ -474,7 +516,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         timestamp: new Date().toISOString(),
       });
     } else {
-      console.log('[agent] Skipping error persistence for expected termination:', error);
+      console.log('[agent] Skipping error persistence for expected termination');
     }
     stampTurnUsageOnPendingAssistant({ usage: getCurrentTurnUsage(), toolCount: getCurrentTurnToolCount() });
     if (product) {
@@ -493,11 +535,15 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     return completionTerminal;
   };
 
-  const failSdkTurn = (finalError: string, replyMetas = takeCurrentTurnInboxMetas()): SessionCompletionTerminal | null => {
+  const failSdkTurn = (
+    finalError: string,
+    replyMetas = takeCurrentTurnInboxMetas(),
+    errorMeta?: TurnErrorClassificationInput,
+  ): SessionCompletionTerminal | null => {
     const resultTurnId = getCurrentTurnSourceItem()?.id;
     const replyText = getCurrentTurnText();
     const replySessionId = deps.getSessionId();
-    const completionTerminal = failTurn(finalError);
+    const completionTerminal = failTurn(finalError, undefined, errorMeta);
     void import('../inbox/watch-deliver').then(({ deliverSessionWatchEvents }) =>
       deliverSessionWatchEvents(replySessionId, {
         text: replyText, turnId: resultTurnId, terminalStatus: 'error',
@@ -556,7 +602,10 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     resultMessage: BuiltinSdkResultMessage,
     recoverRejectedReloadAnchor?: (rawError: string) => boolean,
   ): Promise<'retrying' | 'terminal'> => {
-    const resultTurnId = getCurrentTurnSourceItem()?.id;
+    const source = getCurrentTurnSourceItem();
+    const resultTurnId = source?.id;
+    // A realtime input can replace the source before the earlier output settles.
+    const taskOrGoal = !!(source?.turnOwner || peekPendingOutputOwner()?.sourceItem?.turnOwner);
     deps.resetInFlightToolCount();
     deps.resetWatchdogFired();
 
@@ -622,7 +671,11 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
         `\n\n原始错误：${terminalTransientProviderError.rawText}`;
       deps.setLastAgentError(finalError);
       deps.broadcast('chat:agent-error', { message: finalError });
-      const completionTerminal = failSdkTurn(finalError, replyMetas);
+      const completionTerminal = failSdkTurn(finalError, replyMetas, {
+        statusCode: 'api_error_status' in resultMessage ? resultMessage.api_error_status ?? null : null,
+        rawError: terminalTransientProviderError.rawText,
+        source: 'transient_provider_text',
+      });
       deps.broadcast(
         'chat:message-error',
         withSessionCompletionTerminal(finalError, completionTerminal),
@@ -701,14 +754,14 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
     if (isTerminalFailure && !isAbortResult && hasProviderErrorDetail) {
       const formatted = nativeResumeError
         ?? formatApiErrorDetail({ status: apiErrorStatus, rawMessage: resultErrorText });
-      console.warn('[agent] SDK terminal error surfaced as agent-error:', formatted, 'raw=', resultErrorText);
+      console.warn('[agent] SDK terminal error surfaced as agent-error', { status: apiErrorStatus });
       deps.setLastAgentError(formatted);
       deps.broadcast('chat:agent-error', { message: formatted });
     }
 
     // 非错误 result 且无流式输出：把 result 文本作为消息回显（原行为不变）。
     if (!isTerminalFailure && hasResultText && !hasCurrentTurnOutput() && !getCurrentTurnToolCount() && !isAbortResult) {
-      console.warn('[agent] SDK non-error result with no streamed output, showing as message:', resultText);
+      console.warn('[agent] SDK result with no streamed output, showing as message');
       deps.emitFirstDeltaTrace(resultText);
       if (deps.appendTextChunk(resultText)) {
         deps.broadcast('chat:message-chunk', resultText);
@@ -742,7 +795,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
 
     const lastAssistantMessageError = getLastAssistantMessageError();
     if (recoveredAssistantMessageError && lastAssistantMessageError) {
-      console.log('[agent] SDK assistant message error recovered by successful result:', lastAssistantMessageError);
+      console.log('[agent] SDK assistant message error recovered by successful result');
     }
     const terminalError = isTerminalFailure
       ? (nativeResumeError || resultErrorText || resultText || `turn ended with terminal reason ${resultMessage.terminal_reason ?? 'unknown'}`)
@@ -772,9 +825,12 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
 
     if (emptySuccessfulResult && !successfulCompactControlTurn) {
       const emptyResultError = 'AI 未返回任何内容，但 SDK 将本轮标记为完成。请在当前会话重试；如果使用第三方兼容供应商，建议切换模型、减少上下文或压缩后重试。';
-      console.warn(`[agent][empty_result] model=${finalTurnUsage.model ?? 'unknown'} terminal_reason=${resultMessage.terminal_reason ?? 'none'} input=${finalTurnUsage.inputTokens} output=${finalTurnUsage.outputTokens} duration_ms=${durationMs} provisional_error=${lastAssistantMessageError ?? 'none'}`);
+      console.warn(`[agent][empty_result] model=${finalTurnUsage.model ?? 'unknown'} terminal_reason=${resultMessage.terminal_reason ?? 'none'} input=${finalTurnUsage.inputTokens} output=${finalTurnUsage.outputTokens} duration_ms=${durationMs} provisional_error=${!!lastAssistantMessageError}`);
       deps.setLastAgentError(emptyResultError);
-      const completionTerminal = failTurn(emptyResultError);
+      const completionTerminal = failTurn(emptyResultError, undefined, {
+        source: 'empty_result',
+        rawError: lastAssistantMessageError,
+      });
       deps.broadcast(
         'chat:message-error',
         withSessionCompletionTerminal(emptyResultError, completionTerminal),
@@ -836,6 +892,16 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
           tool_count: finalTurnToolCount,
           duration_ms: durationMs,
         });
+      } else if (isTerminalFailure && !isAbortResult) {
+        emitBuiltinTurnError(
+          {
+            statusCode: apiErrorStatus,
+            rawError: resultErrorText || terminalError,
+          },
+          durationMs,
+          finalTurnUsage.model ?? deps.getCurrentModel() ?? null,
+          providerAnalytics,
+        );
       }
 
       // Snapshot before completeTurn schedules persistence. The caller clears
@@ -874,7 +940,7 @@ export function createBuiltinTurnLifecycle(deps: BuiltinTurnLifecycleDeps): Buil
             if (composedAssistantText.trim()) {
               console.log(
                 `[assistant-output] runtime=builtin status=${completionTerminal?.status ?? completionStatus} `
-                  + formatTextPreviewForLog(composedAssistantText),
+                  + formatAssistantOutputForLog(composedAssistantText, taskOrGoal),
               );
             }
             deps.broadcast(

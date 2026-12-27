@@ -33,7 +33,7 @@ describe('V2 transcript display transport', () => {
     const blocks: TranscriptBlock[] = Array.from({ length: 1800 }, (_, index) => ({
       id: `block-${index}`, type: 'tool_use', tool: { id: `tool-${index}`, name: 'Read', result: 'x'.repeat(2048) },
     }));
-    const projected = shrinkReplayContentForClient(blocks) as TranscriptObject[];
+    const projected = shrinkReplayContentForClient(blocks, 'assistant') as TranscriptObject[];
     expect(Array.isArray(projected)).toBe(true);
     expect(Buffer.byteLength(JSON.stringify(projected))).toBeLessThanOrEqual(CLIENT_HISTORY_AUXILIARY_MAX_BYTES);
     const tools = projected.filter(block => block.type === 'tool_use');

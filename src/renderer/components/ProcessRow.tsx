@@ -263,7 +263,10 @@ const ProcessRow = memo(function ProcessRow({
         try {
             track('thinking_export', {});
             const fileName = `${localDateStr()}_${t('shell.toolChrome.thinking.exportFilename')}.md`;
-            toast?.success(await downloadMarkdown(fileName, buildThinkingMarkdown(block.thinking)));
+            const saved = await downloadMarkdown(fileName, buildThinkingMarkdown(block.thinking));
+            toast?.success(saved);
+        } catch {
+            toast?.error(t('app:sessionExport.failed'));
         } finally {
             exportingRef.current = false;
         }

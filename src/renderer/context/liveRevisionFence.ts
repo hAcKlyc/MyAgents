@@ -36,7 +36,7 @@ export function beginLiveRevisionRestore(
     restoreToken: previous.restoreToken + 1,
     restoring: true,
     lastAppliedRevision: null,
-    buffered,
+    buffered: buffered.slice(),
   };
 }
 
@@ -75,10 +75,9 @@ export function ingestLiveRevisionEvent(
     };
   }
   if (fence.restoring) {
-    return {
-      fence: { ...fence, buffered: [...fence.buffered, event] },
-      action: 'buffer',
-    };
+    // Owned by this restore token, never shared with another attempt or UI.
+    fence.buffered.push(event);
+    return { fence, action: 'buffer' };
   }
   if (fence.lastAppliedRevision === null) {
     return {

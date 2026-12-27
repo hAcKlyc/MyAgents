@@ -38,10 +38,11 @@ test('refuses a missing or mismatched latest version, duplicate, reversed order 
   assert.throws(() => releaseChangelog(latest + '\n\n### Changed', '0.6.10'), /sections/);
 });
 
-test('every published section in the repository is represented exactly once', () => {
+test('the bundled history starts at the app version and includes every published section exactly once', () => {
+  const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
   const md = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8');
   const versions = [...md.matchAll(/^## \[([\d.]+)\] - /gm)].map(match => match[1]);
-  const { catalog } = releaseChangelog(md, versions[0]);
+  const { catalog } = releaseChangelog(md, version);
   assert.deepEqual(catalog.releases.map(r => r.version), versions);
   assert.ok(catalog.releases.every(r => r.bodyMarkdown && !r.bodyMarkdown.endsWith('---')));
 });

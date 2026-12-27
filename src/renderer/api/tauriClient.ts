@@ -1328,6 +1328,15 @@ export async function releaseTabSession(
     return await invoke<boolean>('cmd_release_tab_session', { sessionId, tabId, ...options });
 }
 
+export interface SidebarSessionActivity {
+    sessionId: string;
+    activity: 'running' | 'waiting_user_action' | 'stopping';
+}
+
+export async function getSidebarSessionActivity(): Promise<SidebarSessionActivity[]> {
+    return isTauri() ? invoke<SidebarSessionActivity[]>('cmd_sidebar_session_activity') : [];
+}
+
 export interface UserSchedulerLifecycleSnapshot {
     runningTaskCount: number;
     /** Exact non-Tab owner projection used by the Rust deletion boundary. */
@@ -1349,21 +1358,10 @@ export async function getUserSchedulerLifecycleSnapshot(): Promise<UserScheduler
     }
 }
 
-/**
- * Lazy validation for tab restore (Issue #232 / PRD 0.2.25). Returns true iff
- * the session still exists in sessions.json AND its workspace dir still exists
- * on disk. Read-only; does not require the global sidecar. Returns false on any
- * error so a stale restored tab is dropped rather than resurrected as empty.
- * In the browser dev harness (non-Tauri) there's no on-disk index, so we
- * optimistically allow the restore to proceed.
- */
-export async function canRestoreSession(sessionId: string, agentDir: string): Promise<boolean> {
-    if (!isTauri()) return true;
-    try {
-        return await invoke<boolean>('cmd_can_restore_session', { sessionId, agentDir });
-    } catch {
-        return false;
-    }
+// A failed read leaves the layout retryable. False means a verified mismatch.
+export async function canRestoreSessions(targets: [string, string][]): Promise<boolean[]> {
+    if (!isTauri()) return targets.map(() => true);
+    return invoke<boolean[]>('cmd_can_restore_sessions', { targets });
 }
 
 // ============= Background Session Completion API =============
@@ -1381,7 +1379,8 @@ export interface BackgroundCompletionResult {
  *
  * @param sessionId - Session identifier
  * @returns { started: true } if AI is running and background completion started,
- *          { started: false } if AI is authoritatively idle
+ *          { started: false } if idle or unavailable. For a reversible close
+ *          or deletion use startBackgroundCompletionStrict instead.
  */
 export async function startBackgroundCompletion(
     sessionId: string
@@ -1391,9 +1390,7 @@ export async function startBackgroundCompletion(
     }
 
     try {
-        const result = await invoke<BackgroundCompletionResult>('cmd_start_background_completion', {
-            sessionId,
-        });
+        const result = await startBackgroundCompletionStrict(sessionId);
         console.debug(`[tauriClient] startBackgroundCompletion: session=${sessionId}, started=${result.started}`);
         return result;
     } catch (error) {
@@ -1403,15 +1400,14 @@ export async function startBackgroundCompletion(
 }
 
 /**
- * Destructive handoff variant. Unlike the convenience wrapper above, this
- * preserves transport and activity-check failures so deletion can keep the
- * mounted Tab instead of mistaking uncertainty for idle.
+ * Preserve transport and activity-check failures so close and deletion
+ * can keep the mounted Tab instead of mistaking uncertainty for idle.
  */
-export async function startBackgroundCompletionForDeletion(
+export async function startBackgroundCompletionStrict(
     sessionId: string
 ): Promise<BackgroundCompletionResult> {
     if (!isTauri()) {
-        throw new Error('Session deletion activity authority is unavailable outside Tauri');
+        throw new Error('Session activity authority is unavailable outside Tauri');
     }
     return await invoke<BackgroundCompletionResult>('cmd_start_background_completion', {
         sessionId,

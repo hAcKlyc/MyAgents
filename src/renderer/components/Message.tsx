@@ -182,7 +182,10 @@ function AssistantActions({ message, onRetry, onFork, citationSources }: {
     try {
       track('message_export', {});
       const fileName = t('message.replyFileName', { date: localDateStr() });
-      toast?.success(await downloadMarkdown(fileName, buildReplyMarkdown(presentedText())));
+      const saved = await downloadMarkdown(fileName, buildReplyMarkdown(presentedText()));
+      toast?.success(saved);
+    } catch {
+      toast?.error(t('sessionExport.failed'));
     } finally {
       exportingRef.current = false;
     }

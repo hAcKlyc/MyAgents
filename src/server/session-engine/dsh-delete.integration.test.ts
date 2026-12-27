@@ -1,3 +1,5 @@
+import { insertLegacyRow } from '../__tests__/fixtures/session-store';
+import { createTestIndex } from '../../test/session-index-fixture.mjs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +18,7 @@ let types: typeof import('../types/session');
 const originalHome = process.env.HOME;
 beforeAll(async () => {
   home = await mkdtemp(join(tmpdir(), 'dsh-storage-delete-'));
+  createTestIndex(home);
   process.env.HOME = home;
   vi.resetModules();
   store = await import('../SessionStore');
@@ -31,7 +34,7 @@ describe('DSH deletion after Rust owner retirement', () => {
   it.each(['prepare', 'commit', 'purge', 'physical-purge'])('retains the Product journal across %s failure and retries without resume', async failure => {
     const id = `delete-${failure}`;
     const pending = { schemaVersion: 1 as const, clientOperationId: 'old-operation', clientUserMessageId: 'old-user', sourceRuntimeSessionId: `native-${id}`, productImageSha256: [], productInputFingerprint: 'a'.repeat(64) };
-    await store.saveSessionMetadata({
+    await insertLegacyRow({
       ...types.createSessionMetadata(home, { id, runtimeBinding: createDshBinding('darwin-arm64'), runtimeSessionId: `native-${id}` }),
       transcriptFormat: undefined,
       pendingDshRootOperation: pending,

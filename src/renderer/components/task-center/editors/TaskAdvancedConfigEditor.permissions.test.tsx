@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { i18n } from '@/i18n';
 import { TaskAdvancedConfigEditor } from './TaskAdvancedConfigEditor';
 
-const config = { agents: [] };
+const config = { agents: [], mcpEnabledServers: ['myagents-browser'], mcpServers: [{ id: 'playwright-custom', name: 'Custom MCP', type: 'stdio' }] };
 const empty: never[] = [];
 const deepseek = {
   id: 'deepseek', name: 'DeepSeek', type: 'api', config: { baseUrl: 'http://localhost' },
@@ -26,6 +26,26 @@ describe('Task Codex permissions', () => {
       setPermissionMode={setPermissionMode} setMcpEnabledServers={vi.fn()} />);
     return setPermissionMode;
   }
+
+  it('shows browser availability, preserves custom servers and lets the user correct a saved conflict', async () => {
+    const setMcp = vi.fn();
+    const editor = (selected: string[]) => <TaskAdvancedConfigEditor runtime="builtin" mcpEnabledServers={selected}
+      setRuntime={vi.fn()} setProviderId={vi.fn()} setModel={vi.fn()} setRuntimeConfig={vi.fn()}
+      setPermissionMode={vi.fn()} setMcpEnabledServers={setMcp} />;
+    const { rerender } = render(editor(['myagents-browser', 'playwright', 'playwright-custom']));
+    const trigger = screen.getByRole('button', { name: new RegExp(i18n.t('task:advanced.mcpTools')) });
+    expect(screen.getByText(/同时选中了两个浏览器/)).toBeInTheDocument();
+    fireEvent.click(trigger);
+    const standard = await screen.findByRole('checkbox', { name: /全局未开启/ });
+    expect(standard).toBeChecked();
+    expect(setMcp).not.toHaveBeenCalled();
+    fireEvent.click(standard);
+    expect(setMcp).toHaveBeenCalledExactlyOnceWith(['myagents-browser', 'playwright-custom']);
+    rerender(editor([]));
+    expect(screen.getByRole('checkbox', { name: /全局未开启/ })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /检查安装/ })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: 'Custom MCP' })).toBeEnabled();
+  });
 
   function openPermissions() {
     const trigger = screen.getByRole('button', { name: i18n.t('task:advanced.permissionLabel') });

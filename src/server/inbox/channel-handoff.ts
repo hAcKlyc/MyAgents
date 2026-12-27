@@ -3,6 +3,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { channelHandoffSchema, type ChannelHandoff } from '../../shared/channelHandoff';
 import type { ImagePayload } from '../runtimes/types';
 import type { DispatchGuard } from '../session-core/turn-queue';
+import { bindingCommitEvidence } from '../utils/binding-commit';
 import { readChannelScope } from '../tools/channel-messaging';
 
 /** This is typed host ingress, never a route inferred from rendered prompt text. */
@@ -12,7 +13,7 @@ export function channelHandoffGuard(
   currentSessionId: () => string | undefined,
   readScope = readChannelScope,
 ): DispatchGuard {
-  return async () => {
+  const guard: DispatchGuard = async () => {
     const changed = (field: string, expected: unknown, actual: unknown) => ({
       accepted: false as const,
       code: 'CHANNEL_HANDOFF_TARGET_CHANGED',
@@ -22,7 +23,9 @@ export function channelHandoffGuard(
     if (sessionId !== targetSessionId) return changed('sessionId', targetSessionId, sessionId);
     let scope: Awaited<ReturnType<typeof readScope>>;
     try {
-      scope = await readScope();
+      scope = handoff.teamPrimarySource
+        ? await readScope({ teamPrimarySource: handoff.teamPrimarySource })
+        : await readScope();
     } catch {
       return { accepted: false, code: 'CHANNEL_HANDOFF_SCOPE_UNAVAILABLE', error: 'Could not read the target Channel binding. Nothing was forwarded.' };
     }
@@ -38,8 +41,13 @@ export function channelHandoffGuard(
     ] as const) {
       if (expected !== actual) return changed(field, expected, actual);
     }
-    return { accepted: true };
+    return handoff.teamPrimarySource
+      ? bindingCommitEvidence(scope.bindingEvidence, () => changed('teamPrimarySource', handoff.teamPrimarySource, null),
+          () => currentSessionId() === targetSessionId)
+      : { accepted: true };
   };
+  if (handoff.teamPrimarySource) guard.recheckBeforeAdmission = guard;
+  return guard;
 }
 
 /** Files are imported by Rust's workspace owner before admission. Read only

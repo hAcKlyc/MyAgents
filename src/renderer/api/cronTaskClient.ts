@@ -2,6 +2,8 @@
 // Rust writes TaskStore and arms TaskSchedulerController.
 
 import { isTauriEnvironment } from '@/utils/browserMock';
+import type { ImageAttachment } from '@/components/chat-input/types';
+import { USER_IMAGE_ATTACHMENT_MAX_BYTES } from '../../shared/fileTypes';
 import type { CronTask, CronTaskConfig, CronRunRecord, CronSchedule, CronEndConditions, CronDelivery } from '@/types/cronTask';
 
 // Cached invoke function to avoid repeated dynamic imports
@@ -22,16 +24,13 @@ async function getInvoke(): Promise<typeof import('@tauri-apps/api/core').invoke
  * Helper to invoke a Tauri command with environment check
  * Throws error if not in Tauri environment
  */
-async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+async function invokeCommand<T>(cmd: string, args?: Record<string, unknown>, canSubmit?: () => boolean): Promise<T> {
   if (!isTauriEnvironment()) {
     throw new Error('Cron tasks are only available in Tauri environment');
   }
-  console.log('[cronTaskClient] invokeCommand:', cmd, args);
   const invoke = await getInvoke();
-  console.log('[cronTaskClient] invoke function obtained, calling...');
-  const result = await invoke<T>(cmd, args);
-  console.log('[cronTaskClient] invoke completed:', cmd);
-  return result;
+  if (canSubmit && !canSubmit()) throw new DOMException('Task creation canceled', 'AbortError');
+  return invoke<T>(cmd, args);
 }
 
 /**
@@ -56,9 +55,93 @@ async function invokeCommandWithFallback<T>(
 export const createCronTask = (config: CronTaskConfig): Promise<CronTask> =>
   invokeCommand('cmd_create_cron_task', { config });
 
-/** The returned Task is authoritative even when startup reports an error. */
-export const createAndStartCronTask = (config: CronTaskConfig): Promise<{ task: CronTask; error?: string | null }> =>
-  invokeCommand('cmd_create_and_start_cron_task', { config });
+type StartReceipt = { task: CronTask; error?: string | null };
+
+export type ReadCronDraft = () => 'active' | 'canceled' | 'detached';
+
+/** The same receipt policy applies to standalone and current-session Tasks. */
+export async function createAndStartCronTask(
+  { images, readDraft, onCancelFailure, ...config }: CronTaskConfig & {
+    images?: ImageAttachment[];
+    readDraft?: ReadCronDraft;
+    onCancelFailure?: (taskId: string) => void;
+  },
+): Promise<StartReceipt> {
+  const receipt = await submitTask(config, images, () => !readDraft || readDraft() === 'active');
+  const state = readDraft?.();
+  if (!state || state === 'active') return receipt;
+  // Leaving the page does not cancel an accepted Task. Only an explicit
+  // withdrawal or replacement may stop it, and neither may delete the row.
+  if (state === 'canceled' && receipt.task.status === 'running') {
+    try {
+      await stopCronTask(receipt.task.id);
+    } catch {
+      onCancelFailure?.(receipt.task.id);
+    }
+  }
+  throw new DOMException('Task draft is no longer current', 'AbortError');
+}
+
+async function submitTask(
+  config: CronTaskConfig,
+  images: ImageAttachment[] | undefined,
+  canSubmit: () => boolean,
+): Promise<StartReceipt> {
+  const command = 'cmd_create_and_start_cron_task';
+  if (!images?.length) return invokeCommand(command, { config }, canSubmit);
+
+  // Native drops already live in the user attachment store. For clipboard
+  // images use the FS plugin's binary writer, never a base64 command payload.
+  const imageRefs: string[] = [];
+  const imageRequestId = crypto.randomUUID();
+  const draft = 'task-draft-' + imageRequestId;
+  let folder: string | undefined;
+  const { mkdir, writeFile, remove } = await import('@tauri-apps/plugin-fs');
+  try {
+    for (const image of images) {
+      if (image.source === 'attachment_ref' && image.relativePath) {
+        imageRefs.push(image.relativePath);
+        continue;
+      }
+      const bytes = image.file.size
+        ? new Uint8Array(await image.file.arrayBuffer())
+        : Uint8Array.from(atob(image.preview.split(',')[1] ?? ''), ch => ch.charCodeAt(0));
+      if (!bytes.length || bytes.length > USER_IMAGE_ATTACHMENT_MAX_BYTES) {
+        throw new Error('Invalid task image');
+      }
+      const { join } = await import('@tauri-apps/api/path');
+      if (!folder) {
+        const { getConfigDir } = await import('@/config/services/configStore');
+        const attachments = await join(await getConfigDir(), 'attachments');
+        await mkdir(attachments, { recursive: true });
+        const dir = await join(attachments, draft);
+        await mkdir(dir);
+        folder = dir;
+      }
+      const name = String(imageRefs.length + 1);
+      await writeFile(await join(folder, name), bytes, { createNew: true });
+      imageRefs.push(draft + '/' + name);
+    }
+    try {
+      return await invokeCommand<StartReceipt>(command, { config, imageRefs, imageRequestId }, canSubmit);
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      // Check the original submission, never match by prompt or create it again.
+      const [task] = await invokeCommand<CronTask[]>('cmd_get_cron_tasks', { imageRequestId }).catch(async () => {
+        const { i18n } = await import('@/i18n');
+        throw new Error(i18n.t('chat:input.scheduledCreationUnknown'));
+      });
+      if (!task) throw error;
+      if (task.status !== 'stopped') return { task };
+      const { i18n } = await import('@/i18n');
+      return { task, error: i18n.t('chat:input.scheduledCheckStatus') };
+    }
+  } finally {
+    // Exclusive directory ownership covers partial writes too. Cleanup must
+    // not delay delivery of a running Task's receipt and scheduler events.
+    if (folder) void remove(folder, { recursive: true }).catch(() => undefined);
+  }
+}
 
 /** Start a cron task */
 export const startCronTask = (taskId: string): Promise<CronTask> =>

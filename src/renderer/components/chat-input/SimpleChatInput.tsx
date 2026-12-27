@@ -55,7 +55,12 @@ import CronTaskStatusBar from '../cron/CronTaskStatusBar';
 import GoalStatusBar from '../goal/GoalStatusBar';
 import { useUndoStack } from '@/hooks/useUndoStack';
 import { mcpServerState, type McpEffectiveServerState } from '../../../shared/mcpEffectiveState';
-import { hasUserEditableMcpSettings } from '../../../shared/browserTools';
+import {
+  browserPresetUnavailableReason,
+  browserSelectionIssue,
+  hasUserEditableMcpSettings,
+  isReservedBuiltinBrowserMcpId,
+} from '../../../shared/browserTools';
 import { CUSTOM_EVENTS } from '../../../shared/constants';
 import { IMAGE_UNDERSTANDING_TOOL_ID } from '../../../shared/official-tools';
 import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS, REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
@@ -164,6 +169,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   inputRef,
   workspaceMcpEnabled = [],
   globalMcpEnabled = [],
+  managedBrowserReady = false,
   officialTools = [],
   workspaceOfficialToolEnabled = [],
   globalOfficialToolEnabled = [],
@@ -225,12 +231,15 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   onCancelQueued,
   onForceExecuteQueued,
   agentStatusSlot,
+  browserControlsSlot,
   onOverlayHeightChange,
   workspacePath = null,
   sessionId = null,
   historyQuoteMode,
 }, ref) {
   const { t } = useTranslation('chat');
+  const { t: tSettings } = useTranslation('settings');
+  const interruptibleStatus = systemStatus === 'compacting:interruptible' || systemStatus?.startsWith('api_retry:');
   const isLauncherMode = mode === 'launcher';
   // Launcher-vs-Chat minimum row count, referenced by both the auto-resize
   // effect and the textarea `rows` / min/max style props. Keep as a single
@@ -243,7 +252,16 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     runtime === 'antigravity' || (runtime === 'codex' && mcpEffectiveSnapshot?.runtimeSource !== 'managed-provider')
   );
   const usesProductMcp = !isExternalRuntime || usesCliSessionSettings;
+  const usesNativeMcpOnly = isExternalRuntime && runtime === 'claude-code';
   const antigravityMcpReadOnly = runtime === 'antigravity' && !isLauncherMode;
+  const browserIssue = browserSelectionIssue(workspaceMcpEnabled, globalMcpEnabled, managedBrowserReady, usesProductMcp);
+  const browserDisabling = mcpEffectiveSnapshot?.servers.some(server =>
+    isReservedBuiltinBrowserMcpId(server.id) && server.errorCode === 'MCP_DISABLE_PENDING');
+  const browserPaused = !!browserIssue || !!browserDisabling;
+  const productMcpServers = useMemo(() => usesProductMcp ? mcpServers.filter(server =>
+    globalMcpEnabled.includes(server.id)
+    || (isReservedBuiltinBrowserMcpId(server.id) && workspaceMcpEnabled.includes(server.id)),
+  ) : [], [globalMcpEnabled, mcpServers, usesProductMcp, workspaceMcpEnabled]);
   const managedDefaultModel = usesManagedCodex ? runtimeModels?.find(model => model.isDefault) : undefined;
   const overlayRootRef = useRef<HTMLDivElement>(null);
   const attachmentSessionId = sessionId;
@@ -421,6 +439,14 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     onModelMenuOpenChange?.(modelMenuOpen);
   }, [modelMenuOpen, onModelMenuOpenChange]);
   const toolMenuOpen = showToolMenu && !configControlsLocked;
+  const toggleToolMenu = (event: React.MouseEvent<HTMLButtonElement>) => {
+    event.stopPropagation();
+    if (showConfigLockedReason()) return;
+    setShowToolMenu(!toolMenuOpen);
+    setShowModeMenu(false);
+    setShowModelMenu(false);
+    setShowPlusMenu(false);
+  };
   const visibleOfficialTools = useMemo(
     () => officialTools.filter(
       tool =>
@@ -436,38 +462,40 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     if (imageUnderstandingReady) return;
     toastRef.current.warning(t('input.attachments.imageUnderstandingNotReady'));
   }, [imageUnderstandingReady, t]);
-  const runtimeMcpServers = useMemo(() => {
-    const configuredServers = new Map(mcpServers.map(server => [server.id, server]));
-    const ids = [...new Set(runtimeMcpTools.map(runtimeMcpServerId).filter((id): id is string => id !== null))];
-    return ids.map(id => configuredServers.get(id) ?? { id, name: id });
-  }, [mcpServers, runtimeMcpTools]);
+  const runtimeMcpServerIds = useMemo(
+    () => [...new Set(runtimeMcpTools.map(runtimeMcpServerId).filter((id): id is string => id !== null))],
+    [runtimeMcpTools],
+  );
   const externalMcpServers = useMemo(() => {
-    if (!isExternalRuntime || !mcpEffectiveSnapshot) return runtimeMcpServers;
+    // Claude Code owns its entire MCP catalog. Even an exact name match cannot identify a product preset.
+    if (usesNativeMcpOnly) return [];
     const configuredServers = new Map(mcpServers.map(server => [server.id, server]));
-    return mcpEffectiveSnapshot.servers
-      .filter(server => server.desired)
-      .map(server => configuredServers.get(server.id) ?? { id: server.id, name: server.id });
-  }, [isExternalRuntime, mcpEffectiveSnapshot, mcpServers, runtimeMcpServers]);
+    const ids = isExternalRuntime && mcpEffectiveSnapshot
+      ? mcpEffectiveSnapshot.servers.filter(server => server.desired).map(server => server.id)
+      : runtimeMcpServerIds;
+    return ids.map(id => configuredServers.get(id) ?? { id, name: id });
+  }, [isExternalRuntime, mcpEffectiveSnapshot, mcpServers, runtimeMcpServerIds, usesNativeMcpOnly]);
   const cliNativeMcpServers = useMemo(() => {
+    if (usesNativeMcpOnly) return runtimeMcpServerIds;
     if (!usesCliSessionSettings) return [];
     const names = new Set(mcpEffectiveSnapshot?.nativeServerNames);
-    for (const server of runtimeMcpServers) {
-      const selected = mcpEffectiveSnapshot?.servers.find(item => (item.nativeName ?? item.id) === server.id);
-      if (!selected?.desired || selected.errorCode === 'MCP_NATIVE_NAME_CONFLICT') names.add(server.id);
+    for (const id of runtimeMcpServerIds) {
+      const selected = mcpEffectiveSnapshot?.servers.find(item => (item.nativeName ?? item.id) === id);
+      if (!selected?.desired || selected.errorCode === 'MCP_NATIVE_NAME_CONFLICT') names.add(id);
     }
     return [...names].sort();
-  }, [usesCliSessionSettings, runtimeMcpServers, mcpEffectiveSnapshot]);
+  }, [usesCliSessionSettings, runtimeMcpServerIds, mcpEffectiveSnapshot, usesNativeMcpOnly]);
   const enabledToolEntryCount = useMemo(() => {
     const enabledMcpEntryCount = !usesProductMcp
       ? externalMcpServers.length
-      : new Set(mcpServers
-        .filter(server => globalMcpEnabled.includes(server.id) && workspaceMcpEnabled.includes(server.id))
+      : new Set(productMcpServers
+        .filter(server => workspaceMcpEnabled.includes(server.id) && !(browserPaused && isReservedBuiltinBrowserMcpId(server.id)))
         .map(server => server.id)).size;
     const enabledOfficialEntryCount = visibleOfficialTools.filter(
       tool => workspaceOfficialToolEnabled.includes(tool.id),
     ).length;
     return enabledMcpEntryCount + enabledOfficialEntryCount + cliNativeMcpServers.length;
-  }, [cliNativeMcpServers.length, externalMcpServers.length, globalMcpEnabled, usesProductMcp, mcpServers, visibleOfficialTools, workspaceMcpEnabled, workspaceOfficialToolEnabled]);
+  }, [browserPaused, cliNativeMcpServers.length, externalMcpServers.length, usesProductMcp, productMcpServers, visibleOfficialTools, workspaceMcpEnabled, workspaceOfficialToolEnabled]);
 
   // #324 — 推理强度 submenu (fixed bottom row of the model menu). Opens on
   // hover/click of the row; share the 120ms close delay with the portaled
@@ -802,9 +830,24 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   // the Launcher's read-only inventory); no per-invocation file copy is needed.
   const handleSkillSelect = useCallback((_cmd: SlashCommand) => {}, []);
 
+  const visibleGoal = !isLauncherMode ? sessionGoal : null;
+  const goalDraftFromCronConfig = cronModeEnabled
+    && !cronTask
+    && cronConfig?.taskKind === 'goal';
+  const showDraftGoalBar = (goalDraftActive || goalDraftFromCronConfig) && !visibleGoal;
+  const showDraftCronBar = cronModeEnabled
+    && !cronTask
+    && cronConfig?.taskKind === 'cron'
+    && !visibleGoal
+    && !showDraftGoalBar;
+
+  const fallbackImagesToFiles = !showDraftCronBar && !isExternalRuntime
+    && !modelSupportsModality(provider, currentModelId, 'image');
+
   const {
     images,
     setImages,
+    hasPendingImports,
     invalidateImports,
     removeImage,
     processDroppedFiles,
@@ -815,9 +858,8 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
   } = useAttachmentHandling({
     fileService,
     workspacePath,
-    provider,
-    currentModelId,
-    isExternalRuntime,
+    scheduled: showDraftCronBar,
+    fallbackImagesToFiles,
     attachmentSessionId,
     inputValueRef,
     textareaRef,
@@ -942,6 +984,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     },
     getQueryContext: () => ({ ...(sessionQuotes.length?{sessionQuotes}:{}), agentMentions: activeAgentSnapshots(inputValueRef.current, agentMentions), primaryContext, requiredSystemSkill }),
     getImages: () => [...images],
+    hasPendingImports,
     clearWorkspaceBoundDraft: () => {
       draftGeneration.current++;
       invalidateImports();
@@ -966,7 +1009,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
       return { strippedReferences: strippedCount + sessionQuotes.length, clearedImages };
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
-  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, invalidateImports, clearUploadUndo, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
+  }), [processDroppedFiles, processDroppedFilePaths, insertReferences, appendReferenceToken, insertSlashCommand, setValue, images, setImages, hasPendingImports, invalidateImports, clearUploadUndo, sessionQuotes, agentMentions, primaryContext, requiredSystemSkill]);
 
   // Handle text input change (detect @ and / and backspace)
   const handleInputChange = useCallback((e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -1081,7 +1124,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     const text = inputValue.trim();
     if (!text && images.length === 0 && !sessionQuotes.length) return;
     if(sessionQuotes.length&&!historyQuoteMode){toastRef.current.warning(tHistory('historyOverlay.invalidQuote'));return;}
-    if (images.length > 0 && runtimeSupportsImageInput === false) {
+    if (showDraftCronBar && hasPendingImports()) {
+      toastRef.current.warning(t('input.scheduledImportPending'));
+      return;
+    }
+    if (!showDraftCronBar && images.length > 0 && runtimeSupportsImageInput === false) {
       toastRef.current.warning(t('input.runtimeImageUnsupported'));
       return;
     }
@@ -1122,11 +1169,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     // The user may switch to a text-only model after attaching an image.
     // Sidecar owns conversion; this surface only reports when the effective
     // image-understanding fallback is unavailable.
-    if (
-      images.length > 0 &&
-      !isExternalRuntime &&
-      !modelSupportsModality(provider, currentModelId, 'image')
-    ) {
+    if (images.length > 0 && fallbackImagesToFiles) {
       notifyUnsupportedImageFallback();
     }
 
@@ -1173,7 +1216,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     } finally {
       sendingRef.current = false;
     }
-  }, [onSend, clearUploadUndo, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, provider, currentModelId, isExternalRuntime, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, t]);
+  }, [onSend, clearUploadUndo, images, inputValue, historyQuoteMode,sessionId,sessionQuotes,tHistory,agentMentions, primaryContext, requiredSystemSkill, fallbackImagesToFiles, setImages, onSlashAction, enabledClientActionCommands, showConfigLockedReason, notifyUnsupportedImageFallback, runtimeSupportsImageInput, showDraftCronBar, hasPendingImports, t]);
 
   // Handle keyboard navigation in file search and slash menu
   // Handler for selecting a slash command — shared by the click path
@@ -1347,16 +1390,6 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
     // eslint-disable-next-line react-hooks/exhaustive-deps -- textareaRef is stable
   }, [active, configControlsLocked, onPermissionModeChange, cyclePermissionMode, undoStack, fileService, showSlashMenu, filteredSlashCommands, slashSearchQuery, selectedSlashIndex, slashPosition, showFileSearch, mentionPicker, chooseMention, inputValue, atPosition, fileSearchQuery, images.length, sessionQuotes.length, handleSend, handleSkillSelect, handleSlashSelect]);
 
-  const visibleGoal = !isLauncherMode ? sessionGoal : null;
-  const goalDraftFromCronConfig = cronModeEnabled
-    && !cronTask
-    && cronConfig?.taskKind === 'goal';
-  const showDraftGoalBar = (goalDraftActive || goalDraftFromCronConfig) && !visibleGoal;
-  const showDraftCronBar = cronModeEnabled
-    && !cronTask
-    && cronConfig?.taskKind === 'cron'
-    && !visibleGoal
-    && !showDraftGoalBar;
   useBlockBulkClose(!!inputValue.trim() || !!images.length || !!sessionQuotes.length || showDraftGoalBar || showDraftCronBar);
   const activeCronTask = !isLauncherMode && cronTask?.status === 'running' && cronTask.runMode !== 'new_session'
     ? cronTask
@@ -1420,6 +1453,18 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
         ? 'relative w-full'
         : 'pointer-events-auto relative w-full max-w-3xl'
       }>
+        {browserDisabling && (
+          <p role="status" className="px-3 py-1 text-xs text-[var(--ink-muted)]">{t('managedBrowser.disabling')}</p>
+        )}
+        {browserIssue ? (
+          <p role="status" className="px-3 py-1 text-xs text-[var(--warning)]">
+            {tSettings(`toolbox.browserSelection.${browserIssue}`)}
+            {browserIssue === 'conflict' && (
+              <button type="button" className="ml-1 text-[var(--accent)] hover:underline"
+                onClick={toggleToolMenu}>{t('input.toolsLabel')}</button>
+            )}
+          </p>
+        ) : !browserDisabling && browserControlsSlot}
         {/* Cron task status bar — shown when cron mode is enabled but the task
          *  hasn't started yet. PRD 0.2.7 D1: launcher SHOULD show this so the
          *  user sees their staged cron config; the actual cron creation happens
@@ -1500,6 +1545,11 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 textarea?.focus({preventScroll:true});textarea?.setSelectionRange(start,end);
             }}/>
           </div>}
+          {showDraftCronBar && images.length > 0 && workspacePath && (
+            <p className="break-all px-4 pt-2 text-xs text-[var(--ink-muted)]">
+              {t('input.scheduledImages', { workspace: workspacePath })}
+            </p>
+          )}
           {/* Image attachments preview */}
           {images.length > 0 && (
             <div className="flex gap-2 px-4 pt-3 pb-1 overflow-x-auto">
@@ -1832,14 +1882,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 ref={toolBtnRef}
                 type="button"
                 aria-disabled={configControlsLocked}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (showConfigLockedReason()) return;
-                  setShowToolMenu(!toolMenuOpen);
-                  setShowModeMenu(false);
-                  setShowModelMenu(false);
-                  setShowPlusMenu(false);
-                }}
+                onClick={toggleToolMenu}
                 className={`flex items-center gap-1 rounded-lg px-2 py-1.5 text-sm font-medium text-[var(--ink-muted)] transition-colors hover:bg-[var(--hover-bg)] hover:text-[var(--ink)] ${
                   configControlsLocked ? 'cursor-not-allowed opacity-50 hover:bg-transparent hover:text-[var(--ink-muted)]' : ''
                 }`}
@@ -1868,11 +1911,14 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                     <div className="px-3 py-2 text-xs font-medium text-[var(--ink-muted)] border-b border-[var(--line)]">
                       {t('input.toolsHeader')}
                     </div>
+                    {browserIssue === 'conflict' && (
+                      <p className="px-3 pt-2 text-xs text-[var(--warning)]">{tSettings('toolbox.browserSelection.paused')}</p>
+                    )}
                     {usesCliSessionSettings && mode === 'chat' && cliNativeMcpServers.length === 0 &&
                       mcpEffectiveSnapshot?.nativeServerNames === undefined && (
                         <div className="px-3 pt-2 text-xs text-[var(--ink-muted)]">{t('input.nativeMcpUnreported')}</div>
                       )}
-                    {visibleOfficialTools.length > 0 || externalMcpServers.length > 0 || cliNativeMcpServers.length > 0 || (usesProductMcp && mcpServers.some(s => globalMcpEnabled.includes(s.id))) ? (
+                    {visibleOfficialTools.length > 0 || externalMcpServers.length > 0 || cliNativeMcpServers.length > 0 || productMcpServers.length > 0 ? (
                       <>
                       {visibleOfficialTools.map((tool) => {
                         const isEnabled = workspaceOfficialToolEnabled.includes(tool.id);
@@ -1937,7 +1983,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                           )}
                           {mcpEffectiveSnapshot && (() => {
                             const effective = mcpServerState(mcpEffectiveSnapshot, server.id);
-                            if (!effective || !hasMcpStatusNotice(effective.state)) return null;
+                            if (!effective || (!hasMcpStatusNotice(effective.state) && !isReservedBuiltinBrowserMcpId(server.id))) return null;
                             return (
                               <McpStatusNotice server={effective} stale={mcpEffectiveSnapshot.observationStale} busy={isLoading} onRetry={onMcpRetry} />
                             );
@@ -1952,18 +1998,18 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                           ))}
                         </div>
                       )}
-                      {usesCliSessionSettings && cliNativeMcpServers.length > 0 && mcpServers.some(server => globalMcpEnabled.includes(server.id)) && (
+                      {usesCliSessionSettings && cliNativeMcpServers.length > 0 && productMcpServers.length > 0 && (
                         <div className="border-t border-[var(--line-subtle)] px-3 pt-2 text-xs font-medium text-[var(--ink-muted)]">
                           {t('input.toolsLabel')}
                         </div>
                       )}
-                      {antigravityMcpReadOnly && mcpServers.some(server => globalMcpEnabled.includes(server.id)) && (
+                      {antigravityMcpReadOnly && productMcpServers.length > 0 && (
                         <p className="px-3 pt-2 text-xs text-[var(--ink-muted)]">{t('input.antigravityMcpReadOnly')}</p>
                       )}
-                      {mcpServers
-                        .filter(s => usesProductMcp && globalMcpEnabled.includes(s.id))
-                        .map((server) => {
+                      {productMcpServers.map((server) => {
                           const isEnabled = workspaceMcpEnabled.includes(server.id);
+                          const reason = browserPresetUnavailableReason(server.id, globalMcpEnabled, managedBrowserReady);
+                          const paused = browserPaused && isReservedBuiltinBrowserMcpId(server.id);
                           const effective = mcpServerState(mcpEffectiveSnapshot, server.id);
                           return (
                             <div
@@ -1979,7 +2025,16 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                                     {server.description}
                                   </div>
                                 )}
-                                {isEnabled && effective && hasMcpStatusNotice(effective.state) && (
+                                {reason && (
+                                  <button type="button" className="mt-0.5 text-left text-xs text-[var(--accent)] hover:underline"
+                                    onClick={() => {
+                                      setShowToolMenu(false);
+                                      window.dispatchEvent(new CustomEvent(CUSTOM_EVENTS.OPEN_SETTINGS, { detail: { section: 'mcp' } }));
+                                    }}>
+                                    {tSettings(`toolbox.browserSelection.${reason}`)}
+                                  </button>
+                                )}
+                                {effective && (effective.errorCode === 'MCP_DISABLE_PENDING' || (!paused && isEnabled && (hasMcpStatusNotice(effective.state) || isReservedBuiltinBrowserMcpId(server.id)))) && (
                                   <McpStatusNotice server={effective} stale={mcpEffectiveSnapshot?.observationStale} busy={isLoading} onRetry={onMcpRetry} />
                                 )}
                               </div>
@@ -2002,7 +2057,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                                 aria-label={server.name}
                                 role="switch"
                                 aria-checked={isEnabled}
-                                disabled={antigravityMcpReadOnly}
+                                disabled={antigravityMcpReadOnly || (!isEnabled && !!reason)}
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   onWorkspaceMcpToggle?.(server.id, !isEnabled);
@@ -2481,18 +2536,9 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 )}
               </Popover>
 
-              {/* Button states:
-                  - genuinely-uninterruptible system task (compacting…) → disabled Send
-                  - stop in progress → disabled spinner
-                  - AI responding OR api_retry backoff → Stop (interruptible — abort
-                    wakes the SDK from its retry sleep cleanly; user shouldn't be
-                    forced to wait through up to 10 exponentially-spaced retries)
-                  - idle → Send
-                  api_retry is split out of the systemStatus branch deliberately:
-                  the original "any systemStatus → not interruptible" lumped retry
-                  in with compacting, but unlike compacting, retry has no in-flight
-                  SDK state to corrupt. */}
-              {systemStatus && !systemStatus.startsWith('api_retry:') ? (
+              {/* Native prompt compaction and retry backoff keep Stop available.
+                  Control-plane compaction still owns the input until it settles. */}
+              {systemStatus && !interruptibleStatus ? (
                 // System task running (e.g., compacting) - not interruptible
                 <button
                   type="button"
@@ -2512,13 +2558,7 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
                 >
                   <LoaderIcon className="h-4 w-4 animate-spin" />
                 </button>
-              ) : isLoading || systemStatus?.startsWith('api_retry:') ? (
-                // AI responding OR api_retry backoff - both can be stopped.
-                // The `||` is double-coverage: in normal flow isLoading stays
-                // true throughout the retry loop (no message-complete fires
-                // until the turn ends), but if some future state machine path
-                // flips isLoading false during retry, the systemStatus check
-                // still keeps the stop button reachable.
+              ) : isLoading || interruptibleStatus ? (
                 <button
                   type="button"
                   onClick={onStop}

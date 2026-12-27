@@ -13,6 +13,8 @@
 //! - §10.2.1 — `update-status` handler: transition validity, actor/source guard,
 //!   atomic history append, side-effect dispatch, progress.md, notification, SSE.
 
+pub mod automation;
+mod input_images;
 pub mod notification;
 pub mod notification_worker;
 mod provider_routing;
@@ -81,6 +83,28 @@ pub struct TaskEndConditions {
     pub ai_can_exit: bool,
 }
 
+// Historical Task rows used true when the bit was missing. New requests
+// grant exit only when supplied explicitly, including direct management calls.
+fn requested_end_conditions<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<TaskEndConditions>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Requested {
+        deadline: Option<i64>,
+        max_executions: Option<u32>,
+        #[serde(default)]
+        ai_can_exit: bool,
+    }
+    Ok(
+        Option::<Requested>::deserialize(d)?.map(|v| TaskEndConditions {
+            deadline: v.deadline,
+            max_executions: v.max_executions,
+            ai_can_exit: v.ai_can_exit,
+        }),
+    )
+}
+
 impl From<CronEndConditions> for TaskEndConditions {
     fn from(c: CronEndConditions) -> Self {
         Self {
@@ -137,6 +161,9 @@ pub struct TaskLastExecution {
     pub at: i64,
     pub trigger: TaskExecutionTrigger,
     pub success: bool,
+    /// An admitted turn was interrupted without a terminal result or measured duration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -148,8 +175,12 @@ pub struct TaskLastExecution {
 
 #[derive(Debug, Clone)]
 pub(crate) struct TaskExecutionSettlement {
-    pub result: String,
+    pub explicit_sends: Vec<notification::ExplicitTextReceipt>,
+    pub admitted: bool,
+    /// None when a separate status transition already owns the notification.
+    pub result: Option<String>,
     pub success: bool,
+    pub interrupted: bool,
     pub duration_ms: u64,
     pub session_id: Option<String>,
     pub error: Option<String>,
@@ -288,6 +319,10 @@ pub struct NotificationConfig {
     pub desktop: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_session: Option<bool>,
+    /// Frozen with the policy, including in-flight executions and resend records.
+    /// Before Team AI supported primary notifications every recipient was personal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_team_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bot_channel_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +344,7 @@ impl Default for NotificationConfig {
             desktop_explicit: true,
             desktop: true,
             primary_session: None,
+            primary_team_agent_id: None,
             bot_channel_id: None,
             bot_thread: None,
             events: None,
@@ -332,6 +368,7 @@ impl TryFrom<serde_json::Value> for NotificationConfig {
             source: field(&value, "source")?, error: field(&value, "error")?,
             desktop: field(&value, "desktop")?.unwrap_or(true), desktop_explicit: object.contains_key("desktop"),
             primary_session: field(&value, "primarySession")?,
+            primary_team_agent_id: field(&value, "primaryTeamAgentId")?,
             bot_channel_id: field(&value, "botChannelId")?, bot_thread: field(&value, "botThread")?, events: field(&value, "events")?,
         };
         if config.version.is_some_and(|v| v != notification::VERSION) { return Err("Unsupported notification version; refusing a lossy rewrite".into()); }
@@ -532,6 +569,10 @@ pub struct TaskExternalSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(skip)]
+    pub(crate) trigger_timing: Option<crate::task_scheduler::TriggerTiming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<automation::Automation>,
     /// Frozen by the creation owner. A notification target cannot widen it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_scope: Option<String>,
@@ -682,6 +723,43 @@ pub struct Task {
 }
 
 impl Task {
+    fn interval_has_fired(&self) -> bool {
+        self.interval_minutes.is_some() && self.last_scheduled_at.is_some()
+    }
+
+    /// startAt is only a first-fire instruction. Omit it on unrelated edits,
+    /// and let lastScheduledAt anchor every subsequent interval.
+    pub(crate) fn managed_start_at_patch(
+        &self,
+        window: &RecurringWindow,
+        first_start: impl FnOnce() -> String,
+    ) -> Option<String> {
+        if self.interval_has_fired() {
+            return None;
+        }
+        let valid = self
+            .start_at
+            .as_deref()
+            .is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_ok());
+        (!valid || self.recurring_window.as_ref() != Some(window)).then(first_start)
+    }
+
+    /// A verified primary DM and a delegated reply can share a creation
+    /// key. The stored task's scope still governs access to the result.
+    pub(crate) fn visible_in_scope(&self, scope: Option<&str>) -> bool {
+        match scope {
+            Some("personal") => !self.history_scope.as_deref().is_some_and(|s| s.starts_with("team:") || s.starts_with("peer:")),
+            None | Some("" | "deny") => false,
+            Some(scope) => self.history_scope.as_deref() == Some(scope),
+        }
+    }
+
+    pub fn creation_key_matches(&self, key: &str) -> bool {
+        self.automation
+            .as_ref()
+            .and_then(|a| a.creation.as_ref())
+            .is_some_and(|c| c.key_digest == key)
+    }
     pub fn effective_trigger(&self) -> TaskTrigger {
         self.trigger.clone().unwrap_or_default()
     }
@@ -1112,18 +1190,11 @@ pub fn build_task_docs(task_id: &str) -> Result<TaskDocs, String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskWithDocs {
-    pub notification_destination: serde_json::Value,
     #[serde(flatten)]
-    pub task: Task,
+    pub projection: TaskProjection,
     pub docs: TaskDocs,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_state: Option<crate::task_scheduler::TaskExecutionState>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_state: Option<crate::task_trigger::TaskTriggerRuntimeState>,
-    /// Computed by the scheduler authority; never persisted on the Task row.
-    pub next_execution_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1134,24 +1205,28 @@ pub struct TaskProjection {
     pub task: Task,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_state: Option<crate::task_scheduler::TaskExecutionState>,
+    pub admission: Option<&'static str>,
+    pub target_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_error: Option<String>,
     /// Computed by the scheduler authority; never persisted on the Task row.
     pub next_execution_at: Option<i64>,
+    pub next_execution_kind: Option<&'static str>,
 }
 
 impl TaskProjection {
     fn new(task: Task, execution: Option<crate::task_scheduler::TaskExecutionProjection>) -> Self {
-        let next_execution_at = crate::task_scheduler::next_execution_at(&task)
-            .ok()
-            .flatten()
-            .map(|value| value.timestamp_millis());
+        let (target_at, next_execution_at, kind) =
+            crate::task_scheduler::projected_times(&task, execution.is_some());
         Self {
+            target_at,
+            admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
             notification_destination: crate::im::task_notification::describe_task_policy(&task),
             task,
             execution_state: execution.as_ref().map(|value| value.state),
             execution_error: execution.and_then(|value| value.error),
             next_execution_at,
+            next_execution_kind: next_execution_at.map(|_| kind),
         }
     }
 }
@@ -1170,13 +1245,12 @@ pub(crate) async fn project_task_list(tasks: Vec<Task>) -> Vec<TaskProjection> {
     let executions = crate::task_scheduler::get_task_scheduler()
         .execution_projections_snapshot()
         .await;
-    tasks
-        .into_iter()
-        .map(|task| {
-            let execution = executions.get(&task.id).cloned();
-            TaskProjection::new(task, execution)
-        })
-        .collect()
+    let mut result = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let execution = executions.get(&task.id).cloned();
+        result.push(TaskProjection::new(task, execution));
+    }
+    result
 }
 
 // ================ Input DTOs ================
@@ -1184,6 +1258,8 @@ pub(crate) async fn project_task_list(tasks: Vec<Task>) -> Vec<TaskProjection> {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskCreateDirectInput {
+    #[serde(skip)]
+    pub options: automation::CreateOptions,
     pub name: String,
     pub executor: TaskExecutor,
     #[serde(default)]
@@ -1195,7 +1271,7 @@ pub struct TaskCreateDirectInput {
     pub execution_mode: TaskExecutionMode,
     #[serde(default)]
     pub run_mode: Option<TaskRunMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "requested_end_conditions")]
     pub end_conditions: Option<TaskEndConditions>,
     // ── Scheduling detail fields (v0.1.69 unified model) ────────────────
     #[serde(default)]
@@ -1339,7 +1415,23 @@ struct TaskDiscussionSkillRequirement {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TaskPermissionCheck {
+    session_id: Option<String>,
+    previous_mode: Option<String>,
+    previous_session_id: Option<String>,
+    previous_runtime: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TaskUpdateInput {
+    #[serde(skip)]
+    pub require_activation: bool,
+    /// Validate the resolved target and the permission ceiling read before this edit.
+    pub permission_check: Option<TaskPermissionCheck>,
+    pub budget_patch: Option<automation::BudgetPatch>,
+    pub first_after_interval: Option<bool>,
+    pub fixed_session: Option<bool>,
     pub id: String,
     #[serde(default)]
     pub name: Option<String>,
@@ -1357,7 +1449,7 @@ pub struct TaskUpdateInput {
     pub execution_mode: Option<TaskExecutionMode>,
     #[serde(default)]
     pub run_mode: Option<TaskRunMode>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "requested_end_conditions")]
     pub end_conditions: Option<TaskEndConditions>,
     // ── Scheduling detail fields ────────────────────────────────────────
     #[serde(default)]
@@ -1531,6 +1623,13 @@ pub struct TaskOpError {
 }
 
 impl TaskOpError {
+    pub(crate) fn scope_denied() -> Self {
+        Self {
+            code: "TASK_SCOPE_DENIED".into(),
+            message: "Task operation unavailable in this conversation".into(),
+        }
+    }
+
     fn invalid_transition(from: TaskStatus, to: TaskStatus) -> Self {
         Self {
             code: "invalid_transition".to_string(),
@@ -1863,6 +1962,35 @@ impl TaskStore {
         }
     }
 
+    /// Hydrate the same lightweight projection on startup and after each
+    /// durable trigger write. Detail reads never write back stale state.
+    pub(crate) async fn restore_trigger_state(
+        &self,
+        id: &str,
+    ) -> Result<crate::task_trigger::TaskTriggerRuntimeState, String> {
+        let mut inner = self.inner.write().await;
+        let state = self.read_trigger_state(id).await?;
+        if let Some(task) = inner.get_mut(id) {
+            task.trigger_timing = crate::task_scheduler::TriggerTiming::from_state(&state);
+        }
+        Ok(state)
+    }
+
+    pub(crate) async fn write_trigger_state(
+        &self,
+        id: &str,
+        state: &crate::task_trigger::TaskTriggerRuntimeState,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(state)
+            .map_err(|error| format!("serialize trigger state: {error}"))?;
+        let mut inner = self.inner.write().await;
+        write_atomic_text(&self.trigger_state_path(id)?, &json)?;
+        if let Some(task) = inner.get_mut(id) {
+            task.trigger_timing = crate::task_scheduler::TriggerTiming::from_state(state);
+        }
+        Ok(())
+    }
+
     pub(crate) fn trigger_state_path(&self, task_id: &str) -> Result<PathBuf, String> {
         validate_safe_id(task_id, "taskId")?;
         let resolved = self
@@ -2088,7 +2216,7 @@ impl TaskStore {
             task_id,
             body,
             reply_to_comment_id,
-            session_metadata_exists,
+            crate::session_index::exists,
         )
         .await
     }
@@ -2098,7 +2226,7 @@ impl TaskStore {
         task_id: &str,
         body: &str,
         reply_to_comment_id: Option<&str>,
-        session_exists: impl Fn(&str) -> bool,
+        session_exists: impl Fn(&str) -> Result<bool, String>,
     ) -> Result<TaskComment, String> {
         self.ensure_writable()?;
         let body = Self::validate_comment_body(body)?;
@@ -2114,17 +2242,19 @@ impl TaskStore {
                 .conversation_session_id
                 .clone()
         } else {
-            task.session_ids
+            let mut target = None;
+            for id in task
+                .session_ids
                 .iter()
                 .rev()
-                .find(|session_id| session_exists(session_id))
-                .cloned()
-                .or_else(|| {
-                    task.preselected_session_id
-                        .as_ref()
-                        .filter(|session_id| session_exists(session_id))
-                        .cloned()
-                })
+                .chain(task.preselected_session_id.iter())
+            {
+                if session_exists(id)? {
+                    target = Some(id.clone());
+                    break;
+                }
+            }
+            target
         };
         // The persisted file is the linear timeline authority. Millisecond
         // clocks can tie during rapid replies, so advance from the last row to
@@ -2250,15 +2380,14 @@ impl TaskStore {
         Ok(updated)
     }
 
-    pub async fn claim_pending_comments(
+    fn claim_comments_locked(
         &self,
-        task_id: &str,
+        id: &str,
         session_id: &str,
-    ) -> Result<Vec<TaskComment>, String> {
-        let guard = self.inner.write().await;
-        ordinary_task_for_comment(&guard, task_id)?;
-        let path = self.comments_path(task_id)?;
-        let mut comments = self.load_task_comments(task_id, &path)?;
+    ) -> Result<(Vec<TaskComment>, Vec<TaskComment>), String> {
+        let path = self.comments_path(id)?;
+        let original_comments = self.load_task_comments(id, &path)?;
+        let mut comments = original_comments.clone();
         let mut claimed = Vec::new();
         for comment in &mut comments {
             let Some(admission) = comment.admission.as_mut() else {
@@ -2276,9 +2405,28 @@ impl TaskStore {
             admission.error = None;
             claimed.push(comment.clone());
         }
+        #[cfg(test)]
+        if !claimed.is_empty()
+            && self
+                .fail_next_acceptance_comment_persist
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("injected acceptance comment persist failure".to_string());
+        }
         if !claimed.is_empty() {
             Self::persist_comments_file(&path, &comments)?;
         }
+        Ok((original_comments, claimed))
+    }
+
+    pub async fn claim_pending_comments(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<TaskComment>, String> {
+        let guard = self.inner.write().await;
+        ordinary_task_for_comment(&guard, task_id)?;
+        let (_, claimed) = self.claim_comments_locked(task_id, session_id)?;
         drop(guard);
         if !claimed.is_empty() {
             emit_task_event(
@@ -2389,7 +2537,13 @@ impl TaskStore {
             if task.promote_published_legacy_source() {
                 changed = true;
             }
-            if task.last_scheduled_at.is_none() && task.last_executed_at.is_some() {
+            // Legacy memory dispatchers ran only on a timer and predate the
+            // execution summary. For ordinary Tasks a missing anchor can be intentional.
+            if is_managed_task(task)
+                && task.last_execution.is_none()
+                && task.last_scheduled_at.is_none()
+                && task.last_executed_at.is_some()
+            {
                 task.last_scheduled_at = task.last_executed_at;
                 changed = true;
             }
@@ -2411,15 +2565,16 @@ impl TaskStore {
                 changed = true;
                 continue;
             }
-            // Running is the durable "scheduler enabled" state for time-based
-            // Tasks, not proof that a turn was in flight. Preserve recurring
-            // Tasks and one-shots that have not fired; TaskScheduler rebuilds
-            // their only in-memory handle after startup migration.
+            // A manual run consumes budget without firing the timer. A successful
+            // reschedule leaves a new target after the previous scheduled turn.
+            // The scheduler settles interrupted admissions before arming timers.
             let recover_scheduler = from == TaskStatus::Running
                 && (task.effective_trigger().is_command()
                     || task.execution_mode == TaskExecutionMode::Recurring
                     || (task.execution_mode == TaskExecutionMode::Scheduled
-                        && task.execution_count == 0));
+                        && task.dispatch_at.is_some_and(|target| {
+                            task.last_scheduled_at.is_none_or(|last| target > last)
+                        })));
             if recover_scheduler {
                 continue;
             }
@@ -2566,6 +2721,16 @@ impl TaskStore {
 
     // ---- Create ----
 
+    pub async fn find_creation(&self, digest: &str, scope: Option<&str>) -> Option<Task> {
+        self.inner
+            .read()
+            .await
+            .values()
+            .find(|task| task.creation_key_matches(digest))
+            .filter(|task| task.visible_in_scope(scope))
+            .cloned()
+    }
+
     pub async fn create_direct(&self, input: TaskCreateDirectInput) -> Result<Task, String> {
         self.create_direct_with_origin(input, TransitionActor::User, Some(TransitionSource::Ui))
             .await
@@ -2634,6 +2799,7 @@ impl TaskStore {
         if input.execution_mode == TaskExecutionMode::Loop {
             return Err("Loop task mode is retired; use a Session Goal".to_string());
         }
+        validate_browser_selection(None, input.mcp_enabled_servers.as_deref())?;
         // Validate workspace_path + name up front so we don't half-write.
         let workspace_path = canonicalize_workspace_path(&input.workspace_path)?;
         validate_task_name(&input.name)?;
@@ -2699,6 +2865,7 @@ impl TaskStore {
         }
 
         let t = Task {
+            automation: input.options.metadata(),
             history_scope,
             id: id.clone(),
             name: input.name,
@@ -2715,6 +2882,7 @@ impl TaskStore {
             start_at: input.start_at,
             recurring_window: input.recurring_window,
             dispatch_at: input.dispatch_at,
+            trigger_timing: None,
             trigger: input.trigger,
             model: input.model,
             provider_id: input.provider_id,
@@ -2753,6 +2921,17 @@ impl TaskStore {
             deleted_at: None,
         };
 
+        if input.task_md_content.trim().is_empty() {
+            return Err("Task prompt is empty".into());
+        }
+        t.validate_timing()?;
+        if input.options.fixed_session
+            && t.preselected_session_id
+                .as_deref()
+                .is_none_or(|id| !session_metadata_matches_workspace(id, &t.workspace_path))
+        {
+            return Err("Fixed Session unavailable in this workspace".into());
+        }
         // Materialize task.md FIRST, commit JSONL LAST (fix cross-review C3):
         // if the docs dir is unwritable (disk full, permissions, etc.) the task.md
         // write fails before the JSONL row is durable. Previous ordering left an
@@ -2762,7 +2941,50 @@ impl TaskStore {
         // harmless (never shows up in list()) and can be swept by a background
         // cleanup job later.
         self.ensure_writable()?;
+        // Import before taking the task-table lock. A failed publication drops
+        // only this attempt's workspace copies.
+        let images = input_images::PendingImages::prepare(
+            self.data_dir(),
+            &t,
+            input.options.image_refs,
+            &mut input.task_md_content,
+        )
+        .await?;
         let mut inner = self.inner.write().await;
+        if let Some(key) = &input.options.creation {
+            if let Some(previous) = inner
+                .values()
+                .find(|item| item.creation_key_matches(&key.key_digest))
+            {
+                if !previous.visible_in_scope(t.history_scope.as_deref()) {
+                    return Err(TaskOpError::scope_denied().into());
+                }
+                if previous.deleted {
+                    return Err("TASK_DELETED: the original Task was deleted".into());
+                }
+                if previous
+                    .automation
+                    .as_ref()
+                    .and_then(|a| a.creation.as_ref())
+                    .is_none_or(|old| old.request_digest != key.request_digest)
+                {
+                    return Err(
+                        "IDEMPOTENCY_CONFLICT: this key was used for a different request".into(),
+                    );
+                }
+                let mut result = previous.clone();
+                if let Some(meta) = result.automation.as_mut() {
+                    meta.replayed = true;
+                }
+                return Ok(result);
+            }
+        }
+        if created_source == Some(TransitionSource::Cli) || input.options.enable {
+            t.validate_activation()?;
+        }
+        if input.options.dry_run {
+            return Ok(t);
+        }
         fs::create_dir_all(&task_dir)
             .map_err(|e| format!("Failed to create task doc dir: {}", e))?;
         let task_md = task_dir.join("task.md");
@@ -2786,6 +3008,7 @@ impl TaskStore {
             }
             return Err(e);
         }
+        images.commit();
         *inner = next;
         drop(inner);
         drop(session_lifecycle);
@@ -2878,6 +3101,7 @@ impl TaskStore {
         let task_dir = task_docs_dir(&id)?;
 
         let t = Task {
+            automation: None,
             history_scope: None,
             id: id.clone(),
             name: input.name,
@@ -2894,6 +3118,7 @@ impl TaskStore {
             start_at: input.start_at,
             recurring_window: input.recurring_window,
             dispatch_at: input.dispatch_at,
+            trigger_timing: None,
             trigger: input.trigger,
             model: input.model,
             provider_id: input.provider_id,
@@ -3060,6 +3285,7 @@ impl TaskStore {
         };
 
         let t = Task {
+            automation: None,
             history_scope: None,
             id: id.clone(),
             name: input.name,
@@ -3076,6 +3302,7 @@ impl TaskStore {
             start_at: None,
             recurring_window: None,
             dispatch_at: None,
+            trigger_timing: None,
             trigger: None,
             model: None,
             provider_id: None,
@@ -3289,6 +3516,13 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Startup validation failures leave an empty snapshot for background scans.
+    /// Readers presenting that snapshot must surface the same failure as mutations.
+    pub(crate) async fn list_for_display(&self, filter: TaskListFilter) -> Result<Vec<Task>, String> {
+        self.ensure_writable()?;
+        Ok(self.list(filter).await)
+    }
+
     pub async fn list(&self, filter: TaskListFilter) -> Vec<Task> {
         let inner = self.inner.read().await;
         let mut out: Vec<Task> = inner.values().cloned().collect();
@@ -3386,6 +3620,35 @@ impl TaskStore {
             .await
     }
 
+    /// Re-read and diff under the same control lock as scheduled admission.
+    /// The normal armed edit path validates before persisting and wakes the
+    /// timer after commit. Never stop a plan to apply a settings change.
+    pub(crate) async fn reconcile_managed_task(
+        &self,
+        id: &str,
+        build_patch: impl FnOnce(&Task) -> Option<TaskUpdateInput>,
+    ) -> Result<Task, String> {
+        let control = crate::task_scheduler::acquire_task_control(id).await;
+        let current = self
+            .get(id)
+            .await
+            .filter(|task| !task.deleted && is_managed_task(task))
+            .ok_or_else(|| format!("live managed task not found: {id}"))?;
+        let Some(input) = build_patch(&current) else {
+            return Ok(current);
+        };
+        if input.id != id {
+            return Err("managed task update must target the locked task".into());
+        }
+        self.update_with_task_control_and_session_probe(
+            input,
+            &control,
+            true,
+            session_metadata_matches_workspace,
+        )
+        .await
+    }
+
     pub(crate) async fn update_from_editor(&self, input: TaskUpdateInput) -> Result<Task, String> {
         let control = crate::task_scheduler::acquire_task_control(&input.id).await;
         self.update_with_task_control_and_session_probe(
@@ -3411,7 +3674,7 @@ impl TaskStore {
         .await
     }
 
-    async fn update_with_task_control_and_session_probe<F>(
+    pub(crate) async fn update_with_task_control_and_session_probe<F>(
         &self,
         input: TaskUpdateInput,
         _task_control: &crate::task_scheduler::TaskControlGuard,
@@ -3511,12 +3774,39 @@ impl TaskStore {
             .await?;
         let interval_updated = input.interval_minutes.is_some();
         let cron_expression_updated = input.cron_expression.is_some();
-        let execution_mode_updated = input.execution_mode.is_some();
+        let timing_edit = input.require_activation
+            || input.dispatch_at.is_some()
+            || input.start_at.is_some()
+            || input.budget_patch.is_some();
         let existing = inner
             .get(&input.id)
             .ok_or_else(|| String::from(TaskOpError::not_found(&input.id)))?
             .clone();
         input.validate_primary_session_update(&existing)?;
+        let replace_primary = input.notification.as_ref().is_some_and(|n| n.primary_session.is_some());
+        let set_primary = replace_primary
+            || input.notification_patch.as_ref().is_some_and(|p| !matches!(p.primary_session, NotificationFieldPatch::Unchanged));
+        input.validate_timing_patch(&existing)?;
+        if input.fixed_session.unwrap_or_else(|| {
+            existing
+                .automation
+                .as_ref()
+                .is_some_and(|a| a.fixed_session)
+        }) && input
+            .run_mode
+            .unwrap_or(existing.run_mode.unwrap_or(TaskRunMode::NewSession))
+            == TaskRunMode::SingleSession
+            && (input.runtime.is_some()
+                || input.runtime_config.is_some()
+                || input.provider_id.is_some()
+                || input.model.is_some()
+                || input.mcp_enabled_servers.is_some())
+        {
+            return Err(
+                "A fixed session uses its own execution settings. Use --session new for overrides."
+                    .into(),
+            );
+        }
         if existing.deleted {
             return Err(String::from(TaskOpError::already_deleted()));
         }
@@ -3536,6 +3826,10 @@ impl TaskStore {
                 "providerId 与 clearProviderOverride=true 冲突 — 调用方必须二选一".to_string(),
             );
         }
+        validate_browser_selection(
+            existing.mcp_enabled_servers.as_deref(),
+            input.mcp_enabled_servers.as_deref(),
+        )?;
         if input.clear_mcp_override && input.mcp_enabled_servers.is_some() {
             return Err(
                 "mcpEnabledServers 与 clearMcpOverride=true 冲突 — 调用方必须二选一".to_string(),
@@ -3572,6 +3866,32 @@ impl TaskStore {
         }
         if let Some(v) = input.end_conditions {
             updated.end_conditions = Some(v);
+        }
+        if updated.run_mode != Some(TaskRunMode::SingleSession) {
+            if let Some(meta) = updated.automation.as_mut() {
+                meta.fixed_session = false;
+            }
+        } else if input.fixed_session == Some(true) && input.preselected_session_id.is_some() {
+            updated.automation.get_or_insert_with(Default::default).fixed_session = true;
+        }
+        if (input.first_after_interval.is_some()
+            || input.start_at.as_deref().is_some_and(|s| !s.is_empty()))
+            && existing.interval_has_fired()
+        {
+            return Err("TASK_SCHEDULE_INVALID: the first interval has already fired".into());
+        }
+        if existing.interval_minutes.is_none() && input.interval_minutes.is_some() {
+            updated.last_scheduled_at = None;
+        }
+        if let Some(after) = input.first_after_interval {
+            updated
+                .automation
+                .get_or_insert_with(Default::default)
+                .first_after_interval = after;
+            updated.start_at = None;
+        }
+        if let Some(budget) = &input.budget_patch {
+            budget.apply(&mut updated)?;
         }
         if let Some(v) = input.interval_minutes {
             updated.interval_minutes = Some(v);
@@ -3637,6 +3957,16 @@ impl TaskStore {
         {
             updated.preselected_session_id = None;
         }
+        if let Some(check) = input.permission_check {
+            // Identically named modes can have different tiers across Runtimes.
+            if updated.preselected_session_id != check.session_id
+                || existing.permission_mode != check.previous_mode
+                || existing.preselected_session_id != check.previous_session_id
+                || existing.runtime != check.previous_runtime
+            {
+                return Err("TASK_TARGET_CHANGED: re-read the Task and check the target permissions".into());
+            }
+        }
         if let Some(v) = input.runtime {
             updated.runtime = Some(v);
         }
@@ -3665,6 +3995,23 @@ impl TaskStore {
         if let Some(patch) = input.notification_patch {
             if !patch.is_empty() {
                 updated.notification = Some(patch.apply(updated.notification)?);
+            }
+        }
+        if let Some(policy) = updated.notification.as_mut() {
+            if set_primary {
+                policy.primary_team_agent_id = if policy.primary_session == Some(true) {
+                    let (_, owner) = crate::im::primary_session::primary_task_project(&updated.workspace_id, &updated.workspace_path)
+                        .ok_or(notification::PRIMARY_UNAVAILABLE)?;
+                    // A whole form can be stale after a mode switch. CLI patches
+                    // only contain the fields explicitly requested for this edit.
+                    if replace_primary && !policy.matches_primary(&owner) {
+                        return Err("Primary chat changed. Select the current recipient again.".into());
+                    }
+                    owner.team_primary.then_some(owner.id)
+                } else { None };
+            } else if existing.workspace_id != updated.workspace_id && policy.primary_session == Some(true) {
+                policy.primary_session = Some(false);
+                policy.primary_team_agent_id = None;
             }
         }
         // PRD 0.2.9 — Pin runtime='builtin' on the merged state when the
@@ -3696,39 +4043,43 @@ impl TaskStore {
         )?;
         updated.updated_at = now_ms();
 
-        // Both one-shot modes drop recurring-only settings. Never carry a
-        // previous run limit or deadline into a new one-shot schedule.
+        // Only remove fields belonging to the previous clock. Target, trigger
+        // and limits are independent, including for a scheduled one-shot.
         match updated.execution_mode {
             TaskExecutionMode::Once | TaskExecutionMode::Scheduled => {
-                if execution_mode_updated {
-                    updated.run_mode = Some(TaskRunMode::NewSession);
-                    updated.preselected_session_id = None;
-                    updated.trigger = None;
-                }
                 updated.interval_minutes = None;
                 updated.cron_expression = None;
                 updated.cron_timezone = None;
                 updated.start_at = None;
                 updated.recurring_window = None;
-                if existing.execution_mode == TaskExecutionMode::Recurring {
-                    updated.end_conditions = None;
-                }
                 if updated.execution_mode == TaskExecutionMode::Once {
                     updated.dispatch_at = None;
-                } else if let Some(ref mut ec) = updated.end_conditions {
-                    // Legacy scheduled tasks stored dispatch_at as a deadline.
-                    ec.deadline = None;
+                    if updated.end_conditions.is_some()
+                        && (existing.execution_mode != updated.execution_mode
+                            || input.budget_patch.is_some())
+                    {
+                        if from_editor && !input.require_activation && input.budget_patch.is_none()
+                        {
+                            updated.end_conditions = None;
+                        } else {
+                            return Err("TASK_BUDGET_INVALID: use --clear-deadline --clear-max-executions --ai-can-exit false before switching to now".into());
+                        }
+                    }
                 }
             }
-            TaskExecutionMode::Recurring => {
-                // dispatch_at belongs to Scheduled only.
-                updated.dispatch_at = None;
-            }
-            TaskExecutionMode::Loop => {
-                // dispatch_at and anchored windows belong to time-based modes.
-                updated.dispatch_at = None;
-                updated.start_at = None;
-                updated.recurring_window = None;
+            TaskExecutionMode::Recurring => updated.dispatch_at = None,
+            TaskExecutionMode::Loop => return Err("Loop task mode is retired".into()),
+        }
+        if updated.status == TaskStatus::Running {
+            updated.anchor_interval();
+        }
+        if timing_edit || crate::task_scheduler::schedule_changed(&existing, &updated) {
+            updated.validate_timing()?;
+            if timing_edit
+                || (existing.execution_mode != updated.execution_mode
+                    && updated.dispatch_at.is_some())
+            {
+                updated.validate_activation()?;
             }
         }
 
@@ -3778,6 +4129,9 @@ impl TaskStore {
             existing.effective_trigger().is_command() && !updated.effective_trigger().is_command();
         let enters_command_mode =
             !existing.effective_trigger().is_command() && updated.effective_trigger().is_command();
+        if enters_command_mode || leaves_command_mode {
+            updated.trigger_timing = None;
+        }
         if enters_command_mode {
             // A non-command row is itself the durable proof that any existing
             // Trigger state is stale. Delete it before enabling command mode;
@@ -3901,6 +4255,13 @@ impl TaskStore {
         let now = now_ms();
         let mut updated = existing;
         updated.status = to;
+        if to == TaskStatus::Running {
+            updated.anchor_interval();
+        } else if let Some(meta) = updated.automation.as_mut() {
+            if meta.pending.take().is_some() {
+                meta.last_decision = Some("cancelled".to_owned());
+            }
+        }
         updated.updated_at = now;
         let transition = StatusTransition {
             from: Some(from),
@@ -3990,7 +4351,8 @@ impl TaskStore {
             return Err(error);
         }
 
-        Ok((updated, transition))
+        // A confirmed stop may have settled an admitted turn under this same control guard.
+        Ok((self.get(&updated.id).await.unwrap_or(updated), transition))
     }
 
     // ---- Execution bookkeeping ----
@@ -4071,6 +4433,7 @@ impl TaskStore {
         &self,
         id: &str,
         session_id: &str,
+        trigger: TaskExecutionTrigger,
     ) -> Result<(Task, Vec<TaskComment>), String> {
         self.ensure_writable()?;
         let projected_session_id = session_id.to_string();
@@ -4088,42 +4451,11 @@ impl TaskStore {
             })
             .await?;
 
-        let path = self.comments_path(id)?;
-        let managed = inner.get(id).is_some_and(is_managed_task);
-        let original_comments = if managed {
-            Vec::new()
+        let claim = if inner.get(id).is_some_and(is_managed_task) {
+            Ok((Vec::new(), Vec::new()))
         } else {
-            self.load_task_comments(id, &path)?
+            self.claim_comments_locked(id, session_id)
         };
-        let mut comments = original_comments.clone();
-        let mut claimed = Vec::new();
-        for comment in &mut comments {
-            let Some(admission) = comment.admission.as_mut() else {
-                continue;
-            };
-            if admission.state != TaskCommentAdmissionState::PendingSession
-                || comment.conversation_session_id.is_some()
-            {
-                continue;
-            }
-            comment.conversation_session_id = Some(session_id.to_string());
-            admission.state = TaskCommentAdmissionState::Sending;
-            admission.target_session_id = Some(session_id.to_string());
-            admission.attempt_id = Some(Uuid::new_v4().to_string());
-            admission.error = None;
-            claimed.push(comment.clone());
-        }
-        #[cfg(test)]
-        if !claimed.is_empty()
-            && self
-                .fail_next_acceptance_comment_persist
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err("injected acceptance comment persist failure".to_string());
-        }
-        if !claimed.is_empty() {
-            Self::persist_comments_file(&path, &comments)?;
-        }
         // Publish the relation only after the pending-comment claim is
         // durable. Otherwise a comments write failure exposes a Session that
         // later comments can target while the older backlog is still pending.
@@ -4132,16 +4464,27 @@ impl TaskStore {
             .ok_or_else(|| String::from(TaskOpError::not_found(id)))?
             .clone();
         let mut updated = existing;
-        let changed = !updated.session_ids.iter().any(|value| value == session_id);
+        // Admission has already happened even if a comment file is unreadable.
+        // Persist its debit independently of publishing the session relation.
+        let changed = claim.is_ok() && !updated.session_ids.iter().any(|value| value == session_id);
         if changed {
             updated.session_ids.push(session_id.to_string());
+        }
+        let meta = updated.automation.get_or_insert_with(Default::default);
+        if changed || meta.admitted_trigger.is_none() {
+            meta.admitted_trigger = Some(trigger);
             updated.updated_at = now_ms();
             let mut next = inner.clone();
             next.insert(updated.id.clone(), updated.clone());
             if let Err(error) = Self::persist_locked(&self.jsonl_path, &next) {
-                if !claimed.is_empty() {
-                    if let Err(rollback_error) =
-                        Self::persist_comments_file(&path, &original_comments)
+                if let Some((original_comments, _)) = claim
+                    .as_ref()
+                    .ok()
+                    .filter(|(_, claimed)| !claimed.is_empty())
+                {
+                    if let Err(rollback_error) = self
+                        .comments_path(id)
+                        .and_then(|path| Self::persist_comments_file(&path, original_comments))
                     {
                         ulog_warn!(
                             "[task-comment] acceptance rollback failed task={} persist_error={} rollback_error={}",
@@ -4158,6 +4501,7 @@ impl TaskStore {
         drop(inner);
         drop(session_lifecycle);
 
+        let (_, claimed) = claim?;
         if changed {
             Self::emit_session_appended(&updated, session_id);
         }
@@ -4256,6 +4600,7 @@ impl TaskStore {
         terminal: Option<TaskExecutionTerminalTransition>,
     ) -> Result<Option<Task>, String> {
         self.ensure_writable()?;
+        let mut terminal = terminal;
         let projected_terminal = terminal.as_ref().map(|transition| transition.status);
         let (mut inner, session_lifecycle) = self
             .lock_for_session_protection(id, move |task| {
@@ -4283,7 +4628,17 @@ impl TaskStore {
         }
         let mut updated = existing;
         let executed_at = now_ms();
-        updated.execution_count = updated.execution_count.saturating_add(1);
+        if let Some(meta) = updated.automation.as_mut() {
+            meta.admitted_trigger = None;
+        }
+        if settlement.admitted {
+            updated.execution_count = updated.execution_count.saturating_add(1);
+        }
+        updated.finish_decision(
+            settlement.admitted && settlement.success,
+            executed_at,
+            &mut terminal,
+        );
         updated.last_executed_at = Some(executed_at);
         if trigger == TaskExecutionTrigger::Scheduled {
             updated.last_scheduled_at = Some(executed_at);
@@ -4297,6 +4652,7 @@ impl TaskStore {
             at: executed_at,
             trigger,
             success: settlement.success,
+            interrupted: settlement.interrupted,
             duration_ms: settlement.duration_ms,
             session_id: settlement.session_id,
             error: settlement.error,
@@ -4331,7 +4687,12 @@ impl TaskStore {
         };
         updated.updated_at = executed_at;
         let result_session = updated.last_execution.as_ref().and_then(|e| e.session_id.clone());
-        let notification_event = notification::record_event(&mut updated, transition.as_ref(), Some((&settlement.result, result_session.as_deref())));
+        let execution_notice = settlement.result.as_deref().map(|text| (text, result_session.as_deref()));
+        let notification_event = if transition.is_some() || execution_notice.is_some() {
+            notification::record_execution_event(&mut updated, transition.as_ref(), execution_notice, settlement.explicit_sends)
+        } else {
+            None
+        };
 
         let mut next = inner.clone();
         next.insert(updated.id.clone(), updated.clone());
@@ -4428,14 +4789,12 @@ impl TaskStore {
             .clone();
         let mut updated = existing.clone();
         updated.execution_count = updated.execution_count.max(execution_count);
-        updated.last_executed_at = match (updated.last_executed_at, last_executed_at) {
-            (Some(current), Some(legacy)) => Some(current.max(legacy)),
-            (current, legacy) => current.or(legacy),
-        };
-        updated.last_scheduled_at = match (updated.last_scheduled_at, last_executed_at) {
-            (Some(current), Some(legacy)) => Some(current.max(legacy)),
-            (current, legacy) => current.or(legacy),
-        };
+        // Startup can replay the same legacy row. Only new progress may
+        // advance the timer: editing a schedule can deliberately clear it.
+        if last_executed_at > existing.last_executed_at {
+            updated.last_executed_at = last_executed_at;
+            updated.last_scheduled_at = existing.last_scheduled_at.max(last_executed_at);
+        }
         let mut changed = updated.execution_count != existing.execution_count
             || updated.last_executed_at != existing.last_executed_at
             || updated.last_scheduled_at != existing.last_scheduled_at;
@@ -4598,6 +4957,21 @@ impl TaskStore {
 }
 
 // ================ Helpers ================
+
+// Mirror shared/browserTools.ts only at the explicit write boundary. Legacy
+// selections are retained and filtered at runtime by the Session projection.
+fn validate_browser_selection(
+    previous: Option<&[String]>,
+    selection: Option<&[String]>,
+) -> Result<(), String> {
+    let conflict = |ids: &[String]| {
+        ids.iter().any(|id| id == "myagents-browser") && ids.iter().any(|id| id == "playwright")
+    };
+    if selection.is_some_and(conflict) && !previous.is_some_and(conflict) {
+        return Err("同一任务只能选择一个浏览器工具".to_string());
+    }
+    Ok(())
+}
 
 /// Normalise the per-task `mcp_enabled_servers` override at storage time.
 ///
@@ -4828,8 +5202,7 @@ fn validate_task_execution_routing(
 }
 
 /// Validate the execution-routing slice of a Task update against the current
-/// row without mutating it. Cron compatibility uses this while a Running Task
-/// is still Running, before its stop→update→restart sequence begins.
+/// row before the Cron compatibility adapter commits an in-place edit.
 pub(crate) fn validate_task_update_execution_routing(
     data_dir: &Path,
     existing: &Task,
@@ -4893,12 +5266,12 @@ pub(crate) fn validate_task_update_execution_routing(
     validate_task_execution_routing(&provider_id, &model, &runtime, &runtime_config)
 }
 
-fn session_metadata_matches_workspace(session_id: &str, workspace_path: &str) -> bool {
+pub(crate) fn session_metadata_matches_workspace(session_id: &str, workspace_path: &str) -> bool {
     crate::sidecar::runtime_identity::session_metadata_matches_workspace(session_id, workspace_path)
 }
 
 fn session_metadata_exists(session_id: &str) -> bool {
-    crate::sidecar::runtime_identity::resolve_session_runtime_identity_full(session_id).is_some()
+    crate::session_index::exists(session_id).unwrap_or(false)
 }
 
 fn should_cancel_pending_after_transition(
@@ -4908,7 +5281,7 @@ fn should_cancel_pending_after_transition(
 ) -> bool {
     exact_stop_confirmed
         && command_trigger
-        && matches!(status, TaskStatus::Stopped | TaskStatus::Archived)
+        && matches!(status, TaskStatus::Stopped | TaskStatus::Archived | TaskStatus::Done)
 }
 
 /// Resolve `~/.myagents/tasks/<id>/` and verify the resolved path stays inside
@@ -5132,7 +5505,7 @@ pub async fn cmd_task_list(
 ) -> Result<Vec<TaskProjection>, String> {
     let mut filter = filter.unwrap_or_default();
     filter.include_managed = None;
-    let tasks = state.list(filter).await;
+    let tasks = state.list_for_display(filter).await?;
     Ok(project_task_list(tasks).await)
 }
 
@@ -5149,28 +5522,25 @@ pub async fn cmd_task_get(
         Err(error) if error == String::from(TaskOpError::not_found(&id)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let docs = build_task_docs(&task.id)?;
-    let execution = crate::task_scheduler::get_task_scheduler()
-        .execution_projection(&task.id)
-        .await;
-    let trigger_state = if task.effective_trigger().is_command() {
-        Some(state.read_trigger_state(&task.id).await?)
-    } else {
-        None
-    };
-    let next_execution_at = crate::task_scheduler::next_execution_at(&task)
-        .ok()
-        .flatten()
-        .map(|value| value.timestamp_millis());
-    Ok(Some(TaskWithDocs {
-        notification_destination: crate::im::task_notification::describe_task_policy(&task),
-        task,
-        docs,
-        execution_state: execution.as_ref().map(|value| value.state),
-        execution_error: execution.and_then(|value| value.error),
-        trigger_state,
-        next_execution_at,
-    }))
+    state.task_with_docs(task).await.map(Some)
+}
+
+impl TaskStore {
+    pub(crate) async fn task_with_docs(&self, mut task: Task) -> Result<TaskWithDocs, String> {
+        let docs = build_task_docs(&task.id)?;
+        let trigger_state = if task.effective_trigger().is_command() {
+            let state = self.read_trigger_state(&task.id).await?;
+            task.trigger_timing = crate::task_scheduler::TriggerTiming::from_state(&state);
+            Some(state)
+        } else {
+            None
+        };
+        Ok(TaskWithDocs {
+            projection: project_task(task).await,
+            docs,
+            trigger_state,
+        })
+    }
 }
 
 #[tauri::command]
@@ -5837,10 +6207,13 @@ pub async fn cmd_task_get_run_stats(
         last_duration_ms: None,
         scheduler_status: Some(task.status.as_str().to_string()),
         session_count: task.session_ids.len(),
-        next_execution_at: crate::task_scheduler::next_execution_at(&task)
-            .ok()
-            .flatten()
-            .map(|value| value.timestamp_millis()),
+        next_execution_at: crate::task_scheduler::projected_times(
+            &task,
+            crate::task_scheduler::get_task_scheduler()
+                .is_executing(&id)
+                .await,
+        )
+        .1,
     };
 
     if let Some(last) = task.last_execution.as_ref() {
@@ -5920,8 +6293,9 @@ mod tests {
             .await
     }
 
-    fn sample_direct_input(ws: &Path) -> TaskCreateDirectInput {
+    pub(super) fn sample_direct_input(ws: &Path) -> TaskCreateDirectInput {
         TaskCreateDirectInput {
+            options: Default::default(),
             name: "升级 openclaw lark 适配器".to_string(),
             executor: TaskExecutor::Agent,
             description: None,
@@ -5952,10 +6326,550 @@ mod tests {
         }
     }
 
+    fn image_task_fixture() -> (tempfile::TempDir, TaskStore, TaskCreateDirectInput) {
+        ensure_test_docs_root();
+        let scratch = crate::workspace_files::test_support::make_test_workspace("task_inputs");
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        let attachment = store.data_dir().join("attachments/pending");
+        fs::create_dir_all(&attachment).unwrap();
+        image::RgbaImage::new(1, 1).save(attachment.join("one.png")).unwrap();
+        input.options.image_refs = vec!["pending/one.png".into()];
+        (dir, store, input)
+    }
+
+    #[tokio::test]
+    async fn scheduled_images_are_scoped_per_task_and_survive_reopen() {
+        let (dir, store, mut input) = image_task_fixture();
+        let source = store.data_dir().join("attachments/pending/one.png");
+        let image = fs::read(&source).unwrap();
+        input.options.image_refs.push("pending/one.png".into());
+        let first = store.create_direct(input.clone()).await.unwrap();
+        input.options.creation = Some(automation::Creation {
+            key_digest: "desktop-image:two".into(),
+            request_digest: "two".into(),
+            target_at: None,
+        });
+        let second = store.create_direct(input).await.unwrap();
+        assert_ne!(first.id, second.id);
+        drop(store);
+        fs::remove_file(source).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let recovered = store.find_creation("desktop-image:two", Some("personal")).await.unwrap();
+        assert_eq!(recovered.id, second.id);
+        for id in [first.id, second.id] {
+            let task = store.get(&id).await.unwrap();
+            let prefix = format!("myagents_files/tasks/{id}/inputs");
+            let prompt = compose_dispatch_prompt(&task).unwrap();
+            assert!(prompt.starts_with("执行任务：跑通 v2.4"));
+            let refs = [format!("{prefix}/01.png"), format!("{prefix}/02.png")];
+            assert!(prompt.contains(&format!("@{} @{}", refs[0], refs[1])));
+            assert_eq!(compose_dispatch_prompt(&task).unwrap(), prompt);
+            assert_eq!(fs::read_dir(dir.path().join(&prefix)).unwrap().count(), 2);
+            for path in refs {
+                assert_eq!(fs::read(dir.path().join(path)).unwrap(), image);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_images_rollback_on_missing_invalid_or_uncommitted_inputs() {
+        let (dir, store, mut input) = image_task_fixture();
+        let attachment = store.data_dir().join("attachments/pending");
+        input.options.image_refs.push("pending/two.png".into());
+        assert!(store.create_direct(input.clone()).await.unwrap_err().contains("Attachment not found"));
+        fs::write(attachment.join("two.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        assert!(store.create_direct(input.clone()).await.unwrap_err().contains("Cannot read task image 2"));
+
+        // Fail the final JSONL rename after the image and task.md have been written.
+        input.options.image_refs.pop();
+        fs::create_dir(&store.jsonl_path).unwrap();
+        assert!(store.create_direct(input).await.unwrap_err().contains("rename tasks.jsonl"));
+        assert!(store.inner.read().await.is_empty());
+        assert!(attachment.join("one.png").exists());
+        let tasks = dir.path().join("myagents_files/tasks");
+        for entry in fs::read_dir(tasks).unwrap() {
+            assert!(!entry.unwrap().path().join("inputs/01.png").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_replay_checks_task_scope_before_returning_a_previous_result() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let grant = format!("bound:main:{}", "a".repeat(64));
+        let create = |key: &str, scope: &str, request: &str| {
+            let mut input = sample_direct_input(dir.path());
+            input.options.creation = Some(automation::Creation {
+                key_digest: key.into(),
+                request_digest: request.into(),
+                target_at: None,
+            });
+            store.create_direct_with_history(
+                input, TransitionActor::Agent, Some(TransitionSource::Cli), Some(scope.into()),
+            )
+        };
+        let personal = create("new", "personal", "request").await.unwrap();
+        assert!(store.find_creation("new", Some(&grant)).await.is_none());
+        assert!(store.find_creation("new", None).await.is_none());
+        for request in ["request", "different"] {
+            let error = create("new", &grant, request).await.unwrap_err();
+            assert!(error.contains("TASK_SCOPE_DENIED"));
+        }
+        assert_eq!(create("new", "personal", "request").await.unwrap().id, personal.id);
+        let old = create("legacy", &grant, "request").await.unwrap();
+        for scope in [grant.as_str(), "personal"] {
+            assert_eq!(store.find_creation("legacy", Some(scope)).await.unwrap().id, old.id);
+            let replay = create("legacy", scope, "request").await.unwrap();
+            assert_eq!(replay.id, old.id);
+            assert_eq!(replay.history_scope, old.history_scope);
+        }
+        assert_eq!(store.list(TaskListFilter::default()).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn automation_preview_concurrency_replay_and_conflict() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Scheduled;
+        input.dispatch_at = Some(now_ms() + 60000);
+        input.options.creation = Some(automation::Creation {
+            key_digest: "caller-key".into(),
+            request_digest: "same-action".into(),
+            target_at: input.dispatch_at,
+        });
+        input.options.dry_run = true;
+        store.create_direct(input.clone()).await.unwrap();
+        assert!(store.list(TaskListFilter::default()).await.is_empty());
+        input.options.dry_run = false;
+        let (first, second) = tokio::join!(
+            store.create_direct(input.clone()),
+            store.create_direct(input.clone())
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_eq!(first.id, second.id);
+        assert_ne!(
+            first.automation.unwrap().replayed,
+            second.automation.unwrap().replayed
+        );
+        assert_eq!(store.list(TaskListFilter::default()).await.len(), 1);
+        input.options.creation.as_mut().unwrap().request_digest = "different".into();
+        assert!(store
+            .create_direct(input)
+            .await
+            .unwrap_err()
+            .contains("IDEMPOTENCY_CONFLICT"));
+    }
+
+    #[tokio::test]
+    async fn automation_turn_replay_and_settlement_keep_one_target_and_usage() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Scheduled;
+        input.dispatch_at = Some(now_ms() + 60_000);
+        let id = store.create_direct(input).await.unwrap().id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let action = automation::TurnAction {
+            after_minutes: Some(20),
+            dispatch_at: None,
+            progress: Some("Build 42".into()),
+            exit_reason: None,
+        };
+        assert!(store
+            .request_turn_with_control_held(&id, "a", action.clone())
+            .await
+            .unwrap_err()
+            .contains("LIMIT_REQUIRED"));
+        let mut patch = empty_update_input(&id);
+        patch.end_conditions = Some(TaskEndConditions {
+            max_executions: Some(2),
+            ..Default::default()
+        });
+        store.update_from_editor(patch).await.unwrap();
+        store
+            .append_session_and_claim_pending_comments(
+                &id,
+                "test-session",
+                TaskExecutionTrigger::Scheduled,
+            )
+            .await
+            .unwrap();
+        let (first, changed) = store
+            .request_turn_with_control_held(&id, "a", action.clone())
+            .await
+            .unwrap();
+        assert!(changed);
+        let target = first.pending_turn().unwrap().target_at;
+        let (second, changed) = store
+            .request_turn_with_control_held(&id, "a", action.clone())
+            .await
+            .unwrap();
+        assert!(!changed);
+        assert_eq!(target, second.pending_turn().unwrap().target_at);
+        assert!(store
+            .request_turn_with_control_held(&id, "b", action.clone())
+            .await
+            .is_err());
+        let result = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                successful_settlement(),
+                Some(TaskExecutionTerminalTransition {
+                    status: TaskStatus::Done,
+                    message: "done".into(),
+                    source: TransitionSource::Scheduler,
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, TaskStatus::Running);
+        assert_eq!(result.execution_count, 1);
+        assert_eq!(result.dispatch_at, target);
+        assert!(result.pending_turn().is_none());
+        assert_eq!(
+            result.automation.unwrap().progress.as_deref(),
+            Some("Build 42")
+        );
+        assert!(store
+            .request_turn_with_control_held(&id, "b", action)
+            .await
+            .unwrap_err()
+            .contains("RESCHEDULE_LIMIT"));
+
+        drop(store);
+        let restarted = TaskStore::new(dir.path().join("data"));
+        let waiting = restarted.get(&id).await.unwrap();
+        assert_eq!(waiting.status, TaskStatus::Running);
+        assert_eq!(waiting.execution_count, 1);
+        assert_eq!(waiting.dispatch_at, target);
+        assert_eq!(
+            crate::task_scheduler::next_execution_at(&waiting)
+                .unwrap()
+                .map(|next| next.timestamp_millis()),
+            target
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_preserves_first_interval_after_manual_execution() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(60);
+        let first = Utc::now() + chrono::Duration::hours(4);
+        input.start_at = Some(first.to_rfc3339());
+        let id = store.create_direct(input).await.unwrap().id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        store
+            .append_session_and_claim_pending_comments(
+                &id,
+                "test-session",
+                TaskExecutionTrigger::Manual,
+            )
+            .await
+            .unwrap();
+        let before = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Manual,
+                TaskStatus::Running,
+                successful_settlement(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::task_scheduler::next_execution_at(&before).unwrap(),
+            Some(first)
+        );
+        drop(store);
+
+        let restarted = TaskStore::new(dir.path().join("data"));
+        let after = restarted.get(&id).await.unwrap();
+        assert_eq!(after.execution_count, 1);
+        assert_eq!(after.last_executed_at, before.last_executed_at);
+        assert_eq!(after.last_scheduled_at, None);
+        assert_eq!(
+            crate::task_scheduler::next_execution_at(&after).unwrap(),
+            Some(first)
+        );
+        let mut patch = empty_update_input(&id);
+        patch.start_at = Some((first + chrono::Duration::hours(1)).to_rfc3339());
+        restarted.update_from_editor(patch).await.unwrap();
+    }
+
+    #[test]
+    fn automation_writes_default_to_no_exit_without_rewriting_history() {
+        let patch: TaskUpdateInput =
+            serde_json::from_str(r#"{"id":"t","endConditions":{"maxExecutions":3}}"#).unwrap();
+        assert!(!patch.end_conditions.unwrap().ai_can_exit);
+        assert!(serde_json::from_str::<TaskUpdateInput>(
+            r#"{"id":"t","endConditions":{"maxExecution":3}}"#
+        )
+        .is_err());
+        let old: TaskEndConditions = serde_json::from_str(r#"{"maxExecutions":3}"#).unwrap();
+        assert!(old.ai_can_exit);
+    }
+
+    #[tokio::test]
+    async fn automation_preserves_anchor_and_budget_and_rejects_destructive_clock_edit() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(30);
+        input.options.first_after_interval = true;
+        input.end_conditions = Some(TaskEndConditions {
+            max_executions: Some(3),
+            ..Default::default()
+        });
+        let id = store.create_direct(input).await.unwrap().id;
+        let (running, _) = store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Stopped,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let mut patch = empty_update_input(&id);
+        patch.interval_minutes = Some(15);
+        let changed = store.update(patch).await.unwrap();
+        assert_eq!(changed.start_at, running.start_at);
+        assert_eq!(changed.last_scheduled_at, running.last_scheduled_at);
+        assert_eq!(changed.end_conditions, running.end_conditions);
+        let mut invalid = empty_update_input(&id);
+        invalid.execution_mode = Some(TaskExecutionMode::Once);
+        let app = crate::task_application::TaskApplication::new(&store,None);
+        assert!(app.update_waiting(invalid.clone()).await.unwrap_err().to_string().contains("TASK_BUDGET_INVALID"));
+        assert!(store
+            .update(invalid)
+            .await
+            .unwrap_err()
+            .contains("TASK_BUDGET_INVALID"));
+        assert_eq!(store.get(&id).await.unwrap().interval_minutes, Some(15));
+    }
+
+    #[tokio::test]
+    async fn managed_reconcile_cannot_bypass_ordinary_task_timing_guards() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.interval_minutes = Some(30);
+        let id = store.create_direct(input).await.unwrap().id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let before = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                successful_settlement(),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut patch = empty_update_input(&id);
+        patch.start_at = Some("2099-01-01T00:00:00Z".to_string());
+        assert!(store
+            .reconcile_managed_task(&id, |_| panic!("ordinary task"))
+            .await
+            .is_err());
+        for edit in [
+            patch,
+            TaskUpdateInput {
+                id: id.clone(),
+                first_after_interval: Some(true),
+                ..Default::default()
+            },
+        ] {
+            let error = store.update_from_editor(edit).await.unwrap_err();
+            assert!(
+                error.contains("the first interval has already fired"),
+                "{error}"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(store.get(&id).await.unwrap()).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn automation_switching_to_fresh_sessions_clears_the_fixed_policy() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut row = store.create_direct(sample_direct_input(dir.path())).await.unwrap();
+        let id = row.id.clone();
+        row.run_mode = Some(TaskRunMode::SingleSession);
+        row.preselected_session_id = Some("source".into());
+        row.permission_mode = Some("auto".into());
+        row.runtime = None;
+        row.automation.get_or_insert_with(Default::default).fixed_session = true;
+        store.inner.write().await.insert(id.clone(), row);
+        let check = TaskPermissionCheck {
+            session_id: Some("source".into()),
+            previous_mode: Some("auto".into()),
+            previous_session_id: Some("source".into()),
+            previous_runtime: None,
+        };
+        for invalid in [
+            TaskPermissionCheck { session_id: Some("other".into()), ..check.clone() },
+            TaskPermissionCheck { previous_mode: Some("plan".into()), ..check.clone() },
+            TaskPermissionCheck { previous_session_id: Some("other".into()), ..check.clone() },
+            TaskPermissionCheck { previous_runtime: Some("builtin".into()), ..check },
+        ] {
+            let mut stale = empty_update_input(&id);
+            stale.permission_mode = Some("auto".into());
+            stale.preselected_session_id = Some("source".into());
+            stale.permission_check = Some(invalid);
+            assert!(store.update(stale).await.unwrap_err().contains("TASK_TARGET_CHANGED"));
+        }
+        let mut patch = empty_update_input(&id);
+        patch.run_mode = Some(TaskRunMode::NewSession);
+        let updated = store.update_from_editor(patch).await.unwrap();
+        assert!(!updated.automation.unwrap().fixed_session);
+        assert!(updated.preselected_session_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn automation_admission_is_durable_until_settled_and_preserves_stop() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let id = store
+            .create_direct(sample_direct_input(dir.path()))
+            .await
+            .unwrap()
+            .id;
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Running,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            store
+                .append_session_and_claim_pending_comments(
+                    &id,
+                    "session",
+                    TaskExecutionTrigger::Scheduled,
+                )
+                .await
+                .unwrap();
+        }
+        store
+            .update_status(status_input(
+                &id,
+                TaskStatus::Stopped,
+                TransitionActor::User,
+                None,
+            ))
+            .await
+            .unwrap();
+        let stopped = store.get(&id).await.unwrap();
+        assert_eq!(stopped.execution_count, 0);
+        assert_eq!(
+            stopped.automation.unwrap().admitted_trigger,
+            Some(TaskExecutionTrigger::Scheduled)
+        );
+        let charged = store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Stopped,
+                TaskExecutionSettlement {
+                    success: false,
+                    result: None,
+                    ..successful_settlement()
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(charged.last_execution.as_ref().unwrap().notification.is_none());
+        assert_eq!(charged.status, TaskStatus::Stopped);
+        assert_eq!(charged.execution_count, 1);
+        assert_eq!(charged.automation.unwrap().admitted_trigger, None);
+        assert!(store
+            .settle_execution_if_status(
+                &id,
+                None,
+                TaskExecutionTrigger::Scheduled,
+                TaskStatus::Running,
+                successful_settlement(),
+                None
+            )
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     fn successful_settlement() -> TaskExecutionSettlement {
         TaskExecutionSettlement {
-            result: String::new(),
+            explicit_sends: Vec::new(),
+            admitted: true,
+            result: Some(String::new()),
             success: true,
+            interrupted: false,
             duration_ms: 12,
             session_id: Some("test-session".to_string()),
             error: None,
@@ -5979,6 +6893,11 @@ mod tests {
 
     fn empty_update_input(id: &str) -> TaskUpdateInput {
         TaskUpdateInput {
+            require_activation: false,
+            permission_check: None,
+            first_after_interval: None,
+            fixed_session: None,
+            budget_patch: None,
             id: id.to_string(),
             name: None,
             executor: None,
@@ -6416,6 +7335,7 @@ mod tests {
         let store = TaskStore::new(data);
 
         assert!(store.list(TaskListFilter::default()).await.is_empty());
+        assert!(store.list_for_display(TaskListFilter::default()).await.is_err());
         let error = store
             .create_direct(sample_direct_input(&ws))
             .await
@@ -6432,6 +7352,7 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         let data = dir.path().join("data");
         let store = TaskStore::new(data.clone());
+        assert!(store.list_for_display(TaskListFilter::default()).await.unwrap().is_empty());
         let task = store.create_direct(sample_direct_input(&ws)).await.unwrap();
         let mut future = serde_json::to_value(task).unwrap();
         future["notification"] = serde_json::json!({"version": 999, "futureRule": {"opaque": true}});
@@ -6439,7 +7360,7 @@ mod tests {
         let path = data.join("tasks.jsonl");
         std::fs::write(&path, &original).unwrap();
         let reloaded = TaskStore::new(data);
-        assert!(reloaded.list(TaskListFilter::default()).await.is_empty());
+        assert!(reloaded.list_for_display(TaskListFilter::default()).await.is_err());
         assert!(reloaded.create_direct(sample_direct_input(&ws)).await.unwrap_err().contains("read-only"));
         assert_eq!(std::fs::read_to_string(path).unwrap(), original);
     }
@@ -6465,6 +7386,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(imported.execution_count, 5);
+        assert_eq!(imported.last_scheduled_at, Some(100));
 
         let current = store
             .settle_execution_if_status(
@@ -6485,6 +7407,36 @@ mod tests {
 
         assert_eq!(after_restart.execution_count, current.execution_count);
         assert_eq!(after_restart.last_executed_at, current.last_executed_at);
+        assert_eq!(after_restart.last_scheduled_at, current.last_scheduled_at);
+    }
+
+    #[tokio::test]
+    async fn reimport_does_not_restore_the_old_timer_after_switching_to_an_interval() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(dir.path());
+        input.execution_mode = TaskExecutionMode::Recurring;
+        input.cron_expression = Some("0 9 * * *".into());
+        let id = Uuid::new_v4().to_string();
+        store
+            .create_migrated_with_id(id.clone(), input, TaskStatus::Stopped, "migrated".into())
+            .await.unwrap();
+        let imported = store.import_legacy_execution_state(&id, 1, Some(100), Some("old"))
+            .await.unwrap();
+        assert!(imported.last_scheduled_at.is_some());
+        let mut patch = empty_update_input(&id);
+        patch.interval_minutes = Some(60);
+        patch.start_at = Some((Utc::now() + chrono::Duration::hours(4)).to_rfc3339());
+        let changed = store.update(patch).await.unwrap();
+        assert_eq!(changed.last_scheduled_at, None);
+        drop(store);
+        let reopened = TaskStore::new(dir.path().join("data"));
+        let current = reopened.import_legacy_execution_state(&id, 1, Some(100), Some("old"))
+            .await.unwrap();
+        assert_eq!(current.last_scheduled_at, None);
+        assert_eq!(current.start_at, changed.start_at);
+        assert_eq!(current.last_executed_at, Some(100));
     }
 
     #[tokio::test]
@@ -6585,6 +7537,11 @@ mod tests {
 
         assert_eq!(manual.last_scheduled_at, scheduled.last_scheduled_at);
         assert!(manual.last_executed_at >= scheduled.last_executed_at);
+        drop(store);
+        let restarted = TaskStore::new(dir.path().join("data"));
+        let after = restarted.get(&task.id).await.unwrap();
+        assert_eq!(after.last_scheduled_at, scheduled.last_scheduled_at);
+        assert_eq!(after.last_executed_at, manual.last_executed_at);
     }
 
     #[tokio::test]
@@ -6605,8 +7562,11 @@ mod tests {
                     TaskExecutionTrigger::Scheduled,
                     current.status,
                     TaskExecutionSettlement {
-                        result: String::new(),
+                        explicit_sends: Vec::new(),
+                        admitted: true,
+                        result: Some(String::new()),
                         success: false,
+                        interrupted: false,
                         duration_ms: attempt,
                         session_id: Some(format!("failed-{attempt}")),
                         error: Some("temporary failure".to_string()),
@@ -6621,6 +7581,9 @@ mod tests {
         assert_eq!(current.execution_count, 4);
         assert_eq!(current.last_execution.as_ref().unwrap().duration_ms, 4);
         assert!(!current.last_execution.as_ref().unwrap().success);
+        let legacy = serde_json::to_value(&current.last_execution).unwrap();
+        assert!(legacy.get("interrupted").is_none());
+        assert!(!serde_json::from_value::<TaskLastExecution>(legacy).unwrap().interrupted);
 
         let recovered = store
             .settle_execution_if_status(
@@ -6756,10 +7719,8 @@ mod tests {
             .unwrap();
         assert_eq!(replay.execution_count, 1);
         assert_eq!(replay.status, TaskStatus::Done);
-        recovered
-            .settle_pending_activation(&task.id, "build-319")
-            .await
-            .unwrap();
+        let state = recovered.cancel_pending_activation(&task.id).await.unwrap();
+        assert!(state.recent_event_ids.iter().any(|entry| entry.id == "build-319"));
         assert!(recovered
             .read_trigger_state(&task.id)
             .await
@@ -7409,7 +8370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn editor_drops_recurring_limits_for_both_one_shot_modes() {
+    async fn editor_preserves_limits_for_scheduled_one_shots() {
         ensure_test_docs_root();
         let dir = tempdir().unwrap();
         let store = TaskStore::new(dir.path().join("data"));
@@ -7429,7 +8390,14 @@ mod tests {
                 edit.dispatch_at = Some(now_ms() + 60_000);
             }
             let saved = store.update_from_editor(edit).await.unwrap();
-            assert_eq!(saved.end_conditions, None);
+            assert_eq!(
+                saved.end_conditions,
+                if mode == TaskExecutionMode::Once {
+                    None
+                } else {
+                    task.end_conditions.clone()
+                }
+            );
             assert_eq!(saved.execution_count, task.execution_count);
         }
     }
@@ -7524,6 +8492,11 @@ mod tests {
 
         let err = store
             .update(TaskUpdateInput {
+                require_activation: false,
+                permission_check: None,
+                first_after_interval: None,
+                fixed_session: None,
+                budget_patch: None,
                 id: created.id.clone(),
                 name: Some("new".to_string()),
                 executor: None,
@@ -7572,10 +8545,14 @@ mod tests {
         std::fs::create_dir_all(&next_ws).unwrap();
         let data_dir = dir.path().join("data");
         let store = TaskStore::new(data_dir.clone());
-        let created = store
-            .create_direct(sample_direct_input(&original_ws))
-            .await
-            .unwrap();
+        let mut input = sample_direct_input(&original_ws);
+        input.notification = Some(NotificationConfig {
+            primary_session: Some(true),
+            primary_team_agent_id: Some("old-team".into()),
+            ..Default::default()
+        });
+        let created = store.create_direct(input).await.unwrap();
+        assert_eq!(created.notification.as_ref().unwrap().primary_session, Some(true));
 
         let mut id_only = empty_update_input(&created.id);
         id_only.workspace_id = Some("ws-next".to_string());
@@ -7606,6 +8583,8 @@ mod tests {
         assert_eq!(updated.workspace_path, next_ws.to_string_lossy());
 
         let reloaded = TaskStore::new(data_dir).get(&created.id).await.unwrap();
+        assert_eq!(reloaded.notification.as_ref().unwrap().primary_session, Some(false));
+        assert!(reloaded.notification.as_ref().unwrap().primary_team_agent_id.is_none());
         assert_eq!(reloaded.workspace_id, "ws-next");
         assert_eq!(reloaded.workspace_path, next_ws.to_string_lossy());
     }
@@ -7646,7 +8625,7 @@ mod tests {
             let first = store.update(first_writer).await.unwrap();
             assert_eq!(first.run_mode, Some(TaskRunMode::NewSession));
             assert!(first.preselected_session_id.is_none());
-            assert!(first.trigger.is_none());
+            assert_eq!(first.trigger.as_ref(), Some(&command_trigger));
 
             // A second full editor still holds the old recurring snapshot. It
             // must submit that structural discriminator alongside its dependent
@@ -7982,6 +8961,8 @@ mod tests {
 
     #[test]
     fn ambiguous_exact_stop_keeps_the_durable_pending_activation() {
+        assert!(should_cancel_pending_after_transition(TaskStatus::Done, true, true));
+        assert!(!should_cancel_pending_after_transition(TaskStatus::Done, true, false));
         assert!(!should_cancel_pending_after_transition(
             TaskStatus::Stopped,
             true,
@@ -8207,6 +9188,48 @@ mod tests {
     }
 
     #[test]
+    fn browser_task_override_excludes_only_the_two_presets() {
+        assert!(validate_browser_selection(None, None).is_ok());
+        assert!(validate_browser_selection(None, Some(&[])).is_ok());
+        let custom = ["playwright".into(), "myagents-browser-custom".into()];
+        assert!(validate_browser_selection(None, Some(&custom)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn browser_task_override_allows_unrelated_edits_until_a_legacy_conflict_is_fixed() {
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut input = sample_direct_input(&ws);
+        let both = vec!["playwright".to_string(), "myagents-browser".to_string()];
+        input.mcp_enabled_servers = Some(both.clone());
+        assert!(store.create_direct(input).await.is_err());
+        let mut legacy = sample_direct_input(&ws);
+        legacy.mcp_enabled_servers = Some(both.clone());
+        let task = store
+            .create_migrated(legacy, TaskStatus::Todo, "historical fixture".into())
+            .await
+            .unwrap();
+        let mut update = empty_update_input(&task.id);
+        let mut with_custom = both.clone();
+        with_custom.push("custom".into());
+        update.mcp_enabled_servers = Some(with_custom.clone());
+        let saved = store.update(update).await.unwrap();
+        assert_eq!(saved.mcp_enabled_servers, Some(with_custom));
+
+        let mut repair = empty_update_input(&task.id);
+        repair.mcp_enabled_servers = Some(vec!["playwright".into()]);
+        store.update(repair).await.unwrap();
+        let mut reintroduce = empty_update_input(&task.id);
+        reintroduce.mcp_enabled_servers = Some(both);
+        assert!(store.update(reintroduce).await.is_err());
+        let saved = store.get(&task.id).await.unwrap();
+        assert_eq!(saved.mcp_enabled_servers, Some(vec!["playwright".into()]));
+    }
+
+    #[test]
     fn normalize_mcp_override_preserves_explicit_empty() {
         assert_eq!(normalize_mcp_override(None), None);
         assert_eq!(normalize_mcp_override(Some(vec![])), Some(vec![]));
@@ -8245,6 +9268,11 @@ mod tests {
 
         let err = store
             .update(TaskUpdateInput {
+                require_activation: false,
+                permission_check: None,
+                first_after_interval: None,
+                fixed_session: None,
+                budget_patch: None,
                 id: created.id.clone(),
                 name: None,
                 executor: None,
@@ -8654,6 +9682,8 @@ mod tests {
         let projection = TaskProjection::new(
             task,
             Some(crate::task_scheduler::TaskExecutionProjection {
+                usage_at_admission: None,
+                admission: None,
                 state: crate::task_scheduler::TaskExecutionState::StopFailed,
                 error: Some("stop failed".to_string()),
             }),
@@ -8796,7 +9826,11 @@ mod tests {
         assert_eq!(store.get(&task.id).await.unwrap().status, TaskStatus::Todo);
 
         let (_, claimed) = store
-            .append_session_and_claim_pending_comments(&task.id, "session-exact")
+            .append_session_and_claim_pending_comments(
+                &task.id,
+                "session-exact",
+                TaskExecutionTrigger::Scheduled,
+            )
             .await
             .unwrap();
         assert_eq!(
@@ -9006,11 +10040,20 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
 
         let error = store
-            .append_session_and_claim_pending_comments(&task.id, "session-new")
+            .append_session_and_claim_pending_comments(
+                &task.id,
+                "session-new",
+                TaskExecutionTrigger::Scheduled,
+            )
             .await
             .unwrap_err();
         assert!(error.contains("injected acceptance comment persist failure"));
-        assert!(store.get(&task.id).await.unwrap().session_ids.is_empty());
+        let admitted = store.get(&task.id).await.unwrap();
+        assert!(admitted.session_ids.is_empty());
+        assert_eq!(
+            admitted.automation.unwrap().admitted_trigger,
+            Some(TaskExecutionTrigger::Scheduled)
+        );
         let page = store.list_comments(&task.id, None, 50).await.unwrap();
         let unchanged = page
             .items
@@ -9321,7 +10364,7 @@ mod tests {
         input.notification = Some(NotificationConfig { desktop: false, im: Some(NotificationTarget::RecentPrivate { target: RecentPrivate::Agent { agent_id: "fixture-agent".into() } }), ..Default::default() });
         let created = store.create_direct(input).await.unwrap();
         let (created, _) = store.update_status(status_input(&created.id, TaskStatus::Running, TransitionActor::User, Some(TransitionSource::Ui))).await.unwrap();
-        let mut settlement = successful_settlement(); settlement.result = "Business result".into();
+        let mut settlement = successful_settlement(); settlement.result = Some("Business result".into());
         // Force a disk failure without global hooks or a real profile.
         let path = store.jsonl_path.clone();
         let original = std::fs::read(&path).unwrap();
@@ -9361,6 +10404,165 @@ mod tests {
         assert!(rebuilt.mutate_notification(&created.id, &d.id, Some(attempt), |_| Ok(())).await.is_err());
         rebuilt.operate_notification(&created.id, &d.id, "cancel").await.unwrap();
         assert_eq!(rebuilt.get(&created.id).await.unwrap().execution_count, 1);
+    }
+
+    #[tokio::test]
+    async fn notification_same_session_sends_once_and_persists_the_platform_receipt() {
+        use crate::im::{
+            channel_messaging::ChannelTarget, channel_send::SendProgress,
+            types::ChannelDeliveryMode,
+        };
+        use notification::{ConversationRef, DeliveryState, NotificationTarget};
+        use notification_worker::deliver_execution_text;
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut task = store.create_direct(sample_direct_input(&ws)).await.unwrap();
+        let target = ChannelTarget {
+            channel_id: "channel".into(),
+            target_type: "user".into(),
+            id_type: "open_id".into(),
+            id: "recipient".into(),
+        };
+        for (case, expected) in [
+            ("current", DeliveryState::Sent),
+            ("auto", DeliveryState::Sent),
+            ("implicit", DeliveryState::Suppressed),
+            ("partial", DeliveryState::Partial),
+            ("unknown", DeliveryState::Unknown),
+            ("refused", DeliveryState::Failed),
+            ("already-sent", DeliveryState::Sent),
+            ("other-peer", DeliveryState::Sent),
+            ("still-sending", DeliveryState::Unknown),
+        ] {
+            let address = ConversationRef {
+                channel_id: "channel".into(),
+                session_key: "private:peer".into(),
+            };
+            task.notification = Some(NotificationConfig {
+                desktop: false,
+                im: Some(NotificationTarget::Conversation {
+                    address: address.clone(),
+                }),
+                source: Some(
+                    if case == "implicit" {
+                        "conversation"
+                    } else {
+                        "current"
+                    }
+                    .into(),
+                ),
+                ..Default::default()
+            });
+            let mut other = target.clone();
+            if case == "other-peer" {
+                other.id = "someone-else".into();
+            }
+            let text = if matches!(case, "already-sent" | "other-peer" | "still-sending") {
+                "report"
+            } else {
+                "progress"
+            };
+            let pending = case == "still-sending";
+            let receipts = vec![notification::ExplicitTextReceipt {
+                key: notification::receipt_key(&other, text),
+                state: if pending {
+                    DeliveryState::Unknown
+                } else {
+                    DeliveryState::Sent
+                },
+                ids: if pending {
+                    vec![]
+                } else {
+                    vec!["manual".into()]
+                },
+                accepted: usize::from(!pending),
+            }];
+            notification::record_execution_event(
+                &mut task,
+                None,
+                Some(("report", Some("session"))),
+                receipts,
+            )
+            .unwrap();
+            let d = task.notification_deliveries.last_mut().unwrap();
+            d.target = Some(address);
+            let delivery_id = d.id.clone();
+            TaskStore::persist_locked(
+                &store.jsonl_path,
+                &HashMap::from([(task.id.clone(), task.clone())]),
+            )
+            .unwrap();
+            let store = TaskStore::new(dir.path().join("data"));
+            // Loading clears stale waiting attempts. Claim only after recovery,
+            // just as the worker would on the next scan.
+            let delivery = store
+                .mutate_notification(&task.id, &delivery_id, None, |d| {
+                    d.attempt_id = Some("attempt".into());
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            let mode = if case == "auto" {
+                ChannelDeliveryMode::Auto
+            } else {
+                ChannelDeliveryMode::ToolOnly
+            };
+            let send = || async {
+                assert!(!matches!(
+                    case,
+                    "implicit" | "already-sent" | "still-sending"
+                ));
+                let current = store.get(&task.id).await.unwrap();
+                assert_eq!(
+                    current.notification_deliveries.last().unwrap().state,
+                    DeliveryState::Sending
+                );
+                let progress = SendProgress {
+                    accepted: 1,
+                    ids: vec!["platform".into()],
+                };
+                match case {
+                    "partial" => Err((progress, "connection lost".into())),
+                    "unknown" => Err((SendProgress::default(), "timeout".into())),
+                    "refused" => Err((SendProgress::default(), "Feishu API error code 42".into())),
+                    _ => Ok(progress),
+                }
+            };
+            assert!(deliver_execution_text(
+                &store, &task.id, &delivery, "wrong", &target, mode, send
+            )
+            .await
+            .is_err());
+            deliver_execution_text(&store, &task.id, &delivery, "session", &target, mode, send)
+                .await
+                .unwrap();
+            assert!(deliver_execution_text(
+                &store, &task.id, &delivery, "session", &target, mode, send
+            )
+            .await
+            .is_err());
+            let reloaded = TaskStore::new(dir.path().join("data"))
+                .get(&task.id)
+                .await
+                .unwrap();
+            let settled = reloaded.notification_deliveries.last().unwrap();
+            assert_eq!(settled.state, expected, "{case}");
+            if matches!(expected, DeliveryState::Sent | DeliveryState::Partial) {
+                assert_eq!(
+                    settled.message_ids,
+                    vec![if case == "already-sent" {
+                        "manual"
+                    } else {
+                        "platform"
+                    }]
+                );
+                assert_eq!(settled.accepted_parts, 1);
+            }
+            task = reloaded;
+        }
     }
 
     #[tokio::test]
@@ -9438,6 +10640,72 @@ mod tests {
         assert!(recovered.notification_deliveries[0].prepared_text.is_none());
         assert_eq!(recovered.execution_count, 0);
         assert_eq!(store.get(&task.id).await.unwrap().execution_count, 0);
+    }
+
+    #[tokio::test]
+    async fn notification_scan_only_claims_due_live_deliveries_and_rechecks_attempts() {
+        use notification::*;
+        ensure_test_docs_root();
+        let dir = tempdir().unwrap();
+        let store = TaskStore::new(dir.path().join("data"));
+        let mut task = store.create_direct(sample_direct_input(dir.path())).await.unwrap();
+        let idle = fs::metadata(&store.jsonl_path).unwrap().modified().unwrap();
+        assert!(store.due_notifications(now_ms()).await.is_empty());
+        assert_eq!(fs::metadata(&store.jsonl_path).unwrap().modified().unwrap(), idle);
+        task.notification = Some(NotificationConfig {
+            im: Some(NotificationTarget::RecentPrivate {
+                target: RecentPrivate::Agent { agent_id: "fixture".into() },
+            }),
+            ..Default::default()
+        });
+        record_event(&mut task, None, Some(("result", Some("session"))));
+        let mut template = task.notification_deliveries.pop().unwrap();
+        let now = now_ms();
+        for (id, state, age, attempt, retry) in [
+            ("due", DeliveryState::Waiting, 0, false, Some(now)),
+            ("offline", DeliveryState::Waiting, 0, false, Some(now + 60_000)),
+            ("prepared", DeliveryState::Prepared, 0, false, None),
+            ("claimed", DeliveryState::Waiting, 30_000, true, None),
+            ("interrupted", DeliveryState::Prepared, 30_001, true, None),
+            ("admitting", DeliveryState::Sending, 360_000, true, None),
+            ("unknown", DeliveryState::Sending, 360_001, true, None),
+            ("missing-attempt", DeliveryState::Preparing, 360_001, false, None),
+            ("sent", DeliveryState::Sent, 400_000, false, None),
+        ] {
+            template.id = id.into();
+            template.state = state;
+            template.updated_at = now - age;
+            template.attempt_id = attempt.then(|| id.into());
+            template.retry_at = retry;
+            template.prepared_text = (state == DeliveryState::Prepared).then(|| "prepared".into());
+            task.notification_deliveries.push(template.clone());
+        }
+        let mut deleted = task.clone();
+        deleted.id = "deleted".into();
+        deleted.deleted = true;
+        {
+            let mut inner = store.inner.write().await;
+            inner.insert(deleted.id.clone(), deleted);
+            inner.insert(task.id.clone(), task);
+        }
+        let due = store.due_notifications(now).await;
+        assert_eq!(
+            due.iter().map(|d| d.delivery_id.as_str()).collect::<Vec<_>>(),
+            ["due", "prepared", "interrupted", "unknown", "missing-attempt"]
+        );
+        let first = store.claim_notification(&due[0]).await.unwrap();
+        assert!(first.attempt_id.is_some());
+        assert!(store.claim_notification(&due[0]).await.is_err());
+        let second = store.claim_notification(&due[1]).await.unwrap();
+        assert!(second.attempt_id.is_some());
+        let retry = store.claim_notification(&due[2]).await.unwrap();
+        assert_eq!(retry.state, DeliveryState::Prepared);
+        assert!(retry.retry_at.unwrap() > now && retry.attempt_id.is_none());
+        for item in &due[3..] {
+            let receipt = store.claim_notification(item).await.unwrap();
+            assert_eq!(receipt.state, DeliveryState::Unknown);
+            assert!(receipt.attempt_id.is_none());
+        }
     }
 
     #[tokio::test]

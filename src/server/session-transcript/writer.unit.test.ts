@@ -18,6 +18,44 @@ function setup(storage?: Partial<TranscriptStorage>) {
 afterEach(() => vi.useRealTimers());
 
 describe('V2 background persistence', () => {
+  it.each(['text', 'metadata'])('waits for a late %s change without losing the in-flight age or bytes', async kind => {
+    vi.useFakeTimers();
+    const { writer, append } = setup();
+    let finish!: () => void;
+    append.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const bytes = writer.diagnostics.queuedBytes;
+    const saving = writer.flushLatest(500);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(writer.diagnostics).toMatchObject({ queuedBytes: 0, unconfirmedBytes: bytes, oldestMs: 100, inFlight: true });
+    if (kind === 'metadata') writer.requestCommit();
+    else writer.observe({ kind: 'text-append', messageId: 'a1', field: 'text', offset: 0, text: 'late' });
+    expect(writer.diagnostics.pendingRevisions).toBe(2);
+    finish();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await saving).toBe(true);
+    expect(writer.status.durableRevision).toBe(2);
+    expect(writer.diagnostics).toMatchObject({ pendingRevisions: 0, oldestMs: 0, unconfirmedBytes: 0 });
+    await writer.close();
+  });
+
+  it('keeps the same retry batch after a missed save deadline, then accepts a new commit', async () => {
+    vi.useFakeTimers();
+    const { writer, append } = setup();
+    const bytes = writer.diagnostics.queuedBytes;
+    append.mockRejectedValueOnce(new Error('busy'));
+    const saving = writer.flushLatest(50);
+    await vi.advanceTimersByTimeAsync(51);
+    expect(await saving).toBe(false);
+    expect(writer.diagnostics).toMatchObject({ unconfirmedBytes: bytes, oldestMs: 51, retryAttempt: 1 });
+    writer.requestCommit();
+    const again = writer.flushLatest(500);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await again).toBe(true);
+    expect(append.mock.calls[1][1]).toBe(append.mock.calls[0][1]);
+    expect(writer.status.durableRevision).toBe(2);
+    await writer.close();
+  });
+
   it('coalesces pending text only, retaining live events and the full revision span', async () => {
     vi.useFakeTimers();
     const { writer, append } = setup();

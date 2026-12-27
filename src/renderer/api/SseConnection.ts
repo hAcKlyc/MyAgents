@@ -247,7 +247,7 @@ export class SseConnection {
         let parsed: unknown;
         try { parsed = JSON.parse(data); } catch { /* legacy string */ }
         if (!isSsePayloadRef(parsed)) {
-            this.handleSseEvent(eventName, data);
+            this.handleSseEvent(eventName, data, parsed);
             return;
         }
         const epoch = this.deliveryEpoch;
@@ -274,9 +274,9 @@ export class SseConnection {
                 // Validate before admission: a corrupt ref must not become a null
                 // business event followed by deltas against an absent baseline.
                 failure = 'ref-json';
-                JSON.parse(body);
+                const payload: unknown = JSON.parse(body);
                 this.payloadAbort = null;
-                this.handleSseEvent(eventName, body);
+                this.handleSseEvent(eventName, body, payload);
                 while (epoch === this.deliveryEpoch && !this.payloadAbort && this.pendingEvents.length > 0) {
                     const next = this.pendingEvents.shift()!;
                     this.pendingBytes -= next.data.length * 2;
@@ -313,7 +313,7 @@ export class SseConnection {
     /**
      * Handle SSE event - parse and emit to handler
      */
-    private handleSseEvent(eventName: string, data: string): void {
+    private handleSseEvent(eventName: string, data: string, parsed: unknown): void {
         if (!this.eventHandler) {
             console.warn(`[SSE ${this.connectionId}] Event received but no handler: ${eventName}`);
             return;
@@ -322,18 +322,13 @@ export class SseConnection {
         const metadata: SseEventMetadata = {
             connectionGeneration: this.connectionGeneration,
         };
-        try {
-            const parsed = JSON.parse(data) as unknown;
-            if (isLiveRevisionEnvelope(parsed)) {
-                this.eventHandler(eventName, parsed.payload, {
-                    ...metadata,
-                    sessionId: parsed.sessionId,
-                    liveRevision: parsed.liveRevision,
-                });
-                return;
-            }
-        } catch {
-            // Plain-string events continue through their existing parser below.
+        if (isLiveRevisionEnvelope(parsed)) {
+            this.eventHandler(eventName, parsed.payload, {
+                ...metadata,
+                sessionId: parsed.sessionId,
+                liveRevision: parsed.liveRevision,
+            });
+            return;
         }
 
         // Handle null-payload events (message-stopped)
@@ -343,39 +338,14 @@ export class SseConnection {
             return;
         }
 
-        // Handle JSON analytics events (message-complete with usage data)
-        if (JSON_ANALYTICS_EVENTS.has(eventName)) {
-            try {
-                const parsed = JSON.parse(data);
-                this.eventHandler(eventName, parsed, metadata);
-            } catch (e) {
-                console.warn(`[SSE ${this.connectionId}] Failed to parse analytics JSON for ${eventName}:`, e);
-                // Still emit event with null so tracking can proceed with defaults
-                this.eventHandler(eventName, null, metadata);
-            }
+        // undefined is the parse-failure sentinel. JSON null is valid.
+        if (JSON_ANALYTICS_EVENTS.has(eventName) || JSON_EVENTS.has(eventName)) {
+            if (parsed === undefined) console.warn('[SSE] Invalid JSON for', eventName);
+            this.eventHandler(eventName, parsed ?? null, metadata);
             return;
         }
-
-        if (JSON_EVENTS.has(eventName)) {
-            try {
-                const parsed = JSON.parse(data);
-                this.eventHandler(eventName, parsed, metadata);
-            } catch (e) {
-                console.warn(`[SSE ${this.connectionId}] Failed to parse JSON for ${eventName}:`, e);
-                this.eventHandler(eventName, null, metadata);
-            }
-            return;
-        }
-
-        // JSON_OR_STRING_EVENTS: try JSON first, fallback to raw string
         if (JSON_OR_STRING_EVENTS.has(eventName)) {
-            try {
-                const parsed = JSON.parse(data);
-                this.eventHandler(eventName, parsed, metadata);
-            } catch {
-                // Not valid JSON, pass as raw string (this is expected for legacy log format)
-                this.eventHandler(eventName, data, metadata);
-            }
+            this.eventHandler(eventName, parsed === undefined ? data : parsed, metadata);
             return;
         }
 

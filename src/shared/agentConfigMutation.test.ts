@@ -27,13 +27,14 @@ describe('Agent execution edits at the config writer', () => {
     expect(resolveAgentRuntimeSelection(next)).toBe('dsh');
     expect(next.permissionMode).toBe('plan');
   });
-  it('keeps following the global default across a managed model round trip', () => {
+  it('persists the SDK when leaving managed Codex without a legacy integrated preference', () => {
     let current: AgentConfig = { ...agent, runtime: undefined, runtimeConfig: undefined, providerId: 'deepseek' };
     const identity = createRuntimeBackedProviderIdentity({ providerId: 'codex-sub', model: 'gpt-example' });
     current = { ...current, ...resolveAgentConfigMutation(current, { runtimeBackedProviderSelection: identity }) };
     expect(resolveAgentRuntimeSelection(current, 'dsh')).toBe('codex');
     current = { ...current, ...resolveAgentConfigMutation(current, { providerId: 'deepseek', model: 'deepseek-example' }) };
-    expect(resolveAgentRuntimeSelection(current, 'dsh')).toBe('dsh');
+    expect(current).toMatchObject({ runtime: 'builtin', runtimePreference: { family: 'integrated', id: 'claude-agent-sdk' } });
+    expect(resolveAgentRuntimeSelection(current, 'dsh')).toBe('builtin');
     expect(resolveAgentRuntimeSelection(current, 'claude-agent-sdk')).toBe('builtin');
   });
   it('reads an already saved DSH + Codex subscription workspace and clears legacy carrier fields on an explicit SDK switch', () => {

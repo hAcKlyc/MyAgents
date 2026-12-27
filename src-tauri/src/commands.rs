@@ -1152,7 +1152,7 @@ pub fn cmd_copy_folder_to_templates(
 
 // ============= Admin Agent Sync =============
 
-const ADMIN_AGENT_VERSION: &str = "32";
+const ADMIN_AGENT_VERSION: &str = "33";
 
 /// Helper-bundled paths (relative to `~/.myagents/`) that previous versions
 /// shipped but that have since been retired.
@@ -1269,7 +1269,7 @@ fn sync_admin_agent_blocking<R: Runtime>(app_handle: AppHandle<R>) -> Result<boo
 // matching exclusion list in src/server/index.ts::seedBundledSkills
 // MUST be kept in sync (comment there points back here).
 
-const SYSTEM_SKILLS_VERSION: &str = "71";
+const SYSTEM_SKILLS_VERSION: &str = "76";
 
 /// One process-wide transaction owner for the versioned system-skill
 /// snapshot. Startup automation and ConfigProvider may request convergence at
@@ -1976,6 +1976,22 @@ mod bundled_workspace_template_tests {
     }
 
     #[test]
+    fn committed_timo_template_is_complete_and_resolves_from_resource_root() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("src-tauri must live under the repository root");
+
+        let resolved = resolve_bundled_workspace_template_at(repo_root, "timo")
+            .expect("committed timo template must resolve");
+
+        assert!(resolved.join("CLAUDE.md").is_file());
+        assert!(resolved.join("HEARTBEAT.md").is_file());
+        assert!(resolved.join(".claude/rules/01-IDENTITY.md").is_file());
+        assert!(resolved.join(".claude/rules/06-MEMORY.md").is_file());
+        assert!(resolved.ends_with(Path::new(BUNDLED_WORKSPACE_TEMPLATES_DIR).join("timo")));
+    }
+
+    #[test]
     fn bundled_template_resolver_rejects_traversal_and_incomplete_sources() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -2023,7 +2039,7 @@ mod system_skills_tests {
 
     #[test]
     fn system_skill_version_keeps_cuse_and_product_skills_aligned() {
-        assert_eq!(SYSTEM_SKILLS_VERSION, "71");
+        assert_eq!(SYSTEM_SKILLS_VERSION, "76");
         assert!(SYSTEM_SKILLS.contains(&"cuse"));
         assert!(!REQUIRED_SYSTEM_SKILLS.contains(&"cuse"));
         assert!(SYSTEM_SKILLS.contains(&"myagents-task-alignment"));
@@ -2058,7 +2074,7 @@ mod system_skills_tests {
         assert!(bundled.contains("workspace 或系统 temp 均可"));
         assert!(bundled.contains("--max-executions <正整数>"));
         assert!(bundled.contains("myagents-task-automation"));
-        assert!(bundled.contains("myagents task start <taskId>"));
+        assert!(bundled.contains("myagents task enable <taskId>"));
         assert!(bundled.contains("myagents agent current --json"));
         assert!(bundled.contains("enabled/runtime/runtimeConfig/providerId/model/permissionMode"));
         assert!(bundled.contains("--providerId X --model X"));
@@ -2074,13 +2090,19 @@ mod system_skills_tests {
         assert!(automation.contains("Task 与立即执行/Record/Goal 的边界"));
         assert!(!automation.contains("Task 与立即执行/Thought/Goal 的边界"));
         assert!(automation.contains("references/command-detector.md"));
-        assert!(automation.contains("--startAt"));
-        assert!(automation.contains("默认在 `run` 后约 2 秒"));
-        assert!(automation.contains("没有 30 天恢复承诺"));
+        assert!(automation.contains("myagents task wake --after 20m"));
+        assert!(automation.contains("myagents task reschedule --turn <turn>"));
+        assert!(automation.contains("myagents task exit --turn <turn>"));
+        assert!(automation.contains("--first now"));
+        assert!(automation.contains("`--session current`"));
+        let management = include_str!(
+            "../../bundled-skills/myagents-task-automation/references/task-management.md"
+        );
+        assert!(management.contains("不可恢复"));
         assert!(automation.contains("myagents task readme"));
-        assert!(automation.contains("--maxExecutions 1"));
+        assert!(automation.contains("--max-executions 1"));
         assert!(automation.contains("`data.receipt`"));
-        assert!(automation.contains("`changed: false`"));
+        assert!(management.contains("`changed:false`"));
         assert!(SYSTEM_SKILLS.contains(&"myagents-task-automation"));
 
         let memory_update = include_str!("../../bundled-skills/myagents-memory-update/SKILL.md");
@@ -2094,7 +2116,11 @@ mod system_skills_tests {
         assert!(memory_update.contains("明确限定为“本次/这次/单次”"));
         assert!(memory_update.contains("不从已有 topic 名称或工作区结构猜测事件归属"));
         assert!(memory_update.contains("不要落盘“未升级偏好”"));
-        assert!(memory_update.contains("commit 后 push 当前分支"));
+        assert!(memory_update.lines().any(|line| {
+            line.contains("明确授权远程同步")
+                && line.contains("不会夹带无关提交")
+                && line.contains("commit 后 push 当前分支")
+        }));
         assert!(SYSTEM_SKILLS.contains(&"myagents-memory-update"));
 
         let gardener = include_str!("../../bundled-skills/myagents-memory-gardener/SKILL.md");
@@ -2280,7 +2306,7 @@ mod system_skills_tests {
 
     #[test]
     fn helper_routes_product_knowledge_diagnosis_and_tool_install() {
-        assert_eq!(ADMIN_AGENT_VERSION, "32");
+        assert_eq!(ADMIN_AGENT_VERSION, "33");
         let helper = include_str!("../../bundled-agents/myagents_helper/CLAUDE.md");
         let support =
             include_str!("../../bundled-agents/myagents_helper/.claude/skills/support/SKILL.md");
@@ -2986,33 +3012,6 @@ pub async fn cmd_read_workspace_file(path: String) -> Result<Option<String>, Str
         Ok(content) => Ok(Some(content)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("Failed to read {}: {}", path, e)),
-    }
-}
-
-/// Write content to a workspace text file, creating parent directories if needed.
-/// Bypasses Tauri fs plugin scope (which only covers ~/.myagents).
-#[tauri::command]
-pub async fn cmd_write_workspace_file(path: String, content: String) -> Result<(), String> {
-    let resolved = validate_file_path(&path)?;
-    if let Some(parent) = resolved.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("Failed to create directory: {}", e))?;
-    }
-    tokio::fs::write(&resolved, content)
-        .await
-        .map_err(|e| format!("Failed to write {}: {}", path, e))
-}
-
-/// Delete a workspace file. Returns true if deleted, false if not found.
-/// Bypasses Tauri fs plugin scope (which only covers ~/.myagents).
-#[tauri::command]
-pub async fn cmd_delete_workspace_file(path: String) -> Result<bool, String> {
-    let resolved = validate_file_path(&path)?;
-    match tokio::fs::remove_file(&resolved).await {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(format!("Failed to delete {}: {}", path, e)),
     }
 }
 

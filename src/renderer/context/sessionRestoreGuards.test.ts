@@ -18,10 +18,16 @@ const SID = 'e959f73c-42af-4fb6-9c50-4b9c589ee975';
 const OTHER = '11111111-2222-3333-4444-555555555555';
 
 describe('normalizeSessionMessageContent', () => {
+    it('keeps literal user JSON even when each entry is a valid assistant block', () => {
+        const content = '[{"type":"text","text":"原文"}]';
+        expect(normalizeSessionMessageContent(content, 'user')).toBe(content);
+        expect(normalizeSessionMessageContent(content, 'assistant')).toEqual([{ type: 'text', text: '原文' }]);
+    });
+
     it('preserves structured blocks and parses their persisted JSON representation', () => {
         const blocks = [{ type: 'text' as const, text: '**rendered once**' }];
-        expect(normalizeSessionMessageContent(blocks)).toBe(blocks);
-        expect(normalizeSessionMessageContent(JSON.stringify(blocks))).toEqual(blocks);
+        expect(normalizeSessionMessageContent(blocks, 'assistant')).toBe(blocks);
+        expect(normalizeSessionMessageContent(JSON.stringify(blocks), 'assistant')).toEqual(blocks);
     });
 
     it('preserves Provider ownership metadata during cold history restore', () => {
@@ -40,21 +46,21 @@ describe('normalizeSessionMessageContent', () => {
             },
         }];
 
-        expect(normalizeSessionMessageContent(JSON.stringify(blocks))).toEqual(blocks);
+        expect(normalizeSessionMessageContent(JSON.stringify(blocks), 'assistant')).toEqual(blocks);
     });
 
     it('leaves plain and malformed JSON-looking strings as text', () => {
-        expect(normalizeSessionMessageContent('**plain markdown**')).toBe('**plain markdown**');
-        expect(normalizeSessionMessageContent('[{"type":')).toBe('[{"type":');
-        expect(normalizeSessionMessageContent('[{"value":1}]')).toBe('[{"value":1}]');
+        expect(normalizeSessionMessageContent('**plain markdown**', 'assistant')).toBe('**plain markdown**');
+        expect(normalizeSessionMessageContent('[{"type":', 'assistant')).toBe('[{"type":');
+        expect(normalizeSessionMessageContent('[{"value":1}]', 'assistant')).toBe('[{"value":1}]');
     });
 
     it('keeps malformed or unknown block arrays visible as text', () => {
         const missingText = '[{"type":"text"}]';
         const unknown = '[{"type":"not-a-block","value":"hello"}]';
-        expect(normalizeSessionMessageContent(missingText)).toBe(missingText);
-        expect(normalizeSessionMessageContent(unknown)).toBe(unknown);
-        expect(normalizeSessionMessageContent([{ type: 'thinking' }])).toBe('[{"type":"thinking"}]');
+        expect(normalizeSessionMessageContent(missingText, 'assistant')).toBe(missingText);
+        expect(normalizeSessionMessageContent(unknown, 'assistant')).toBe(unknown);
+        expect(normalizeSessionMessageContent([{ type: 'thinking' }], 'assistant')).toBe('[{"type":"thinking"}]');
     });
 });
 

@@ -15,7 +15,10 @@ vi.mock('@/hooks/useDeliveryChannels', () => ({
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
     config: { agents: [{ id: 'assistant', enabled: true }] },
-    projects: [{ id: 'assistant-project', path: '/assistant', agentId: 'assistant' }],
+    projects: [
+      { id: 'assistant-project', path: '/assistant', agentId: 'assistant' },
+      { id: 'team-project', path: '/team', agentId: 'assistant', purpose: 'team-ai' },
+    ],
   }),
 }));
 
@@ -33,6 +36,16 @@ const legacyLoopConfig: CronInitialConfig = {
 describe('CronTaskSettingsModal taskKind', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('en-US');
+  });
+
+  it.each([['/assistant', true], ['/team', false]] as const)('freezes the displayed default before staging %s', (workspacePath, expected) => {
+    const onConfirm = vi.fn();
+    render(<CronTaskSettingsModal isOpen initialConfig={legacyLoopConfig} workspacePath={workspacePath}
+      onClose={vi.fn()} onConfirm={onConfirm} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onConfirm).toHaveBeenCalledWith(expect.objectContaining({
+      notification: expect.objectContaining({ primarySession: expected }),
+    }));
   });
 
   it('shows the create default for staged schedules and keeps the chosen off setting', () => {

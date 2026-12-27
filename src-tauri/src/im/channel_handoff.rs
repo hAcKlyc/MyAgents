@@ -163,6 +163,48 @@ impl ChannelOwner {
         model_commands::ensure_peer_snapshot(&self.router, &self.health, manager, &session_key).await?;
         SessionRouter::ensure_sidecar(&self.router, &session_key, app, manager).await?;
         let peer = self.current_notification_peer(&session_key).await?.ok_or("Notification conversation no longer has a current route")?;
+        // A result already present in this exact Session has no Inbox turn to
+        // route it. Keep the peer fence through the bounded platform send.
+        if delivery.execution_session_id.as_deref() == Some(&peer.session_id)
+            && delivery.events.iter().any(|event| event == "execution")
+        {
+            let mut channel = super::task_notification::channel(&address.channel_id)?;
+            if channel.agent_id != delivery.agent_id {
+                return Ok(Some(DeliverOutcome::Rejected {
+                    reason: "Channel ownership changed".into(),
+                }));
+            }
+            channel.platform = self.adapter.routing_platform()?;
+            let target = match binding_target(&channel, &peer.source_id, &peer.source_type) {
+                Ok(target) if !target.id.trim().is_empty() => target,
+                _ => {
+                    return Ok(Some(DeliverOutcome::Rejected {
+                        reason: "Missing typed notification destination".into(),
+                    }))
+                }
+            };
+            crate::task::notification_worker::deliver_execution_text(
+                store,
+                task_id,
+                delivery,
+                &peer.session_id,
+                &target,
+                channel.mode,
+                || async {
+                    let transport = transport_target(&channel.platform, &target);
+                    super::channel_send::send_text(
+                        &self.adapter,
+                        &target,
+                        &transport,
+                        &delivery.result,
+                        Some(std::time::Duration::from_secs(20)),
+                    )
+                    .await
+                },
+            )
+            .await?;
+            return Ok(None);
+        }
         crate::task::notification_worker::deliver_result_to_session(
             app, manager, store, task_id, delivery, &peer.session_id, peer.workspace_path,
         ).await
@@ -293,6 +335,7 @@ impl ChannelOwner {
         let HandoffRequest {
             conversation,
             source_session,
+            from_team_primary,
             source_world,
             text,
             context,
@@ -353,6 +396,9 @@ impl ChannelOwner {
         let world = conversation.world(channel, &self.adapter.routing_platform()?);
         let imported = import_attachments(&workspace, &message.message_id, attachments).await?;
         let mut handoff = json!({"target":world,"context":context});
+        if from_team_primary {
+            handoff["teamPrimarySource"] = json!(source_session);
+        }
         if let Some(source) = source_world {
             handoff["source"] = source;
         }
@@ -391,6 +437,7 @@ impl ChannelOwner {
 pub(crate) struct HandoffRequest {
     pub conversation: Conversation,
     pub source_session: String,
+    pub from_team_primary: bool,
     pub source_world: Option<Value>,
     pub text: String,
     pub context: String,

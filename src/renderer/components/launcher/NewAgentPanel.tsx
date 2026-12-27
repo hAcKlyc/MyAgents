@@ -9,7 +9,7 @@
  * registered folder is reported instead of silently re-labelled.
  */
 
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import { invoke } from '@tauri-apps/api/core';
@@ -43,7 +43,12 @@ import { useToast } from '@/components/Toast';
 import { MenuItem } from '@/components/ui/MenuItem';
 import { Popover } from '@/components/ui/Popover';
 import type { Project, WorkspaceTemplate } from '@/config/types';
-import { DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID, PRESET_TEMPLATES } from '@/config/types';
+import {
+  DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID,
+  PRESET_TEMPLATES,
+  TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+  workspacePurposeOnCreation,
+} from '@/config/types';
 import { ProjectAlreadyExistsError } from '@/config/services/projectService';
 import { addUserTemplate, loadUserTemplates, removeUserTemplate, updateUserTemplate } from '@/config/services/templateService';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
@@ -72,7 +77,7 @@ const PANEL_Z = 250;
 
 type Draft =
   | { kind: 'local'; folderPath: string; name: string; icon: string }
-  | { kind: 'template'; templateId: string; name: string; icon: string; parentDir: string };
+  | { kind: 'template'; isBuiltin: boolean; templateId: string; name: string; icon: string; parentDir: string };
 
 type Page = { view: 'list' } | { view: 'detail'; draft: Draft };
 
@@ -127,7 +132,7 @@ async function folderLeaf(path: string): Promise<string> {
 export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewAgentPanelProps) {
   const { t } = useTranslation('launcher');
   const toast = useToast();
-  const { projects, addProject } = useConfig();
+  const { config, projects, addProject, updateConfig } = useConfig();
 
   const [page, setPage] = useState<Page>({ view: 'list' });
   const [pageEnter, setPageEnter] = useState<'forward' | 'back' | null>(null);
@@ -174,9 +179,10 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
     };
   }, []);
 
-  const templates = useMemo(() => [...PRESET_TEMPLATES, ...userTemplates], [userTemplates]);
   const draft = page.view === 'detail' ? page.draft : null;
-  const template = draft?.kind === 'template' ? templates.find((item) => item.id === draft.templateId) ?? null : null;
+  const template = draft?.kind === 'template'
+    ? (draft.isBuiltin ? PRESET_TEMPLATES : userTemplates).find(item => item.id === draft.templateId) ?? null
+    : null;
 
   // ---------- navigation ----------
 
@@ -290,6 +296,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
     if (!mountedRef.current) return;
     openDetail({
       kind: 'template',
+      isBuiltin: tpl.isBuiltin,
       templateId: tpl.id,
       name: tpl.isBuiltin ? tpl.name.toLowerCase() : tpl.name,
       icon: tpl.icon ?? '',
@@ -368,12 +375,14 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
   const handleCreate = useCallback(async () => {
     if (!draft || busy || !canCreate) return;
     const displayName = draft.name.trim();
+    const onActivationDeferred = () => toastRef.current.warning(t('newAgentPanel.errors.activationDeferred'));
     setBusy('creating');
     setError(null);
     try {
       let project: Project;
       if (draft.kind === 'local') {
         project = await addProject(draft.folderPath, {
+          onActivationDeferred,
           purpose,
           displayName,
           icon: draft.icon || undefined,
@@ -395,16 +404,27 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         } else {
           throw new Error('Template has no source path');
         }
+        const templateSource = template.isBuiltin ? 'builtin' : 'user';
         project = await addProject(destPath, {
-          purpose,
+          onActivationDeferred,
+          purpose: workspacePurposeOnCreation({ purpose, templateId: template.id, templateSource }),
           displayName,
           icon: draft.icon || undefined,
           templateId: template.id,
-          templateSource: template.isBuiltin ? 'builtin' : 'user',
+          templateSource,
           agentDefaults: template.isBuiltin ? template.agentDefaults : undefined,
           onExisting: 'reject',
         });
-        track('workspace_create', { source: 'template', templateSource: template.isBuiltin ? 'builtin' : 'user' });
+        track('workspace_create', { source: 'template', templateSource });
+        if (template.isBuiltin && template.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID && !config.teamAiPanelEnabled) {
+          // The workspace is already registered. A sidebar preference failure
+          // must still open it and must never prompt another creation attempt.
+          try {
+            await updateConfig({ teamAiPanelEnabled: true });
+          } catch {
+            toastRef.current.warning(t('newAgentPanel.timo.shortcutFailed'));
+          }
+        }
       }
       if (!mountedRef.current) return;
       setBusy(null);
@@ -419,7 +439,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         setError(t('newAgentPanel.errors.createFailed', { message: errorMessage(err) }));
       }
     }
-  }, [addProject, busy, canCreate, draft, onClose, onCreated, purpose, t, template]);
+  }, [addProject, busy, canCreate, config.teamAiPanelEnabled, draft, onClose, onCreated, purpose, t, template, updateConfig]);
 
   // ---------- user templates ----------
 
@@ -530,9 +550,9 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
 
   const creating = busy === 'creating';
   const editingTemplate = templateEdit && template && !template.isBuiltin ? template : null;
-  const pageKey = page.view === 'detail'
-    ? `detail:${page.draft.kind}:${page.draft.kind === 'local' ? 'local' : page.draft.templateId}${editingTemplate ? ':edit' : ''}`
-    : 'list';
+  const pageKey = draft?.kind === 'template'
+    ? `${draft.isBuiltin ? 'builtin' : 'user'}:${draft.templateId}${editingTemplate ? ':edit' : ''}`
+    : page.view;
 
   return (
     <OverlayBackdrop onClose={creating ? undefined : onClose} className="z-[250] px-4" portal>
@@ -546,6 +566,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         <div key={pageKey} className="new-agent-panel-page flex min-h-0 flex-1 flex-col" data-enter={pageEnter ?? undefined}>
           {page.view === 'list' ? (
             <ListPage
+              purpose={purpose}
               userTemplates={userTemplates}
               busy={busy}
               onClose={onClose}
@@ -716,7 +737,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
                 <span className="min-w-0 flex-1 text-xs text-[var(--ink-subtle)]">
                   {page.draft.kind === 'template' && template
                     ? template.isBuiltin
-                      ? t('newAgentPanel.mino.hint')
+                      ? builtinHint(template, t)
                       : t('newAgentPanel.template.hint')
                     : null}
                 </span>
@@ -762,16 +783,31 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
 type TFn = TFunction<'launcher'>;
 
 function builtinTitle(tpl: WorkspaceTemplate, t: TFn): string {
-  return tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID ? t('newAgentPanel.mino.title') : tpl.name;
+  if (tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.mino.title');
+  if (tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.timo.title');
+  return tpl.name;
 }
 
 function builtinDescription(tpl: WorkspaceTemplate, t: TFn): string {
-  return tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID ? t('newAgentPanel.mino.description') : tpl.description;
+  if (tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.mino.description');
+  if (tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.timo.description');
+  return tpl.description;
+}
+
+function builtinHint(tpl: WorkspaceTemplate, t: TFn): string {
+  if (tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID) return t('newAgentPanel.timo.hint');
+  return t('newAgentPanel.mino.hint');
+}
+
+function visiblePresetTemplates(purpose?: Project['purpose']): WorkspaceTemplate[] {
+  if (purpose !== 'team-ai') return PRESET_TEMPLATES;
+  return PRESET_TEMPLATES.filter((tpl) => tpl.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID);
 }
 
 // ---------- list page ----------
 
 function ListPage({
+  purpose,
   userTemplates,
   busy,
   onClose,
@@ -779,6 +815,7 @@ function ListPage({
   onOpenTemplate,
   onAddTemplate,
 }: {
+  purpose?: Project['purpose'];
   userTemplates: WorkspaceTemplate[];
   busy: Busy;
   onClose: () => void;
@@ -788,6 +825,10 @@ function ListPage({
 }) {
   const { t } = useTranslation('launcher');
   const disabled = busy !== null;
+  const recommendedId = purpose === 'team-ai'
+    ? TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID
+    : DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID;
+  const presetTemplates = visiblePresetTemplates(purpose);
   return (
     <>
       <div className="flex shrink-0 items-center justify-between py-4 pl-6 pr-4">
@@ -815,14 +856,14 @@ function ListPage({
           title={t('newAgentPanel.local.title')}
           description={t('newAgentPanel.local.description')}
         />
-        {PRESET_TEMPLATES.map((tpl) => (
+        {presetTemplates.map((tpl) => (
           <PanelRow
             key={tpl.id}
             disabled={disabled}
             onClick={() => onOpenTemplate(tpl)}
             icon={<TemplateGlyph icon={tpl.icon} />}
             title={builtinTitle(tpl, t)}
-            badge={tpl.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID ? t('newAgentPanel.recommended') : undefined}
+            badge={tpl.id === recommendedId ? t('newAgentPanel.recommended') : undefined}
             description={builtinDescription(tpl, t)}
           />
         ))}
@@ -1015,7 +1056,12 @@ function DetailIntro({
     ];
   } else if (template?.isBuiltin) {
     const isMino = template.id === DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID;
-    intro = isMino ? t('newAgentPanel.mino.intro') : template.description;
+    const isTimo = template.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID;
+    intro = isMino
+      ? t('newAgentPanel.mino.intro')
+      : isTimo
+        ? t('newAgentPanel.timo.intro')
+        : template.description;
     capabilities = isMino
       ? [
         {
@@ -1032,7 +1078,23 @@ function DetailIntro({
         },
         channels,
       ]
-      : [channels];
+      : isTimo
+        ? [
+          {
+            key: 'evolve',
+            icon: <BrainIcon className={iconClass} />,
+            title: t('newAgentPanel.timo.capEvolveTitle'),
+            description: t('newAgentPanel.timo.capEvolveDescription'),
+          },
+          {
+            key: 'methods',
+            icon: <WrenchIcon className={iconClass} />,
+            title: t('newAgentPanel.timo.capMethodsTitle'),
+            description: t('newAgentPanel.timo.capMethodsDescription'),
+          },
+          channels,
+        ]
+        : [channels];
   } else {
     intro = template?.description
       ? template.description

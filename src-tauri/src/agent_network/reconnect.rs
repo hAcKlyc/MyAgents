@@ -1,4 +1,5 @@
 //! Backoff belongs to the connector, never to a business request or mutation.
+use super::NetworkError;
 use std::time::{Duration, Instant};
 
 pub(crate) fn retry_after(response: &reqwest::Response) -> Option<Duration> {
@@ -40,7 +41,7 @@ impl ReconnectBackoff {
         }
         self.reset();
     }
-    pub(super) fn next(&mut self, jitter: u16, retry_after: Option<Duration>) -> Duration {
+    pub(super) fn next(&mut self, jitter: u16, failure: &NetworkError) -> Duration {
         let base = (5_u64 * 2_u64.pow(self.failures.min(4))).min(60);
         let delay = if self.failures == 0 {
             Duration::from_secs(5)
@@ -50,13 +51,15 @@ impl ReconnectBackoff {
             )
         };
         self.failures = self.failures.saturating_add(1);
-        let delay = delay.max(retry_after.unwrap_or_default());
+        let delay = delay.max(failure.retry_after.unwrap_or_default());
         let started = self.first_failure.get_or_insert_with(Instant::now);
         crate::ulog_warn!(
-            "[agent-network] reconnect aggregate failures={} streakMs={} nextDelayMs={}",
+            "[agent-network] reconnect aggregate failures={} streakMs={} nextDelayMs={} stage={} code={}",
             self.failures,
             started.elapsed().as_millis(),
-            delay.as_millis()
+            delay.as_millis(),
+            failure.stage.unwrap_or("unknown"),
+            failure.code
         );
         delay
     }
@@ -68,26 +71,24 @@ mod tests {
     #[test]
     fn first_recovery_unchanged_then_bounded_jitter_and_reset() {
         let mut backoff = ReconnectBackoff::default();
-        assert_eq!(backoff.next(u16::MAX, None), Duration::from_secs(5));
-        assert_eq!(backoff.next(0, None), Duration::from_secs(10));
-        assert_eq!(backoff.next(u16::MAX, None), Duration::from_secs(24));
+        let failure = NetworkError::new("NETWORK_TRANSPORT_FAILED").at_stage("upgrade");
+        assert_eq!(backoff.next(u16::MAX, &failure), Duration::from_secs(5));
+        assert_eq!(backoff.next(0, &failure), Duration::from_secs(10));
+        assert_eq!(backoff.next(u16::MAX, &failure), Duration::from_secs(24));
         for _ in 0..100 {
-            assert!(backoff.next(u16::MAX, None) <= Duration::from_secs(72));
+            assert!(backoff.next(u16::MAX, &failure) <= Duration::from_secs(72));
         }
         backoff.reset();
-        assert_eq!(backoff.next(0, None), Duration::from_secs(5));
+        assert_eq!(backoff.next(0, &failure), Duration::from_secs(5));
     }
     #[test]
     fn server_delay_is_a_floor_and_does_not_change_default() {
         let mut backoff = ReconnectBackoff::default();
-        assert_eq!(
-            backoff.next(0, Some(Duration::from_secs(60))),
-            Duration::from_secs(60)
-        );
-        assert_eq!(
-            backoff.next(0, Some(Duration::from_secs(1))),
-            Duration::from_secs(10)
-        );
+        let mut failure = NetworkError::cloud("BUSY", 503).at_stage("identity");
+        failure.retry_after = Some(Duration::from_secs(60));
+        assert_eq!(backoff.next(0, &failure), Duration::from_secs(60));
+        failure.retry_after = Some(Duration::from_secs(1));
+        assert_eq!(backoff.next(0, &failure), Duration::from_secs(10));
     }
     #[test]
     fn retry_after_accepts_seconds_and_dates_with_a_bounded_wait() {

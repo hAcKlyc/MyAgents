@@ -1,4 +1,4 @@
-import type { TranscriptMessage, TranscriptProjection } from '../../shared/sessionTranscript';
+import { parseStoredAssistantBlocks, type TranscriptMessage, type TranscriptProjection } from '../../shared/sessionTranscript';
 import { isSilentAssistantChannelText } from '../session-core/channel-delivery';
 import { heartbeatAcknowledgementHasSubstantiveRemainder } from '../session-core/heartbeat-ack';
 import { DEFAULT_HEARTBEAT_ACK_MAX_CHARS, heartbeatReminderAckMaxChars, stripHeartbeatToken } from './heartbeat-response';
@@ -111,32 +111,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isStructuredBlockArray(value: unknown): value is Record<string, unknown>[] {
-  return Array.isArray(value)
-    && value.length > 0
-    && value.every((block) => isRecord(block) && typeof block.type === 'string');
-}
-
-function parseStructuredBlocks(content: string): Record<string, unknown>[] | null {
-  if (!content.startsWith('[') || !content.includes('"type"')) return null;
-  try {
-    const parsed = JSON.parse(content) as unknown;
-    return isStructuredBlockArray(parsed) ? parsed : null;
-  } catch {
-    return null;
+/** Read at most the requested prefix, including complete surrogate pairs. */
+export function previewPrefix(text: string, maxLen = 60): string {
+  let end = 0;
+  for (let count = 0; count < maxLen && end < text.length; count++) {
+    end += text.codePointAt(end)! > 0xffff ? 2 : 1;
   }
-}
-
-function extractTextPreview(content: string, maxLen: number): string {
-  const blocks = parseStructuredBlocks(content);
-  if (blocks) {
-    return blocks
-      .filter((block) => block.type === 'text' && typeof block.text === 'string')
-      .map((block) => block.text as string)
-      .join('')
-      .slice(0, maxLen);
-  }
-  return content.slice(0, maxLen);
+  return text.slice(0, end);
 }
 
 export function resolveVisibleUserTurnText(text: string): string | null {
@@ -197,7 +178,7 @@ export function resolveLastVisibleTurnPreview(
     if (reminder.kind === LOCAL_COMMAND_OUTPUT_TAG || reminder.kind === SESSION_EVENT_TAG) continue;
     const visibleText = resolveVisibleUserTurnText(msg.content);
     if (visibleText === null) continue;
-    const preview = extractTextPreview(visibleText, maxLen).trim();
+    const preview = previewPrefix(visibleText, maxLen).trim();
     if (!preview) continue;
     return {
       found: true,
@@ -237,7 +218,7 @@ function assistantPreviewText(
   if (!message.completedAt && !message.runtimeTurnAnchor && turn?.status !== 'complete') return null;
 
   const content = message.content;
-  const blocks = typeof content === 'string' ? parseStructuredBlocks(content) : content;
+  const blocks = typeof content === 'string' ? parseStoredAssistantBlocks(message.role, content) : content;
   const parts = blocks?.filter(block => block.type === 'text' && typeof block.text === 'string').map(block => block.text);
   // Terminal delivery concatenates text deltas with no display separator.
   const deliveryText = parts ? parts.join('') : String(content);
@@ -384,7 +365,7 @@ function shrinkStructuredBlocksForHistory(
 }
 
 function shrinkStructuredContentForClient(content: string): string | null {
-  const blocks = parseStructuredBlocks(content);
+  const blocks = parseStoredAssistantBlocks('assistant', content);
   if (!blocks) return null;
 
   // The budget belongs to auxiliary history, never to user-visible prose.
@@ -462,13 +443,8 @@ function capBlockCountForHistory(
 }
 
 export function shrinkSessionMessageForClient(message: SessionMessage): SessionMessage {
-  const size = utf8Size(message.content);
-  if (size <= CLIENT_HISTORY_AUXILIARY_MAX_BYTES) return message;
-
-  const structuredContent = shrinkStructuredContentForClient(message.content);
-  const content = structuredContent ?? message.content;
-
-  return { ...message, content };
+  const content = shrinkReplayContentForClient(message.content, message.role);
+  return typeof content === 'string' && content !== message.content ? { ...message, content } : message;
 }
 
 export function shrinkSessionMessagesForClient(messages: SessionMessage[]): SessionMessage[] {
@@ -476,7 +452,8 @@ export function shrinkSessionMessagesForClient(messages: SessionMessage[]): Sess
 }
 
 /** Same auxiliary projection as REST, preserving the legacy string/array shape. */
-export function shrinkReplayContentForClient(content: string | unknown[]): string | unknown[] {
+export function shrinkReplayContentForClient(content: string | unknown[], role: SessionMessage['role']): string | unknown[] {
+  if (role !== 'assistant') return content;
   const serialized = typeof content === 'string' ? content : JSON.stringify(content);
   if (utf8Size(serialized) <= CLIENT_HISTORY_AUXILIARY_MAX_BYTES) return content;
   const shrunk = shrinkStructuredContentForClient(serialized);

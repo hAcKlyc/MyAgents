@@ -104,6 +104,15 @@ describe('getSessions', () => {
         });
     });
 
+    it('keeps exact IDs and workspace on HTTP fallback, and never widens an empty selection', async () => {
+        await expect(getSessions(undefined, [])).resolves.toEqual([]);
+        expect(mocks.invoke).not.toHaveBeenCalled();
+        mocks.invoke.mockRejectedValueOnce(new Error('offline'));
+        const sessions = await getSessions('/workspace/a', ['session-http', 'x&y']);
+        expect(mocks.apiGetJson).toHaveBeenCalledWith('/sessions?agentDir=%2Fworkspace%2Fa&sessionId=session-http&sessionId=x%26y');
+        expect(sessions.map(row => row.id)).toEqual(['session-http']);
+    });
+
     it('uses the Tauri metadata fast path in desktop mode', async () => {
         await expect(getSessions()).resolves.toEqual([
             { id: 'session-tauri', lastActiveAt: '2026-07-04T00:00:00.000Z' },

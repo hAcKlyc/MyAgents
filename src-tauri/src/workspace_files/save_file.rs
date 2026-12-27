@@ -15,6 +15,7 @@
 //!   write-while-existing.
 
 use std::fs;
+use std::path::Path;
 
 use super::path_safety::{
     atomic_write_file, atomic_write_file_if_current, reject_managed_global_skill_mutation,
@@ -41,8 +42,86 @@ pub async fn cmd_workspace_save_file(
     }
     let workspace_root = validate_workspace_root(&workspace)?;
     let _mutation = super::acquire_edit_mutation(&workspace_root).await;
-    let resolved = resolve_existing_inside_workspace(&workspace_root, trimmed)?;
-    reject_managed_global_skill_mutation(&workspace_root, &resolved)?;
+    save_existing(
+        &workspace_root,
+        trimmed,
+        &content,
+        expected_content.as_deref(),
+    )
+}
+
+async fn mutate_settings_file(
+    workspace: String,
+    mutate: impl FnOnce(&Path) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let root = validate_workspace_root(&workspace)?;
+    let guard = super::acquire_edit_mutation(&root).await;
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        mutate(&root)
+    })
+    .await
+    .map_err(|error| format!("Settings document write status unknown: {error}"))?
+}
+
+/// Settings reads the entire document without the preview size cap. A missing
+/// baseline means exclusive creation, never an unconditional overwrite.
+#[tauri::command]
+pub async fn cmd_workspace_save_settings_file(
+    workspace: String,
+    path: String,
+    content: String,
+    expected_content: Option<String>,
+) -> Result<(), String> {
+    if !matches!(
+        path.as_str(),
+        "HEARTBEAT.md" | "INTRODUCTION.md" | "UPDATE_MEMORY.md"
+    ) {
+        return Err("Invalid settings document".to_string());
+    }
+    mutate_settings_file(workspace, move |root| {
+        if let Some(expected) = expected_content {
+            return save_existing(root, &path, &content, Some(&expected));
+        }
+        reject_managed_global_skill_mutation(root, &root.join(&path))?;
+        match super::path_safety::create_workspace_file_no_follow(root, &path, content.as_bytes()) {
+            Ok(_) => Ok(()),
+            Err(error) if error == super::path_safety::WORKSPACE_FILE_EXISTS => {
+                Err("File changed externally".to_string())
+            }
+            Err(error) => Err(error),
+        }
+    })
+    .await
+}
+
+/// Deleting the introduction is subject to the same baseline as editing it.
+#[tauri::command]
+pub async fn cmd_workspace_delete_introduction(
+    workspace: String,
+    expected_content: String,
+) -> Result<(), String> {
+    mutate_settings_file(workspace, move |root| {
+        let path = root.join("INTRODUCTION.md");
+        if !path.try_exists().map_err(|error| error.to_string())? {
+            return Ok(());
+        }
+        let resolved = resolve_existing_inside_workspace(root, "INTRODUCTION.md")?;
+        reject_managed_global_skill_mutation(root, &resolved)?;
+        super::path_safety::verify_current_content(&resolved, expected_content.as_bytes())?;
+        fs::remove_file(path).map_err(|error| error.to_string())
+    })
+    .await
+}
+
+fn save_existing(
+    workspace_root: &Path,
+    path: &str,
+    content: &str,
+    expected_content: Option<&str>,
+) -> Result<(), String> {
+    let resolved = resolve_existing_inside_workspace(workspace_root, path)?;
+    reject_managed_global_skill_mutation(workspace_root, &resolved)?;
 
     // `resolved` is canonicalized — the symlink-escape gate is closed by
     // `resolve_existing_inside_workspace`. Use `symlink_metadata` for the
@@ -65,6 +144,57 @@ pub async fn cmd_workspace_save_file(
 mod tests {
     use super::*;
     use crate::workspace_files::test_support::make_test_workspace;
+
+    #[tokio::test]
+    async fn settings_distinguishes_missing_empty_modified_and_deleted_files() {
+        let ws = make_test_workspace("settings_document");
+        let name = "INTRODUCTION.md";
+        let path = ws.join(name);
+        let save = |content: &str, expected: Option<&str>| {
+            cmd_workspace_save_settings_file(
+                ws.to_string_lossy().into_owned(),
+                name.into(),
+                content.into(),
+                expected.map(str::to_string),
+            )
+        };
+        save("", None).await.unwrap();
+        assert_eq!(
+            save("stale", None).await.unwrap_err(),
+            "File changed externally"
+        );
+        save("first", Some("")).await.unwrap();
+        fs::write(&path, "external").unwrap();
+        assert_eq!(
+            save("draft", Some("first")).await.unwrap_err(),
+            "File changed externally"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        let workspace = ws.to_string_lossy().into_owned();
+        assert!(
+            cmd_workspace_delete_introduction(workspace.clone(), "first".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external");
+        cmd_workspace_delete_introduction(workspace.clone(), "external".into())
+            .await
+            .unwrap();
+        assert!(save("draft", Some("external")).await.is_err());
+        assert!(!path.exists());
+        cmd_workspace_delete_introduction(workspace.clone(), "external".into())
+            .await
+            .unwrap();
+        fs::write(&path, [0xff; 64 * 1024]).unwrap();
+        assert_eq!(
+            cmd_workspace_delete_introduction(workspace, "small".into())
+                .await
+                .unwrap_err(),
+            "File changed externally"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), 64 * 1024);
+        fs::remove_dir_all(ws).unwrap();
+    }
 
     #[tokio::test]
     async fn app_save_and_relocation_share_one_commit_order() {

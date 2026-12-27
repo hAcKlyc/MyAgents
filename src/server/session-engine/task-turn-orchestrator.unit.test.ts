@@ -1,13 +1,16 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { buildSystemPromptAppend } from '../system-prompt';
 import type { SessionEngine } from './types';
 import { cancelTaskSessionBirth } from './task-session-birth';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
 import { createTaskDispatchGuard, createTaskTurnOrchestrator } from './task-turn-orchestrator';
+import { createMemoryUpdateDispatchGuard } from './memory-update-admission';
+import { createScheduledDispatchGuard } from './scheduled-turn-preparation';
 
 const mocks = vi.hoisted(() => ({
   metadata: new Map<string, Record<string, unknown>>(),
-  authorize: vi.fn(async (..._args: unknown[]): Promise<{ok: boolean; historyScope?: string; code?: string; error?: string}> => ({ ok: true })),
+  authorize: vi.fn(async (..._args: unknown[]): Promise<{ok: boolean; historyScope?: string; memoryUpdate?: boolean; code?: string; error?: string}> => ({ ok: true })),
   createSession: vi.fn(async (_workspacePath: string, snapshot: Record<string, unknown>) => ({
     id: String(snapshot.id),
     ...snapshot,
@@ -67,7 +70,7 @@ vi.mock('../tools/cron-tools', async (importOriginal) => {
 });
 
 function fakeEngine(options: {
-  runtime?: 'builtin' | 'codex' | 'dsh';
+  runtime?: 'builtin' | 'codex' | 'dsh' | 'antigravity';
   runtimeSource?: 'system-cli' | 'managed-provider';
   prepareResult?: Record<string, unknown>;
   turnResult?: Record<string, unknown>;
@@ -87,7 +90,7 @@ function fakeEngine(options: {
       return { success: false, enqueued: false, error: accepted.error, status: 409 };
     }
     try {
-      if (request.queueId && request.sessionId) {
+      if (options.turnResult?.enqueued !== false && request.queueId && request.sessionId) {
         await request.onDispatched?.(request.queueId, request.sessionId);
       }
     } catch {
@@ -151,6 +154,43 @@ describe('Task turn orchestrator', () => {
     expect(await guard()).toEqual({ accepted: true, historyScope: 'deny' });
   });
 
+  it.each(['peer:' + 'a'.repeat(64), 'team:' + 'a'.repeat(64), 'deny'])(
+    'same-session memory cannot read other history or reclassify %s, including when deferred',
+    async historyScope => {
+      mocks.metadata.set('session-1', { id: 'session-1', historyScope });
+      mocks.authorize.mockResolvedValue({ ok: true, memoryUpdate: true, historyScope: 'deny' });
+      const defer = vi.fn();
+      let busy = false;
+      const guard = createScheduledDispatchGuard({
+        preceding: createMemoryUpdateDispatchGuard(
+          createTaskDispatchGuard('task-1', 'queue-1', 'session-1', 'memory-update'),
+          () => busy,
+          defer,
+        ),
+        requiredSystemSkill: 'myagents-memory-update',
+      });
+      expect(await guard()).toEqual({ accepted: true, historyScope: 'deny' });
+      busy = true;
+      expect(await guard.recheckBeforeAdmission?.()).toMatchObject({ accepted: false, code: 'session_busy' });
+      expect(mocks.authorize).toHaveBeenLastCalledWith('/api/task/turn/authorize', 'POST', {
+        taskId: 'task-1', queueId: 'queue-1', sessionId: 'session-1', atAdmission: true,
+      });
+      expect(defer).toHaveBeenCalledOnce();
+      expect(mocks.updateSessionMetadata).not.toHaveBeenCalled();
+    },
+  );
+
+  it('requires the host and the caller to agree on the maintenance task, including late admission', async () => {
+    const update = createTaskDispatchGuard('task-1', 'queue-1', 'session-1', 'memory-update');
+    const ordinary = createTaskDispatchGuard('task-1', 'queue-1', 'session-1');
+    expect(await update()).toMatchObject({ accepted: false });
+    mocks.authorize.mockResolvedValue({ ok: true, memoryUpdate: true });
+    expect(await ordinary()).toMatchObject({ accepted: false });
+    expect(await update()).toMatchObject({ accepted: true, historyScope: 'deny' });
+    mocks.authorize.mockResolvedValue({ ok: false, code: 'task_permission_changed' });
+    expect(await update.recheckBeforeAdmission?.()).toMatchObject({ accepted: false, code: 'task_permission_changed' });
+  });
+
   it.each([true,false])('isolates existing peer history before scheduled dispatch, same peer = %s', async same => {
     const peer='peer:'+'a'.repeat(64);
     mocks.metadata.set('session-1', {id:'session-1',historyScope:peer});
@@ -159,6 +199,30 @@ describe('Task turn orchestrator', () => {
     expect(await createTaskTurnOrchestrator().runScheduledTurn(engine,payload(),'/workspace')).toMatchObject({success:true});
     expect(mocks.metadata.get('session-1')?.historyScope).toBe(same ? peer : 'deny');
   });
+  it('exposes only the exact Runtime admission to Stop while the Rust receipt is waiting', async () => {
+    mocks.metadata.set('session-1', { id: 'session-1', origin: { kind: 'desktop' } });
+    const orchestrator = createTaskTurnOrchestrator();
+    const control = Promise.withResolvers<void>();
+    const reporting = Promise.withResolvers<void>();
+    mocks.authorize.mockImplementation(async path => {
+      if (path === '/api/task/turn/admitted') {
+        reporting.resolve();
+        await control.promise;
+      }
+      return { ok: true };
+    });
+    const run = orchestrator.runScheduledTurn(fakeEngine().engine, payload(), '/workspace');
+    await reporting.promise;
+    const stopping = orchestrator.admissionFor('task-1', 'queue-1');
+    expect(stopping?.admitted).toBe(true);
+    expect(orchestrator.admissionFor('task-2', 'queue-1')).toBeUndefined();
+    expect(orchestrator.admissionFor('task-1', 'queue-2')).toBeUndefined();
+    control.resolve();
+    await run;
+    expect(orchestrator.admissionFor('task-1', 'queue-1')).toBeUndefined();
+    expect(stopping?.admitted).toBe(true);
+  });
+
   it('runs an existing Session through preparation and the exact Task guard', async () => {
     mocks.metadata.set('session-1', { id: 'session-1', origin: { kind: 'desktop', surface: 'unknown' } });
     const { engine, prepareScheduledTurn, runInjectedTurn } = fakeEngine({
@@ -173,6 +237,7 @@ describe('Task turn orchestrator', () => {
 
     expect(result).toMatchObject({ success: true, sessionId: 'session-1', outputText: 'done' });
     expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(runInjectedTurn.mock.calls[0][0].prompt).not.toContain('runMode:');
     expect(prepareScheduledTurn).toHaveBeenCalledWith(expect.objectContaining({
       sessionId: 'session-1',
       operation: expect.objectContaining({ kind: 'task', initializeSession: false }),
@@ -193,6 +258,24 @@ describe('Task turn orchestrator', () => {
       queueId: 'queue-1',
       sessionId: 'session-1',
     });
+  });
+
+  it('wakes the selected Session once without inventing an interval in either prompt', async () => {
+    mocks.metadata.set('session-1', { id: 'session-1' });
+    const { engine, runInjectedTurn } = fakeEngine();
+    await createTaskTurnOrchestrator().runScheduledTurn(
+      engine, payload({ scheduleKind: 'at', runMode: 'single_session' }), '/workspace',
+    );
+
+    const [turn] = runInjectedTurn.mock.calls[0];
+    expect(turn.sessionId).toBe('session-1');
+    expect(turn.prompt).toContain('scheduleKind: at');
+    expect(turn.prompt).toContain('runMode: single_session');
+    expect(turn.prompt).toContain('One-shot schedule');
+    expect(turn.prompt).not.toContain('intervalMinutes:');
+    const system = buildSystemPromptAppend(turn.scenario, { cliToolsEnabled: true });
+    expect(system).toContain('myagents-task-automation');
+    expect(system).not.toMatch(/心跳循环任务|每隔|15 分钟/);
   });
 
   it('carries the durable Activation Event through the shared injected-turn queue', async () => {
@@ -248,6 +331,24 @@ describe('Task turn orchestrator', () => {
     const prompt = runInjectedTurn.mock.calls[0][0].prompt;
     expect(prompt).not.toContain('Task collaboration:');
     expect(prompt).not.toContain('myagents task comment');
+  });
+
+  it('freezes the external task model before a startup timeout and retains it on wake (#741)', async () => {
+    const { snapshotForOwnedSession } = await import('../utils/session-snapshot');
+    vi.mocked(snapshotForOwnedSession).mockReturnValueOnce({
+      runtime: 'antigravity', model: 'gemini-flash', configSnapshotAt: '2026-08-02T00:00:00.000Z',
+    });
+    const orchestrator = createTaskTurnOrchestrator();
+    const initial = fakeEngine({ runtime: 'antigravity', turnResult: { success: false, enqueued: false } });
+    await orchestrator.runScheduledTurn(initial.engine,
+      payload({ initializeSession: true, runtimeConfig: { model: 'gemini-pro' } }), '/workspace');
+    const created = mocks.createSession.mock.calls[0][1];
+    expect(created).toMatchObject({ id: 'session-1', runtime: 'antigravity', model: 'gemini-pro' });
+    mocks.metadata.set('session-1', created);
+    const recovery = fakeEngine({ runtime: 'antigravity' });
+    await orchestrator.runScheduledTurn(recovery.engine, payload({ initializeSession: false }), '/workspace');
+    expect(mocks.createSession).toHaveBeenCalledTimes(1);
+    expect(mocks.metadata.get('session-1')?.model).toBe('gemini-pro');
   });
 
   it('normalizes a historical DSH model when creating the frozen Session route', async () => {
@@ -359,6 +460,16 @@ describe('Task turn orchestrator', () => {
     expect(runInjectedTurn).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [false, false, true], [false, true, false], [true, false, false], [undefined, false, false],
+  ] as const)('forwards startup evidence only for confirmed non-dispatch (queued %s, uncertain %s)', async (enqueued, terminationUnconfirmed, expected) => {
+    mocks.metadata.set('session-1', { id: 'session-1' });
+    const startupFailure = { phase: 'session/new', reason: 'timeout', startedAtMs: 1, elapsedMs: 95_370, timeoutMs: 60_000 };
+    const { engine } = fakeEngine({ turnResult: { success: false, enqueued, terminationUnconfirmed, startupFailure } });
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine, payload(), '/workspace');
+    expect(result.startupFailure).toEqual(expected ? startupFailure : undefined);
+  });
+
   it('preserves structured permanent failure codes for Rust Task policy', async () => {
     mocks.metadata.set('session-1', { id: 'session-1' });
     const { engine } = fakeEngine({
@@ -383,6 +494,13 @@ describe('Task turn orchestrator', () => {
       code: 'configuration_failed',
       status: 400,
     });
+  });
+
+  it('keeps confirmed admission when the terminal response is lost', async () => {
+    mocks.metadata.set('session-1', { id: 'session-1' });
+    const { engine } = fakeEngine({turnResult:{ success:false, terminationUnconfirmed:true }});
+    const result = await createTaskTurnOrchestrator().runScheduledTurn(engine, payload(), '/workspace');
+    expect(result).toMatchObject({success:false, turnDispatched:true, terminationUnconfirmed:true});
   });
 
   it('lets an exact Stop cancel a creator while it waits for the scheduled lock', async () => {

@@ -15,7 +15,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React 前端提供多
 ### 核心术语约定
 
 - **Project 与 Agent** 通过 `Project.agentId` 关联。Project 管理工作区目录和用途，Agent 管理默认配置与渠道。路径可变，按[工作区身份](../src/shared/agentWorkspaceIdentity.ts)核对归属。
-- **Agent 模式** 由[共享策略](../src/shared/proactiveAgentPolicy.ts)判定。Project 的 `purpose` 为 `team-ai` 时优先使用 Team AI。其他工作区按 Agent 的 `enabled` 区分项目工作区（`standard`）和 Agent 助理（`personal-proactive`）。仅后者提供桌面与已绑定私聊共享的**主对话**。
+- **Agent 模式** 由[共享策略](../src/shared/proactiveAgentPolicy.ts)判定。Project 的 `purpose` 为 `team-ai` 时优先使用 Team AI。其他工作区按 Agent 的 `enabled` 区分项目工作区（`standard`）和 Agent 助理（`personal-proactive`）。Team AI 与 Agent 助理按需创建桌面**主对话**，只有后者可绑定私聊。模式切换保留原会话历史，按新角色重新建立主对话。
 - **工作 Agent** 是工作区内的专家预设，派发后在独立会话执行。**内置小助理**使用自己的内部工作区，其当前会话和默认配置属于小助理自己。
 - **Record** 保存文字和录音。**Task** 跟踪可独立调度的工作。**会话 Goal** 复用当前会话续跑。**Space Goal** 在云端组织 Issue。
 - **AgentNet** 让设备上的 Agent 即时协作。**Space** 管理成员、Issue 与注册身份。开放 Agent 与在 Space 注册 Agent 各自授权。
@@ -30,7 +30,7 @@ MyAgents 是基于 Tauri v2 的桌面 AI Agent 客户端。React 前端提供多
 | React 19 + TypeScript + Vite + TailwindCSS | WebView UI、Tab 内展示状态与用户交互 |
 | Tauri v2 / Rust | 应用生命周期、Sidecar 与 Worker 进程管理、持久化 Store、文件与系统 IO、HTTP/SSE 代理 |
 | 内置 Node.js | Global / Session Sidecar、Plugin Bridge、CLI 与应用随附的 Node 工具 |
-| Runtime 与计算进程 | 通过 `SessionEngine` 接入的 AI 执行环境，以及由 Rust 独立调度的文档与音频 Worker |
+| Runtime 与计算进程 | 通过 `SessionEngine` 接入的 AI 执行环境，以及由 Rust 独立调度的浏览器、文档与音频 Worker |
 
 安装版随附 Node，版本由 [运行时清单](../scripts/node-runtime.json)锁定。各入口的定位、PATH 与回退策略见[内置 Node](./tech_docs/bundled_node.md)。
 
@@ -43,7 +43,9 @@ React WebView  ⇄  Rust / Tauri     （invoke 与事件）
                    ├─ HTTP / SSE 代理
                    │   ├─ Global Sidecar    全局目录、跨会话管理
                    │   └─ Session Sidecar   单个会话的执行与实时事件
-                   │       └─ SessionEngine → 对应适配层 → Runtime
+                   │       ├─ SessionEngine → 对应适配层 → Runtime
+                   │       └─ 托管浏览器 MCP → 按分配授权的本机 HTTP → Browser Worker
+                   ├─ 托管浏览器池 → Browser Worker → 每组一套 Chromium，每会话独立 Context
                    ├─ 本机 HTTP ⇄ Plugin Bridge（OpenClaw）
                    └─ 私有 IPC  ⇄ Document Worker / Media Worker
 
@@ -84,7 +86,7 @@ Product Session ID 用于路由、持久化和事件隔离。底层 session/thre
 
 | 需要判断的问题 | 依据 |
 | --- | --- |
-| 新对话默认用什么 | Agent 的 `runtimePreference`、全局默认值及供应商和分发策略。发起时的显式选择仍须满足可用性约束 |
+| 新对话默认用什么 | Agent 的 `runtimePreference` 及供应商和分发策略。开发者设置仅在创建工作区时初始化该偏好。发起时的显式选择仍须满足可用性约束 |
 | 已有对话实际绑定什么 | 会话的 `runtimeBinding`。缺失绑定的旧数据按兼容规则解析。已有绑定不兼容时保留历史读取，禁止静默改用当前默认 Runtime |
 | 同名 Runtime 来自哪里 | [Runtime 类型与来源](../src/shared/types/runtime.ts)共同判定。托管 Codex 与系统 Codex CLI 都是 `codex`，分别来自 `managed-provider` 和 `system-cli` |
 | 操作交给谁执行 | 路由经 [SessionEngine](../src/server/session-engine/index.ts) 调用，由 [selector](../src/server/session-engine/selector.ts) 选择执行适配层。路由处理器不自行分流 |
@@ -137,7 +139,7 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 | --- | --- |
 | 用户和 Agent 配置 | `config.json`，各进程按[配置锁协议](./tech_docs/pit_of_success.md#withconfiglock)读改写 |
 | 工作区与 Agent 关联、目录、用途 | `projects.json`，有独立的项目锁。涉及 Agent 默认值和 Project 兼容镜像的变更由同一写入流程协调 |
-| Product Session 元数据与对话记录 | `SessionStore`，旧会话保留原格式，新建和 Fork 目标使用 [V2](./tech_docs/session_transcript_v2.md) |
+| Product Session 元数据与对话记录 | [SQLite 元数据](./tech_docs/session_architecture.md#session-index)由 Rust 宿主激活，Node 与 Rust 共享提交版本。正文由 `SessionStore` 管理，旧会话保留原格式，新建和 Fork 目标使用 [V2](./tech_docs/session_transcript_v2.md) |
 | DSH 原生对话与协调记录 | DSH 官方 JSONL 持久化与 Runtime 协调存储（Host 不直接写原生事件） |
 | Custom MCP OAuth 凭据 | Node `mcp-oauth` 状态存储（Global Sidecar 独占定时刷新，版本号 CAS 防止并发覆盖） |
 | 自动化任务与通知 | Rust `TaskStore` 持久化任务和需恢复的通知投递记录，调度器跟踪当前执行轮次。Cron 仅作兼容入口 |
@@ -165,7 +167,7 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 
 ### 对话与断线恢复
 
-1. **确定目标**。新 Tab 可以先持有临时标识，首条消息受理时或显式创建时再绑定正式 Product Session。已有会话复用自己的 ID。Agent 助理的[主对话协调器](../src-tauri/src/im/primary_session.rs)先发布正式会话，再提交主对话指针与相关绑定。
+1. **确定目标**。新 Tab 可以先持有临时标识，首条消息受理时或显式创建时再绑定正式 Product Session。已有会话复用自己的 ID。Agent 助理与 Team AI 共用[主对话协调器](../src-tauri/src/im/primary_session.rs)，先发布正式会话，再一起提交主对话指针与角色。只有 Agent 助理同步私聊绑定。
 2. **受理与执行**。Chat 经 Tab API 和 Rust 代理进入目标 Session Sidecar，由 `SessionEngine` 协调排队和执行。本地气泡或排队条接管输入、Runtime 受理、轮次完成和历史落盘是不同阶段，分别处理失败。
 3. **同步视图**。V2 历史通过分页 REST 建立基线。SSE 经 Rust 转发状态、实时行和增量操作，`TabProvider` 按会话身份和版本应用。建连时的快照版本用于对账，连接建立与历史读取可重叠。
 4. **断线恢复**。同一会话、同一代次的基线与重连快照一致时继续接收增量。基线缺失、版本断档或进程换代时重新对账，必要时用 REST 补齐历史。旧订阅的迟到结果不能覆盖新会话。
@@ -198,14 +200,14 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 
 | 入口 | 状态归属与执行边界 |
 | --- | --- |
-| [Task](./tech_docs/task_center.md) | `TaskApplication` 编排任务，`TaskSchedulerController` 重建调度并跟踪执行。任务启用和轮次运行是两个状态。停止时按 `queueId` 确认终态后释放持有标记 |
+| [Task](./tech_docs/task_center.md) | `TaskApplication` 编排任务，`TaskStore` 持久化计划、预算消耗和本轮决定，`TaskSchedulerController` 重建调度并跟踪执行。启用计划、排队、`SessionEngine` 接纳和结果送达各自确认。停止时按 `queueId` 确认终态后释放持有标记 |
 | [会话 Goal](./tech_docs/session_architecture.md#51-goal) | Rust `SessionGoalManager` 与 Node 编排器协作，管理会话目标、续跑、截止时间和当前轮次保护。Goal 不创建 Task |
 | [IM 渠道](./tech_docs/im_integration_architecture.md) | Rust 管理连接、绑定和投递。Agent 助理的主对话指针与私聊绑定写入 `config.json`，桌面、已绑定私聊与 Heartbeat 共享该会话。渠道在线、是否绑定及会话运行状态相互独立 |
 | [Team AI](./tech_docs/im_integration_architecture.md#team-ai-管理投影) | Project 标记工作区用途，Rust 持久化聊天专属配置。兼容修改通过会话接口同步，不能反向覆盖共享 Agent 默认值 |
 
 **后台保活**。前台 Tab 关闭后，`BackgroundCompletion` 可保留未完成的工作。IM 的每个 `ReplySlot` 持有独立租约，避免空闲回收打断生成。进程空闲不代表业务状态已提交或通知已送达。
 
-**任务通知**。启用的桌面通知在提交后即时发出，不持久重放。符合策略的 IM 和主对话投递记录随任务结果持久化，由[通知处理器](../src-tauri/src/task/notification_worker.rs)分别按渠道聊天绑定和工作区主对话指针解析。仅投主对话不自动镜像到 IM。[目标会话接纳](../src/server/session-engine/task-notification.ts)与平台送达分开判断，重试通知不重跑任务。见[投递记录](./tech_docs/task_center.md#7-task-通知策略与投递记录)。
+**任务通知**。启用的桌面通知在提交后即时发出，不持久重放。符合策略的 IM 和主对话投递记录随任务结果持久化。[通知处理器](../src-tauri/src/task/notification_worker.rs)按渠道聊天绑定解析 IM 目标，按 Agent 身份、主对话角色和当前指针解析主对话目标。角色切换后不把旧回报转投新角色。仅投主对话不自动镜像到 IM。[目标会话接纳](../src/server/session-engine/task-notification.ts)与平台送达分开判断，重试通知不重跑任务。见[投递记录](./tech_docs/task_center.md#7-task-通知策略与投递记录)。
 
 ### 工作区、附件与本地计算
 
@@ -286,7 +288,7 @@ ACK 只确认投递。消息可以仍在排队，不能据此推断模型已开�
 | Custom MCP OAuth | Node 状态存储，Global Sidecar 定时刷新，Session Sidecar 感知版本变化 | [冷启动](./tech_docs/sidecar_cold_start.md) |
 | Claude Plugin | Node 安装和配置，按目标 Runtime 加载插件或转换受支持的组件。OpenClaw 渠道插件走独立 Plugin Bridge | [Plugin 加载](./tech_docs/plugin_loading.md) |
 | Skill | 按来源区分安装、同步与工作区启用范围 | [加载路径](#技能与插件如何进入会话)、[普通安装](./guides/skill_marketplace.md)、[Space 共享](./tech_docs/space_cloud.md) |
-| 托管浏览器工具 | Rust 管 Chromium 资源、会话能力与登录持久化，Global Sidecar 管理浏览器与 Context | [托管浏览器](./tech_docs/managed_browser.md) |
+| 托管浏览器工具 | Session Sidecar 提供 MCP 入口，Rust 管资源、进程池、归属与登录。每个 Browser Worker 共享一套 Chromium，按会话隔离 Context 与执行线程 | [托管浏览器](./tech_docs/managed_browser.md) |
 | Tool Attachment | Node / Rust 数据面，统一附件协议、持久化引用与安全读取 | [Tool Attachment](./tech_docs/tool_attachment_pipeline.md) |
 | Document Processing | Rust 调度器 + 独立 Document Worker | [文档转换](./tech_docs/document_processing.md) |
 | Record / Speech | `RecordStore` 保存记录，`TaskApplication` 关联任务。Rust 管录音与转写队列，Media Worker 执行计算 | [记录与派发](#工作区附件与本地计算)、[记录交互](./design/records_and_recording.md)、[语音识别](./tech_docs/recording_and_speech_recognition.md) |

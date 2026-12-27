@@ -1,7 +1,40 @@
 import { describe, expect, it, vi } from 'vitest';
+import * as subprocess from '../utils/subprocess';
+import * as shell from '../utils/shell';
+import * as envUtils from './env-utils';
+import { PRESET_MCP_SERVERS } from '../../shared/config-types';
 
 import type { UnifiedEvent } from './types';
 import { ClaudeCodeRuntime, ClaudeCodeStreamParser } from './claude-code';
+
+vi.mock('fs', async original => ({ ...await original<typeof import('node:fs')>(), readdirSync: () => [] }));
+
+it.each([false, true])('keeps the system Claude Code CLI on native MCP settings (resume=%s)', async resume => {
+  const runtime = new ClaudeCodeRuntime();
+  const stop = new Error('stop at process boundary');
+  const launch = vi.spyOn(subprocess, 'spawn').mockImplementation(() => { throw stop; });
+  vi.spyOn(shell, 'ensureShellPath').mockResolvedValue('');
+  vi.spyOn(envUtils, 'augmentedProcessEnv').mockReturnValue({});
+  vi.spyOn(envUtils, 'resolveCommand').mockReturnValue('fixture-claude');
+  try {
+    const mcpServers = PRESET_MCP_SERVERS.filter(server => ['playwright', 'myagents-browser'].includes(server.id));
+    expect(mcpServers).toHaveLength(2);
+    for (const server of mcpServers) {
+      await expect(runtime.startSession({
+        sessionId: 'product-fixture', workspacePath: '/fixture', scenario: { type: 'desktop' },
+        ...(resume ? { resumeSessionId: 'native-fixture' } : {}),
+        mcpServers: [server],
+      }, () => {})).rejects.toBe(stop);
+      const [argv, options] = launch.mock.calls.at(-1)!;
+      expect(argv).toContain(resume ? '--resume' : '--session-id');
+      expect(argv).not.toContain('--mcp-config');
+      expect(argv).not.toContain('--strict-mcp-config');
+      expect(JSON.stringify([argv, options?.env])).not.toContain(server.id);
+    }
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
 
 it('writes a trusted reminder before the final Claude command block without parsing user XML', async () => {
   const runtime = new ClaudeCodeRuntime();

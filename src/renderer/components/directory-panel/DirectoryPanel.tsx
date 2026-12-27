@@ -35,6 +35,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useImperativeHandle,
   useMemo,
   useRef,
@@ -144,6 +145,7 @@ const DirectoryPanel = memo(
   forwardRef<DirectoryPanelHandle, DirectoryPanelProps>(function DirectoryPanel(
     {
       agentDir,
+      presentationActive = true,
       workerWorkspace,
       onOpenWorkerSession,
       projectIcon,
@@ -419,11 +421,27 @@ const DirectoryPanel = memo(
     // actively writing files. File search refreshes the index from the
     // foreground query path; background refreshes must not jump ahead of that
     // query on the Rust file-index queue.
+    const clearAutoExpandTimer = useCallback(() => {
+      if (autoExpandTimerRef.current !== null) {
+        clearTimeout(autoExpandTimerRef.current);
+        autoExpandTimerRef.current = null;
+      }
+    }, []);
+
+    const visibleRef = useRef(presentationActive);
+    const treeDirty = useRef(true);
+    const treeReading = useRef<Promise<void> | null>(null);
+    const lastRead = useRef(0);
     const rawRefresh = useCallback(() => {
+      if (!visibleRef.current) {
+        treeDirty.current = true;
+        return;
+      }
+      treeDirty.current = false;
       setError(null);
       const reqId = ++refreshReqIdRef.current;
       const isStillCurrent = () => reqId === refreshReqIdRef.current;
-      void (async () => {
+      treeReading.current = (async () => {
         try {
           const data = await fileService.dirTree();
           if (!isStillCurrent()) return; // superseded by newer refresh
@@ -492,6 +510,7 @@ const DirectoryPanel = memo(
             return { ...data, tree: merged };
           });
 
+          lastRead.current = Date.now();
           const newCount = data.tree?.children?.length || 0;
           if (newCount !== prevItemCountRef.current) {
             console.log(
@@ -501,6 +520,8 @@ const DirectoryPanel = memo(
           }
         } catch (err) {
           if (!isStillCurrent()) return;
+          treeDirty.current = true;
+          lastRead.current = 0;
           // PRD 0.2.7 Phase D: switching from sidecar HTTP to Rust invoke
           // means we no longer have to wait for sidecar readiness before
           // refreshing — Rust commands are always live. A failure here is
@@ -512,13 +533,17 @@ const DirectoryPanel = memo(
           );
           console.error("[DirectoryPanel] Failed to refresh:", err);
         }
-      })();
+      })().finally(() => {
+        if (isStillCurrent()) treeReading.current = null;
+      });
     }, [fileService]);
 
     // Debounced refresh — coalesces rapid triggers (file watcher + tool completion
     // can fire within 500ms of each other) into a single API call.
     const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const refresh = useCallback(() => {
+      treeDirty.current = true;
+      if (!visibleRef.current) return;
       if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = setTimeout(() => {
         debounceTimerRef.current = null;
@@ -526,12 +551,30 @@ const DirectoryPanel = memo(
       }, 300);
     }, [rawRefresh]);
 
-    // Cleanup debounce timer on unmount
-    useEffect(() => {
+    // Only tree presentation is gated. File watchers, saves, conflict
+    // detection and explicit file operations retain their existing owners.
+    useLayoutEffect(() => {
+      treeDirty.current = true;
+    }, [agentDir, fileService]);
+    useLayoutEffect(() => {
+      const request = refreshReqIdRef;
+      const reveal = treeRevealRequestIdRef;
+      if (presentationActive) setLoadingDirs(new Set(loadingDirsRef.current));
+      visibleRef.current = presentationActive;
+      if (presentationActive && (treeDirty.current || Date.now() - lastRead.current >= 120_000)) rawRefresh();
       return () => {
+        visibleRef.current = false;
+        clearAutoExpandTimer();
+        if (treeReading.current || debounceTimerRef.current) treeDirty.current = true;
+        if (loadingDirsRef.current.size) treeDirty.current = true;
+        loadingDirsRef.current = new Set();
+        treeReading.current = null;
+        ++request.current;
+        ++reveal.current;
         if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
       };
-    }, []);
+    }, [agentDir, presentationActive, rawRefresh, treeRevealRequestIdRef, clearAutoExpandTimer]);
 
     // Stable ref for refresh to avoid timer recreation
     const refreshRef = useRef(refresh);
@@ -564,17 +607,18 @@ const DirectoryPanel = memo(
     const expandDir = useCallback(
       async (dirPath: string) => {
         // Use ref to check loading status (stable reference, avoids dependency issues)
-        if (loadingDirsRef.current.has(dirPath)) return; // Already loading
+        if (!visibleRef.current || loadingDirsRef.current.has(dirPath)) return;
 
         // Update both ref and state
-        loadingDirsRef.current.add(dirPath);
+        const loading = loadingDirsRef.current;
+        loading.add(dirPath);
         setLoadingDirs(new Set(loadingDirsRef.current));
 
         try {
           const result = await fileService.dirExpand({ path: dirPath });
-
+          if (loading !== loadingDirsRef.current) return;
           setDirectoryInfo((prev: DirectoryTree | null) => {
-            if (!prev) return prev;
+            if (!prev || loading !== loadingDirsRef.current) return prev;
             const updatedChildren = updateNodeInTree(
               prev.tree.children ?? [],
               dirPath,
@@ -596,8 +640,10 @@ const DirectoryPanel = memo(
           console.error("[DirectoryPanel] Failed to expand directory:", err);
         } finally {
           // Update both ref and state
-          loadingDirsRef.current.delete(dirPath);
-          setLoadingDirs(new Set(loadingDirsRef.current));
+          if (loading === loadingDirsRef.current) {
+            loading.delete(dirPath);
+            setLoadingDirs(new Set(loading));
+          }
         }
       },
       [fileService, updateNodeInTree],
@@ -618,13 +664,12 @@ const DirectoryPanel = memo(
     }, [agentDir]);
 
     useEffect(() => {
-      rawRefresh(); // Initial load — no debounce needed
       // Clear old branch first to avoid flash, then fetch new
       setGitBranch(null);
       fileService.gitBranch()
         .then((data) => setGitBranch(data.branch))
         .catch(() => setGitBranch(null));
-    }, [agentDir, fileService, rawRefresh]);
+    }, [agentDir, fileService]);
 
     // Respond to external refresh trigger (parent-driven, e.g. tool completion
     // fast-path). Uses debounced refresh to coalesce rapid triggers.
@@ -644,9 +689,15 @@ const DirectoryPanel = memo(
     // Safety-net polling: catch anything the file watcher might miss.
     // With the watcher active, this is a fallback — 120s is sufficient.
     useEffect(() => {
-      const interval = setInterval(() => refreshRef.current(), 120_000);
-      return () => clearInterval(interval);
-    }, []);
+      if (!presentationActive) return;
+      let timer: ReturnType<typeof setTimeout>;
+      const poll = () => {
+        refreshRef.current();
+        timer = setTimeout(poll, 120_000);
+      };
+      timer = setTimeout(poll, treeReading.current ? 120_000 : Math.max(0, 120_000 - (Date.now() - lastRead.current)));
+      return () => clearTimeout(timer);
+    }, [presentationActive, agentDir]);
 
     // Vertical divider drag handler (tree ↔ capabilities)
     useEffect(() => {
@@ -742,14 +793,19 @@ const DirectoryPanel = memo(
       initialOpenPaths: persistedTreeStateRef?.current.openPaths,
     });
     const nodeMetaByPathRef = useRef(nodeMetaByPath);
-    useEffect(() => {
+    useLayoutEffect(() => {
       nodeMetaByPathRef.current = nodeMetaByPath;
     }, [nodeMetaByPath]);
 
     const waitForNodeMeta = useCallback(
       async (path: string, requestId: number) => {
+        // A slow refresh can span many frames. Wait for its data first,
+        // reserving the frame budget for React to commit the new tree.
         for (let attempt = 0; attempt < REVEAL_NODE_WAIT_FRAMES; attempt += 1) {
-          if (requestId !== treeRevealRequestIdRef.current) {
+          while (treeReading.current && requestId === treeRevealRequestIdRef.current) {
+            await treeReading.current;
+          }
+          if (!lastRead.current || requestId !== treeRevealRequestIdRef.current) {
             return { status: "cancelled" as const };
           }
           const meta = nodeMetaByPathRef.current.get(path);
@@ -772,6 +828,13 @@ const DirectoryPanel = memo(
         },
       ) => {
         const requestId = ++treeRevealRequestIdRef.current;
+        // A watcher can miss a new file. A reveal should verify a missing
+        // target once, absorbing pending debounce work or joining a slow read.
+        if (!nodeMetaByPathRef.current.has(path) && !treeReading.current) {
+          if (debounceTimerRef.current) clearTimeout(debounceTimerRef.current);
+          debounceTimerRef.current = null;
+          rawRefresh();
+        }
         const ancestors = ancestorDirectoryPaths(path);
         // "Missing" is a real error for search/chat reveals (the file should
         // exist), but expected noise for just-created files whose watcher
@@ -782,7 +845,7 @@ const DirectoryPanel = memo(
           }
         };
 
-        for (const ancestor of ancestors) {
+        for (const [index, ancestor] of ancestors.entries()) {
           const result = await waitForNodeMeta(ancestor, requestId);
           if (result.status === "cancelled") {
             return;
@@ -794,7 +857,10 @@ const DirectoryPanel = memo(
 
           const meta = result.meta;
           openPath(ancestor);
-          if (meta.data.loaded === false) {
+          // A folded lazy subtree may have retained a loaded, stale cache.
+          // Verify the first missing edge even after a successful root read.
+          const child = ancestors[index + 1] ?? path;
+          if (meta.data.loaded === false || !meta.data.children?.some(node => node.path === child)) {
             await expandDir(ancestor);
           }
           await waitForTreeFrame();
@@ -841,6 +907,7 @@ const DirectoryPanel = memo(
         toast,
         treeRevealRequestIdRef,
         waitForNodeMeta,
+        rawRefresh,
       ],
     );
 
@@ -849,7 +916,7 @@ const DirectoryPanel = memo(
     // when the panel was just mounted by opening the workspace (tree still loading).
     const lastExternalRevealIdRef = useRef<number | null>(null);
     useEffect(() => {
-      if (!externalRevealRequest || lastExternalRevealIdRef.current === externalRevealRequest.id) {
+      if (!presentationActive || !externalRevealRequest || lastExternalRevealIdRef.current === externalRevealRequest.id) {
         return;
       }
       lastExternalRevealIdRef.current = externalRevealRequest.id;
@@ -858,7 +925,7 @@ const DirectoryPanel = memo(
       // dedup ref) doesn't replay this stale reveal.
       void handleRevealSearchResultInTree(externalRevealRequest.path);
       onExternalRevealHandled?.(externalRevealRequest.id);
-    }, [externalRevealRequest, onExternalRevealHandled, handleRevealSearchResultInTree]);
+    }, [presentationActive, externalRevealRequest, onExternalRevealHandled, handleRevealSearchResultInTree]);
     // Bridge: `rawRefresh` (declared above `useWorkspaceTreeModel`) reads
     // expansion state through this ref. Mirror via useEffect so we don't
     // write a ref during render — matches the project's other ref-mirror
@@ -1491,13 +1558,6 @@ const DirectoryPanel = memo(
     const updateDropTarget = useCallback((val: string | null) => {
       internalDropTargetRef.current = val;
       setInternalDropTarget(val);
-    }, []);
-
-    const clearAutoExpandTimer = useCallback(() => {
-      if (autoExpandTimerRef.current !== null) {
-        clearTimeout(autoExpandTimerRef.current);
-        autoExpandTimerRef.current = null;
-      }
     }, []);
 
     // Lookup map for hit-testing during drag

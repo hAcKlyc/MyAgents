@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -42,7 +42,6 @@ const DOWNLOAD_REQUEST_TIMEOUT: Duration = crate::resource_download::RESOURCE_DO
 const DOWNLOAD_READ_TIMEOUT: Duration = DOWNLOAD_REQUEST_TIMEOUT;
 
 static STATUS: OnceLock<Mutex<BrowserResourceStatus>> = OnceLock::new();
-static STATUS_REVISION: AtomicU64 = AtomicU64::new(1);
 static AUTOMATIC_RETRY_COUNT: AtomicU8 = AtomicU8::new(0);
 static OPERATION_COORDINATOR: OnceLock<BrowserResourceOperationCoordinator> = OnceLock::new();
 
@@ -312,37 +311,28 @@ fn read_installed() -> Option<InstalledBrowserRuntime> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn installed_runtime(
+fn resolve_authorized_runtime(
     metadata: &InstalledBrowserRuntime,
     platform: &str,
 ) -> Option<BrowserResourceResolution> {
     let artifact = required_artifact()?;
-    let trusted_for_current_set = match metadata.schema_version {
-        1 => {
-            metadata
-                .manifest_signature
-                .as_deref()
-                .is_some_and(|signature| !signature.trim().is_empty())
-                && metadata.artifact_signature_verified
-        }
-        2 => {
-            metadata.source.as_deref() == Some(OFFICIAL_RUNTIME_SOURCE)
-                && metadata.sha256.eq_ignore_ascii_case(artifact.sha256)
-                && metadata.executable_relative_path == artifact.executable_relative_path
-        }
-        _ => false,
-    };
-    if !trusted_for_current_set
-        || metadata.runtime_set != REQUIRED_RUNTIME_SET
+    // Authorization already validates the source and legacy signature marker.
+    if metadata.runtime_set != REQUIRED_RUNTIME_SET
         || metadata.chromium_revision != REQUIRED_CHROMIUM_REVISION
-        || metadata.platform != platform
-        || metadata.sha256.len() != 64
+        || (metadata.schema_version == 2
+            && (!metadata.sha256.eq_ignore_ascii_case(artifact.sha256)
+                || metadata.executable_relative_path != artifact.executable_relative_path))
     {
         return None;
     }
     let root = install_dir(platform).ok()?;
     let executable = root.join(validate_relative_path(&metadata.executable_relative_path).ok()?);
-    if !executable.is_file() {
+    let file = fs::metadata(&executable).ok()?;
+    if !file.is_file() || file.len() == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o111 == 0 {
         return None;
     }
     let canonical_root = fs::canonicalize(root).ok()?;
@@ -375,30 +365,27 @@ fn has_install_authorization(metadata: &InstalledBrowserRuntime, platform: &str)
         && validate_relative_path(&metadata.executable_relative_path).is_ok()
 }
 
-fn initial_status() -> BrowserResourceStatus {
+fn disk_snapshot(
+    installed: Option<InstalledBrowserRuntime>,
+) -> (BrowserResourceStatus, Option<BrowserResourceResolution>) {
     let platform = platform_key().map(str::to_string);
-    let installed = read_installed();
-    let install_authorized = platform
+    let authorized = platform
         .as_deref()
         .zip(installed.as_ref())
-        .is_some_and(|(platform, metadata)| has_install_authorization(metadata, platform));
+        .filter(|(platform, metadata)| has_install_authorization(metadata, platform));
+    let install_authorized = authorized.is_some();
     let installed_revision = installed
         .as_ref()
         .map(|metadata| metadata.runtime_set.clone());
+    let runtime =
+        authorized.and_then(|(platform, metadata)| resolve_authorized_runtime(metadata, platform));
     let state = match platform.as_deref() {
         None => "unsupported",
-        Some(platform)
-            if installed
-                .as_ref()
-                .and_then(|metadata| installed_runtime(metadata, platform))
-                .is_some() =>
-        {
-            "ready"
-        }
+        Some(_) if runtime.is_some() => "ready",
         Some(_) if install_authorized => "checking",
         Some(_) => "never_installed",
     };
-    BrowserResourceStatus {
+    let status = BrowserResourceStatus {
         platform,
         required_revision: REQUIRED_RUNTIME_SET.to_string(),
         installed_revision,
@@ -411,9 +398,14 @@ fn initial_status() -> BrowserResourceStatus {
         error_code: None,
         retryable: state != "unsupported" && state != "ready",
         automatic_retry_count: AUTOMATIC_RETRY_COUNT.load(Ordering::Relaxed),
-        status_revision: STATUS_REVISION.load(Ordering::Relaxed),
+        status_revision: 1,
         updated_at: now_iso(),
-    }
+    };
+    (status, runtime)
+}
+
+fn initial_status() -> BrowserResourceStatus {
+    disk_snapshot(read_installed()).0
 }
 
 fn status_cell() -> &'static Mutex<BrowserResourceStatus> {
@@ -423,15 +415,27 @@ fn status_cell() -> &'static Mutex<BrowserResourceStatus> {
 fn current_status() -> BrowserResourceStatus {
     status_cell()
         .lock()
-        .map(|status| status.clone())
-        .unwrap_or_else(|_| initial_status())
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
-fn publish_status(mut status: BrowserResourceStatus) -> BrowserResourceStatus {
-    status.status_revision = STATUS_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
-    status.updated_at = now_iso();
-    status.automatic_retry_count = AUTOMATIC_RETRY_COUNT.load(Ordering::Relaxed);
-    if let Ok(mut current) = status_cell().lock() {
+fn publish_status(status: BrowserResourceStatus) -> BrowserResourceStatus {
+    publish_if_current(status, None)
+}
+
+// A disk check may span an installation or a new progress event.
+fn publish_if_current(
+    mut status: BrowserResourceStatus,
+    expected: Option<u64>,
+) -> BrowserResourceStatus {
+    {
+        let mut current = status_cell().lock().unwrap_or_else(|e| e.into_inner());
+        if expected.is_some_and(|revision| current.status_revision != revision) {
+            return current.clone();
+        }
+        status.status_revision = current.status_revision.saturating_add(1);
+        status.updated_at = now_iso();
+        status.automatic_retry_count = AUTOMATIC_RETRY_COUNT.load(Ordering::Relaxed);
         *current = status.clone();
     }
     if let Some(app) = crate::logger::get_app_handle() {
@@ -929,11 +933,23 @@ fn failure_projection(error: &str, updating: bool) -> (&'static str, bool) {
     }
 }
 
+// A live engine may still demand-load files beside the executable. Pin the
+// installed set through exact tree settlement. Only the atomic installation
+// phase is exclusive, never download, verification, or ordinary status reads.
+static RUNTIME_USE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn pin_runtime() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    RUNTIME_USE.try_read().ok()
+}
+
 fn publish_install(
     staging: &Path,
     platform: &str,
     artifact: &OfficialBrowserArtifact,
 ) -> Result<(), String> {
+    let _exclusive = RUNTIME_USE
+        .try_write()
+        .map_err(|_| "[browser-resource] Browser runtime still in use".to_string())?;
     let target = install_dir(platform)?;
     let backup = runtime_root()?.join(format!(".old-{}", Uuid::new_v4()));
     if let Some(parent) = target.parent() {
@@ -1012,8 +1028,8 @@ fn cleanup_obsolete_entries(current: &Path) -> Result<(), String> {
 }
 
 fn perform_install_owner(automatic: bool) -> Result<BrowserResourceStatus, String> {
-    if resolve_browser_resource().is_ok() {
-        return Ok(transition("ready", None, None, None, Some(100), None));
+    if let (ready, Some(_)) = observe_runtime() {
+        return Ok(ready);
     }
     let platform = platform_key().ok_or_else(|| "BROWSER_RESOURCE_UNSUPPORTED".to_string())?;
     let artifact = required_artifact()
@@ -1107,28 +1123,28 @@ fn perform_install_owner(automatic: bool) -> Result<BrowserResourceStatus, Strin
     })
     .map_err(String::from);
 
-    match result {
+    // Publish one terminal event with the actual revision and authorization.
+    let mut terminal = initial_status();
+    match result.and_then(|()| {
+        (terminal.state == "ready")
+            .then_some(())
+            .ok_or_else(|| "[browser-resource] Required Browser component is missing".to_string())
+    }) {
         Ok(()) => {
-            let mut ready = transition("ready", None, None, None, Some(100), None);
-            ready.install_authorized = true;
-            ready.installed_revision = Some(REQUIRED_RUNTIME_SET.to_string());
-            ready.retryable = false;
-            Ok(publish_status(ready))
+            terminal.progress_percent = Some(100);
+            Ok(publish_status(terminal))
         }
         Err(error) => {
-            let authorized = platform_key()
-                .zip(read_installed().as_ref())
-                .is_some_and(|(platform, metadata)| has_install_authorization(metadata, platform));
-            let state = if authorized {
-                "update_failed"
+            let authorized = terminal.install_authorized;
+            terminal.state = if authorized {
+                "update_failed".into()
             } else {
-                "install_failed"
+                "install_failed".into()
             };
             let (error_code, retryable) = failure_projection(&error, authorized);
-            let mut failed = transition(state, None, None, None, None, Some(error_code));
-            failed.install_authorized = authorized;
-            failed.retryable = retryable;
-            publish_status(failed);
+            terminal.error_code = Some(error_code.into());
+            terminal.retryable = retryable;
+            publish_status(terminal);
             ulog_warn!(
                 "[browser-resource] operation={} failed: {}",
                 if automatic { "automatic" } else { "manual" },
@@ -1145,22 +1161,56 @@ fn perform_install_blocking(automatic: bool) -> Result<BrowserResourceStatus, St
         .run(|| perform_install_owner(automatic))
 }
 
+// Re-check on explicit status reads and allocation. Never start maintenance
+// here or overwrite a live installer, including its original failure reason.
+fn readiness_change(
+    current: &BrowserResourceStatus,
+    mut disk: BrowserResourceStatus,
+) -> Option<BrowserResourceStatus> {
+    if current.operation_id.is_some() {
+        return None;
+    }
+    if disk.state == "ready" {
+        return (current.state != "ready"
+            || !current.install_authorized
+            || current.installed_revision != disk.installed_revision)
+            .then_some(disk);
+    }
+    if current.state != "ready"
+        && current.install_authorized == disk.install_authorized
+        && current.installed_revision == disk.installed_revision
+    {
+        return None;
+    }
+    if disk.state == "checking" {
+        // Only startup schedules automatic maintenance. Without a running
+        // operation, "checking" would hide the repair button indefinitely.
+        disk.state = "update_failed".to_string();
+        disk.error_code = Some("BROWSER_RESOURCE_MISSING".to_string());
+    }
+    Some(disk)
+}
+
+fn observe_runtime() -> (BrowserResourceStatus, Option<BrowserResourceResolution>) {
+    let previous = current_status();
+    let (disk, runtime) = disk_snapshot(read_installed());
+    let status = match readiness_change(&previous, disk) {
+        Some(next) => publish_if_current(next, Some(previous.status_revision)),
+        None => previous,
+    };
+    (status, runtime)
+}
+
 pub fn resolve_browser_resource() -> Result<BrowserResourceResolution, BrowserResourceStatus> {
-    let status = current_status();
-    let Some(platform) = platform_key() else {
-        return Err(status);
-    };
-    let Some(metadata) = read_installed() else {
-        return Err(status);
-    };
-    installed_runtime(&metadata, platform).ok_or(status)
+    let (status, runtime) = observe_runtime();
+    runtime.ok_or(status)
 }
 
 #[tauri::command]
 pub async fn cmd_browser_resource_status() -> Result<BrowserResourceStatus, String> {
     // Size comes from the app-signed runtime lock. Reading status never starts
     // a network request or grants automatic maintenance.
-    Ok(current_status())
+    Ok(observe_runtime().0)
 }
 
 #[tauri::command]
@@ -1177,7 +1227,7 @@ pub async fn cmd_browser_resource_install() -> Result<BrowserResourceStatus, Str
 
 #[tauri::command]
 pub async fn cmd_browser_resource_maintain() -> Result<BrowserResourceStatus, String> {
-    if !current_status().install_authorized {
+    if !observe_runtime().0.install_authorized {
         return Err("BROWSER_RESOURCE_INSTALL_NOT_AUTHORIZED".to_string());
     }
     let result = tauri::async_runtime::spawn_blocking(|| perform_install_blocking(false))
@@ -1374,6 +1424,12 @@ mod tests {
         };
         assert!(has_install_authorization(&metadata, platform));
 
+        let mut broken = metadata.clone();
+        broken.sha256 = "z".repeat(64);
+        let (status, runtime) = disk_snapshot(Some(broken));
+        assert!(runtime.is_none() && !status.install_authorized);
+        assert_eq!(status.state, "never_installed");
+
         metadata.schema_version = 2;
         metadata.source = Some(OFFICIAL_RUNTIME_SOURCE.to_string());
         metadata.manifest_signature = None;
@@ -1382,6 +1438,47 @@ mod tests {
 
         metadata.source = Some("untrusted".to_string());
         assert!(!has_install_authorization(&metadata, platform));
+    }
+
+    #[test]
+    fn missing_runtime_allows_repair_and_restoration_without_overwriting_inflight_work() {
+        let mut ready = disk_snapshot(None).0;
+        ready.state = "ready".into();
+        ready.install_authorized = true;
+        ready.installed_revision = Some(REQUIRED_RUNTIME_SET.to_string());
+        ready.retryable = false;
+        let mut missing = ready.clone();
+        missing.state = "checking".into();
+        missing.retryable = true;
+        let repair = readiness_change(&ready, missing.clone()).unwrap();
+        assert!(repair.retryable && repair.install_authorized);
+        assert_eq!(repair.state, "update_failed");
+        assert_eq!(
+            repair.error_code.as_deref(),
+            Some("BROWSER_RESOURCE_MISSING")
+        );
+        assert!(readiness_change(&repair, missing.clone()).is_none());
+        assert_eq!(
+            readiness_change(&repair, ready.clone()).unwrap().state,
+            "ready"
+        );
+
+        let mut invalid = missing.clone();
+        invalid.install_authorized = false;
+        invalid.state = "never_installed".into();
+        assert!(
+            !readiness_change(&ready, invalid.clone())
+                .unwrap()
+                .install_authorized
+        );
+        let mut active = missing.clone();
+        active.operation_id = Some("op".into());
+        for state in ["updating", "downloading", "installing", "verifying"] {
+            active.state = state.into();
+            for disk in [&invalid, &ready, &missing] {
+                assert!(readiness_change(&active, disk.clone()).is_none());
+            }
+        }
     }
 
     #[test]
@@ -1472,7 +1569,7 @@ mod tests {
         let waiter = std::thread::spawn(move || {
             waiter_coordinator.run(|| {
                 waiter_calls.fetch_add(1, Ordering::Relaxed);
-                Ok(initial_status())
+                Ok(disk_snapshot(None).0)
             })
         });
         while coordinator.state.lock().unwrap().waiters == 0 {

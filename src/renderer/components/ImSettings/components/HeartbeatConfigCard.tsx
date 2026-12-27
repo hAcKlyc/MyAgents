@@ -1,3 +1,4 @@
+import { useWorkspaceFileService } from '@/hooks/useWorkspaceFileService';
 import { Popover } from '@/components/ui/Popover';
 import { useCloseLayer } from '@/hooks/useCloseLayer';
 import { isImeComposingEvent } from '@/utils/imeKeyboard';
@@ -105,41 +106,24 @@ export default function HeartbeatConfigCard({
         [config.activeHours, update],
     );
 
-    const [previewFile, setPreviewFile] = useState<{ name: string; content: string; size: number; path: string } | null>(null);
+    const { readSettingsFile } = useWorkspaceFileService(workspacePath ?? null);
+    const [previewFile, setPreviewFile] = useState<{ workspace: string; content: string | null } | null>(null);
     const [previewLoading, setPreviewLoading] = useState(false);
+    const [readFailed, setReadFailed] = useState(false);
 
     const handleOpenHeartbeatFile = useCallback(async () => {
         if (!workspacePath) return;
         setPreviewLoading(true);
+        setReadFailed(false);
         try {
-            const { invoke } = await import('@tauri-apps/api/core');
-            const sep = workspacePath.includes('\\') ? '\\' : '/';
-            const filePath = `${workspacePath}${sep}HEARTBEAT.md`;
-            // Use Rust command to bypass Tauri fs scope (which only covers ~/.myagents)
-            const content: string = await invoke('cmd_read_workspace_file', { path: filePath }) ?? '';
-            setPreviewFile({ name: 'HEARTBEAT.md', content, size: new TextEncoder().encode(content).length, path: filePath });
-        } catch (e) {
-            console.warn('[HeartbeatConfigCard] Failed to open HEARTBEAT.md:', e);
+            const content = await readSettingsFile('HEARTBEAT.md');
+            setPreviewFile({ workspace: workspacePath, content });
+        } catch {
+            setReadFailed(true);
         } finally {
             setPreviewLoading(false);
         }
-    }, [workspacePath]);
-
-    // Direct file save via Rust command — bypasses Tauri fs scope (which only covers ~/.myagents)
-    const handleDirectSave = useCallback(async (content: string) => {
-        if (!previewFile) return;
-        const { invoke } = await import('@tauri-apps/api/core');
-        await invoke('cmd_write_workspace_file', { path: previewFile.path, content });
-    }, [previewFile]);
-
-    // Reveal file in system file manager via Tauri shell
-    const handleRevealFile = useCallback(async () => {
-        if (!previewFile) return;
-        const parentDir = previewFile.path.substring(0, previewFile.path.lastIndexOf('/'))
-            || previewFile.path.substring(0, previewFile.path.lastIndexOf('\\'));
-        const { open } = await import('@tauri-apps/plugin-shell');
-        await open(parentDir);
-    }, [previewFile]);
+    }, [workspacePath, readSettingsFile]);
 
     // Local draft for the custom-interval input. `null` = not editing → display
     // derives from the persisted value. While editing, the draft owns the
@@ -209,6 +193,7 @@ export default function HeartbeatConfigCard({
                         {workspacePath ? (
                             <button
                                 type="button"
+                                disabled={previewLoading}
                                 onClick={handleOpenHeartbeatFile}
                                 className="rounded bg-[var(--accent-warm-subtle)] px-1 py-0.5 font-mono text-xs text-[var(--accent-warm)] hover:underline cursor-pointer"
                             >
@@ -383,17 +368,18 @@ export default function HeartbeatConfigCard({
                 </div>
             )}
         </div>
-        {previewFile && (
+        {readFailed && <p role="alert" className="text-xs text-[var(--error)]">{t('agentSettings.common.documentReadFailed', { name: 'HEARTBEAT.md' })}</p>}
+        {previewFile && previewFile.workspace === workspacePath && (
             <Suspense fallback={null}>
                 <FilePreviewModal
-                    name={previewFile.name}
-                    content={previewFile.content}
-                    size={previewFile.size}
-                    path={previewFile.path}
+                    name="HEARTBEAT.md"
+                    content={previewFile.content ?? ''}
+                    size={new TextEncoder().encode(previewFile.content ?? '').length}
+                    path="HEARTBEAT.md"
+                    workspacePath={previewFile.workspace}
+                    settingsDocument={previewFile.content === null ? 'missing' : 'existing'}
                     isLoading={previewLoading}
                     onClose={() => setPreviewFile(null)}
-                    onSave={handleDirectSave}
-                    onRevealFile={handleRevealFile}
                 />
             </Suspense>
         )}
