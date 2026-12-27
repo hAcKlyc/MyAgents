@@ -1,5 +1,6 @@
 import { createSdkMcpServer, query, tool, type McpServerConfig, type Options, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer, type ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -51,8 +52,11 @@ it.runIf(!!executable).each(['prewarmed', 'cold', 'unresponsive'] as const)(
     const newFixture = () => createSdkMcpServer({ name: 'fixture', version: '1.0',
       tools: [tool('echo', 'Echo', {}, async () => ({ content: [{ type: 'text', text: 'echo' }] }))] });
     const fixture = newFixture();
+    const handshake = join(home, 'handshake-started');
     const playwright: McpServerConfig = mode === 'unresponsive'
-      ? { command: process.execPath, args: ['-e', 'process.stdin.resume();setTimeout(()=>process.exit(0),30000)'] }
+      ? { command: process.execPath, args: ['-e',
+        "process.stdin.resume();require('node:fs').writeFileSync(process.argv[1],'ready');setTimeout(()=>process.exit(0),30000)",
+        handshake] }
       : buildMcpStdioLaunchConfig({ id: 'playwright', isBuiltin: true, command: 'npx',
         args: [PLAYWRIGHT_MCP_PACKAGE_SPEC, '--isolated', '--headless', '--executable-path', executable!] });
     const prefix = 'mcp__playwright__browser_';
@@ -60,7 +64,7 @@ it.runIf(!!executable).each(['prewarmed', 'cold', 'unresponsive'] as const)(
     let origin = '';
     const script = [
       ...mode === 'prewarmed' ? [] : ['Read', 'finish'],
-      ...mode === 'unresponsive' ? ['Read', 'finish'] : ['navigate', 'snapshot', 'close', 'navigate', 'snapshot', 'finish'],
+      ...mode === 'unresponsive' ? ['Read', 'finish'] : ['navigate', 'snapshot', 'close', 'navigate', 'snapshot', 'Read', 'finish'],
     ];
     const requests: { names: string[]; previous: string }[] = [];
     const listener = createServer(async (req, res) => {
@@ -97,8 +101,16 @@ it.runIf(!!executable).each(['prewarmed', 'cold', 'unresponsive'] as const)(
       }
       await done.promise;
     }
+    // Hook replies share the SDK control stream with setMcpServers. Without
+    // real hooks, an unresponsive registration can falsely look independent.
+    const readHooks: string[] = [];
+    const observeRead = (stage: string) => [{ matcher: 'Read', hooks: [async () => {
+      readHooks.push(stage);
+      return { continue: true };
+    }] }];
     const options: Options = {
       cwd: home, env: sdkEnv(home, origin),
+      hooks: { PreToolUse: observeRead('pre'), PostToolUse: observeRead('post') },
       mcpServersDelivery: 'initialize', mcpServers: mode === 'prewarmed' ? { fixture, playwright } : { fixture },
       model: 'claude-sonnet-4-6', settingSources: [], tools: ['Read'], allowedTools: ['Read', 'mcp__playwright__*'],
       maxTurns: script.length + 1, strictMcpConfig: true, persistSession: mode === 'unresponsive',
@@ -112,17 +124,25 @@ it.runIf(!!executable).each(['prewarmed', 'cold', 'unresponsive'] as const)(
       let registration: Promise<void> | undefined;
       const consume = (async () => {
         for await (const message of run) {
-          if (message.type === 'system' && message.subtype === 'init' && mode !== 'prewarmed' && !registration) {
+          if (message.type !== 'result') continue;
+          expect(message.subtype).toBe('success');
+          // Mirror the product's first idle boundary. A cold query runs the
+          // whole first turn before adding Playwright, including its hooks.
+          if (!registration && mode !== 'prewarmed') {
+            expect(requests[0].names).not.toContain(prefix + 'navigate');
+            expect(requests[1].previous).toContain('Independent local file was read.');
+            expect(readHooks).toEqual(['pre', 'post']);
             registration = run.setMcpServers({ fixture, playwright }).then(result => {
               if (result.removed.length || Object.keys(result.errors).length) throw new Error('Browser registration failed');
             });
             void registration.catch(() => {}); // Closing a deliberately hung handshake rejects its pending control request.
           }
-          if (message.type !== 'result') continue;
-          expect(message.subtype).toBe('success');
           session = message.session_id;
           if (++completed === turns) break;
-          if (mode === 'cold') await registration;
+          if (mode === 'cold') {
+            await registration;
+            expect((await run.mcpServerStatus()).find(server => server.name === 'playwright')?.tools?.length).toBeGreaterThan(0);
+          }
           followup.resolve();
         }
       })();
@@ -137,6 +157,7 @@ it.runIf(!!executable).each(['prewarmed', 'cold', 'unresponsive'] as const)(
         // The native input loop waits on the hung control request. Close
         // the idle owner and send only the new prompt to the same Session.
         expect(session).toBeTruthy();
+        await expect.poll(() => existsSync(handshake), { timeout: 5_000 }).toBe(true);
         run.close();
         replacement = query({ prompt: 'Read a local file again.', options: {
           ...options, resume: session, mcpServers: { fixture: newFixture() },
@@ -150,6 +171,7 @@ it.runIf(!!executable).each(['prewarmed', 'cold', 'unresponsive'] as const)(
         expect(completed).toBe(2);
       }
       expect(requests).toHaveLength(script.length);
+      expect(readHooks).toEqual(script.filter(step => step === 'Read').flatMap(() => ['pre', 'post']));
       for (const [index, step] of script.entries()) {
         expect(requests[index].names).toContain('mcp__fixture__echo');
         if (step === 'Read') expect(requests[index + 1].previous).toContain('Independent local file was read.');
