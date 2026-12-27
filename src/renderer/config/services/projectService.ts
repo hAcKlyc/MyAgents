@@ -8,7 +8,7 @@ import type { Project } from '../types';
 import { atomicModifyConfig } from './appConfigService';
 import { notifyConfigChanged, type ConfigChangeNotification } from './configEvents';
 import { DEFAULT_SYSTEM_PRESET_WORKSPACE_ID, getSystemPresetProjectMetadataPatch, isProjectArchived, isSystemPresetProject } from '../types';
-import { freshPrimaryImAutoBindPatch, heartbeatOnTeamEntry } from '../../../shared/proactiveAgentPolicy';
+import { freshPrimaryImAutoBindPatch, heartbeatOnTeamEntry, teamMemorySettings } from '../../../shared/proactiveAgentPolicy';
 import { workspacePathsEqual } from '../../../shared/workspacePath';
 import {
     isBrowserDevMode,
@@ -289,7 +289,7 @@ async function writeProjectChange(
             await atomicModifyConfig(config => ({
                 ...config,
                 agents: config.agents?.map(agent => agent.id === project.agentId
-                    ? { ...agent, heartbeat: heartbeatOnTeamEntry(agent), teamHeartbeatIndependent: true }
+                    ? { ...agent, ...teamMemorySettings(agent), heartbeat: heartbeatOnTeamEntry(agent), teamHeartbeatIndependent: true }
                     : agent),
             }), { notification: 'deferred' });
         }

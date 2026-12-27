@@ -52,14 +52,27 @@ def collect_recent_logs(memory_dir: Path, today: date, days: int = 30) -> list[P
     rows: list[tuple[date, Path]] = []
     if memory_dir.is_symlink() or not memory_dir.is_dir():
         return []
-    for path in memory_dir.glob("*.md"):
-        if path.is_symlink() or not path.is_file():
+    for folder in (memory_dir, memory_dir / "daily"):
+        if folder.is_symlink() or not folder.is_dir():
             continue
-        parsed = parse_iso_date(path.name)
-        if parsed and 0 <= (today - parsed).days <= days:
-            rows.append((parsed, path))
+        for path in folder.glob("*.md"):
+            if path.is_symlink() or not path.is_file():
+                continue
+            parsed = parse_iso_date(path.name)
+            if parsed and 0 <= (today - parsed).days <= days:
+                rows.append((parsed, path))
     rows.sort(key=lambda item: item[0], reverse=True)
     return [path for _, path in rows]
+
+
+def channel_notes(memory_dir: Path) -> list[Path]:
+    folder = memory_dir / "channels"
+    if memory_dir.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        return []
+    return sorted(
+        path for path in folder.rglob("*.md")
+        if path.name.lower() != "readme.md" and not path.is_symlink() and path.is_file()
+    )
 
 
 def topic_last_updated(path: Path) -> tuple[date | None, str]:
@@ -132,6 +145,7 @@ def init_progress(repo: Path, today: date) -> None:
     sources = [
         path for path in rule_files(repo)
         if any(kind in path.name.lower() for kind in ("soul", "user", "memory"))
+        or re.fullmatch(r"(?:\d+-)?(?:identity|principles|team|goals|workplace)\.md", path.name.lower())
     ]
     if last_file:
         sources.append(last_file)
@@ -153,7 +167,11 @@ def print_preparation(repo: Path, today: date) -> None:
     memory_dir = repo / "memory"
     report, notes, _ = molt_files(memory_dir / "molts")
     print(f"# Molt Preparation - {today.isoformat()}")
-    for label, paths in (("Rules", rule_files(repo)), ("Recent logs", collect_recent_logs(memory_dir, today))):
+    for label, paths in (
+        ("Rules", rule_files(repo)),
+        ("Recent logs", collect_recent_logs(memory_dir, today)),
+        ("Channel notes", channel_notes(memory_dir)),
+    ):
         if paths:
             print(f"\n## {label}")
             for path in paths:

@@ -1193,7 +1193,12 @@ async function admitExternalUserMessageAfterDispatch(
     onDispatchAccepted,
   );
   try {
-    await persist();
+    // Guarded sends publish their admission receipt before writing the user
+    // row. A fast V1 terminal must drain this save before taking the same
+    // transcript cursor. V2 already orders these writes in TranscriptWriter.
+    const persistence = persist();
+    if (!getExternalProductContent()) trackInFlightSave(persistence);
+    await persistence;
   } catch (error) {
     // Native admission already succeeded. Keep the accepted live projection;
     // the existing transcript append path can persist its tail at turn end.

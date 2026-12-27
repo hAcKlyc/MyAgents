@@ -657,6 +657,15 @@ export const TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID = 'timo';
 export const DEFAULT_SYSTEM_PRESET_WORKSPACE_ID: SystemPresetWorkspaceId =
   'mino';
 
+/** Template provenance determines the initial mode only. The user can later leave Team AI. */
+export function workspacePurposeOnCreation(
+  input: Pick<Project, 'purpose' | 'templateId' | 'templateSource'>,
+): Project['purpose'] {
+  return input.templateSource === 'builtin' && input.templateId === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID
+    ? 'team-ai'
+    : input.purpose;
+}
+
 export function isSystemPresetProject(
   project: Pick<Project, 'workspaceType' | 'systemPresetId'> | null | undefined,
 ): boolean {
@@ -785,7 +794,9 @@ export const PRESET_TEMPLATES: WorkspaceTemplate[] = [
     icon: 'compass',
     isBuiltin: true,
     agentDefaults: {
-      enabled: true,
+      // Team AI owns the primary and maintenance jobs via Project.purpose.
+      // Leaving a newly created team must not activate a personal assistant.
+      enabled: false,
       heartbeat: {
         enabled: true,
         intervalMinutes: 240,

@@ -11495,7 +11495,7 @@ async function main() {
           const runtimeType = engine.getRuntimeIdentity().runtime;
           const runtimeSessionId = getRuntimeSessionIdForRequest();
           const taskDispatchGuard = isAuto
-            ? createTaskDispatchGuard(taskId, queueId, managementSessionId)
+            ? createTaskDispatchGuard(taskId, queueId, managementSessionId, 'memory-update')
             : undefined;
           let skippedRecentActivity = false;
           const memoryDispatchGuard = taskDispatchGuard

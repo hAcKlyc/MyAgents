@@ -42,7 +42,7 @@ import {
   type ResolvedAgentWorkspaceProjection,
 } from '../../../shared/agentWorkspaceIdentity';
 import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspace';
-import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode } from '../../../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode, teamMemorySettings } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
 import { recordCommittedAgentImDefaults } from '../agentImSyncChanges';
 import { reasoningEffortForProviderModel } from '../../../shared/reasoningEffort';
@@ -391,7 +391,9 @@ export async function reconcilePersistedAgentWorkspaceIdentities(
 ): Promise<PersistedAgentWorkspaceIdentityResult> {
   const result = await withAgentConfigIntentLock(() => reconcilePersistedAgentWorkspaceIdentitiesLocked(options));
   for (const agent of result.createdAgents) {
-    if (agent.enabled) await reconcileProjectAgentMode(agent.id);
+    if (agent.enabled || result.projects.some(p => p.agentId === agent.id && p.purpose === 'team-ai')) {
+      await reconcileProjectAgentMode(agent.id);
+    }
   }
   return result;
 }
@@ -1210,21 +1212,30 @@ async function syncAgentRuntime(
   }
 }
 
-export async function configureMemoryAutoUpdateTaskForAgent(
-  agent: AgentConfig,
-  workspacePath: string,
-): Promise<void> {
+type MemoryWorkspace = ResolvedAgentWorkspaceProjection<Project, AgentConfig>;
+
+/** Startup also covers teams created before memory settings were persisted. */
+function memoryForWorkspace({ agent, project }: MemoryWorkspace) {
+  const mode = resolveAgentWorkspaceMode({ purpose: project?.purpose, enabled: agent.enabled });
+  const active = mode !== 'standard' && !isProjectArchived(project);
+  const { memoryAutoUpdate, memoryEvolution } = mode === 'team-ai' ? teamMemorySettings(agent) : agent;
+  return {
+    memoryAutoUpdate: memoryAutoUpdate && { ...memoryAutoUpdate, enabled: active && memoryAutoUpdate.enabled },
+    evolutionEnabled: active && memoryEvolution?.enabled === true,
+  };
+}
+
+export async function configureMemoryAutoUpdateTaskForAgent(workspace: MemoryWorkspace): Promise<void> {
   const { isTauriEnvironment } = await import('@/utils/browserMock');
   if (!isTauriEnvironment()) return;
 
+  const { agent, workspacePath } = workspace;
   const { invoke } = await import('@tauri-apps/api/core');
   await invoke('cmd_configure_memory_auto_update_task', {
     request: {
       agentId: agent.id,
       workspacePath,
-      memoryAutoUpdate: agent.memoryAutoUpdate
-        ? { ...agent.memoryAutoUpdate, enabled: agent.enabled && agent.memoryAutoUpdate.enabled }
-        : undefined,
+      memoryAutoUpdate: memoryForWorkspace(workspace).memoryAutoUpdate,
       heartbeat: agent.heartbeat,
     },
   });
@@ -1250,28 +1261,25 @@ export function projectMemoryEvolutionTaskRuntimeForAgent(
   };
 }
 
-export async function configureMemoryEvolutionTasksForAgent(
-  agent: AgentConfig,
-  workspaceId: string,
-  workspacePath: string,
-  enabled: boolean,
-): Promise<void> {
+export async function configureMemoryEvolutionTasksForAgent(workspace: MemoryWorkspace): Promise<void> {
   const { isTauriEnvironment } = await import('@/utils/browserMock');
-  if (!isTauriEnvironment()) return;
+  const { agent, project, workspacePath } = workspace;
+  if (!isTauriEnvironment() || !project) return;
 
   const { invoke } = await import('@tauri-apps/api/core');
   const runtimeProjection = projectMemoryEvolutionTaskRuntimeForAgent(agent);
+  const { memoryAutoUpdate, evolutionEnabled } = memoryForWorkspace(workspace);
   await invoke('cmd_configure_memory_evolution_tasks', {
     request: {
       agentId: agent.id,
-      workspaceId,
+      workspaceId: project.id,
       workspacePath,
       runtime: runtimeProjection.runtime,
       runtimeConfig: runtimeProjection.runtimeConfig,
       mcpEnabledServers: agent.mcpEnabledServers,
-      memoryAutoUpdate: agent.memoryAutoUpdate,
+      memoryAutoUpdate,
       heartbeat: agent.heartbeat,
-      enabled: agent.enabled && enabled,
+      enabled: evolutionEnabled,
     },
   });
 }

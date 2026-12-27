@@ -75,11 +75,12 @@ def inspect_rules(repo: Path, report: Report) -> list[Path]:
     sizes = []
     for path in rule_files(repo):
         name = path.name.lower()
-        if not any(kind in name for kind in ("soul", "user", "memory")):
+        if not any(kind in name for kind in ("soul", "user", "memory")) and not re.fullmatch(
+            r"(?:\d+-)?(?:identity|principles|team|goals|workplace)\.md", name
+        ):
             report.info("substrate", rel(repo, path))
             continue
-        if "memory" in name:
-            memory_files.append(path)
+        memory_files.append(path)
         size = path.stat().st_size
         sizes.append(size)
         report.add("WARN" if size > LARGE_RULE_BYTES else "INFO", "budget",
@@ -122,12 +123,16 @@ def has_anchor(text: str, anchor: str) -> bool:
     return False
 
 
-def check_topic_pointers(repo: Path, report: Report, text: str) -> None:
-    topics = repo / "memory" / "topics"
-    references = set(re.findall(r"memory/topics/([\w.-]+\.md)(?:#([\w.-]+))?", text))
+def check_memory_pointers(repo: Path, report: Report, text: str) -> None:
+    references = set(re.findall(
+        r"memory/((?:topics|daily|channels(?:/[\w.%-]+)*)/[\w.%-]+\.md)(?:#([\w.-]+))?", text
+    ))
     for name, anchor in sorted(references):
-        path = topics / name
-        if topics.parent.is_symlink() or topics.is_symlink() or path.is_symlink():
+        parts = name.split("/")
+        if any(part in {".", ".."} for part in parts):
+            continue
+        path = repo / "memory" / name
+        if any((repo / "memory").joinpath(*parts[:i]).is_symlink() for i in range(len(parts) + 1)):
             report.info("pointer", f"跳过符号链接，需人工核对: {name}")
         elif not path.is_file():
             report.red("pointer", f"未找到 {name}，请核对原文是否为实际引用")
@@ -135,7 +140,7 @@ def check_topic_pointers(repo: Path, report: Report, text: str) -> None:
             try:
                 content = path.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
-                report.warn("pointer", f"无法读取 topic: {name}")
+                report.warn("pointer", f"无法读取记忆文件: {name}")
                 continue
             if not has_anchor(content, anchor):
                 report.warn("pointer", f"未识别到目标锚点，请核对: {name}#{anchor}")
@@ -175,7 +180,7 @@ def main() -> int:
             report.warn("substrate", f"无法读取 {rel(repo, memory_path)}: {exc}")
             continue
         show_verification_dates(report, memory_path, text)
-        check_topic_pointers(repo, report, text)
+        check_memory_pointers(repo, report, text)
 
     if args.json:
         print(json.dumps(report.items, ensure_ascii=False, indent=2))

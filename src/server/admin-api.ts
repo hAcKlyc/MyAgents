@@ -112,7 +112,8 @@ import {
   WorkspaceAgentRegistrationError,
   type PersistedAgentWorkspaceProjection,
 } from './utils/agent-workspace-identity';
-import { buildProactiveAgentTogglePatch } from '../shared/proactiveAgentPolicy';
+import { buildProactiveAgentTogglePatch, heartbeatOnTeamEntry, teamMemorySettings } from '../shared/proactiveAgentPolicy';
+import { DEFAULT_HEARTBEAT_CONFIG } from '../shared/types/im';
 import {
   isReservedBuiltinBrowserMcpId,
   MANAGED_BROWSER_MCP_ID,
@@ -1847,6 +1848,23 @@ export async function handleAgentCreate(payload: {
         : {}),
     });
 
+    if (result.created && result.purpose === 'team-ai') {
+      const reconciled = await managementApi(
+        '/api/agent/reload-config',
+        'POST',
+        { agentId: result.agentId, patch: { reconcilePrimaryMode: true } },
+        { timeoutMs: AGENT_LIFECYCLE_LOOPBACK_TIMEOUT_MS },
+      ).catch((error: unknown) => ({ ok: false, error: String(error) }));
+      if (reconciled.ok !== true) {
+        return {
+          success: false,
+          code: 'TEAM_AI_SETUP_DEFERRED',
+          error: `Team AI '${result.agentId}' was created. Open Team AI to review pending setup. ${reconciled.error ?? ''}`.trim(),
+          data: result,
+        };
+      }
+    }
+
     // Attach effectiveDefaults summary so callers immediately observe birth defaults.
     const showResp = await handleAgentShow({ agentId: result.agentId });
     const effectiveDefaults =
@@ -1945,6 +1963,7 @@ export async function handleAgentList(
           agentId: agent.id,
           name: agent.name,
           projectId: project?.id ?? null,
+          ...(project?.purpose === 'team-ai' ? { purpose: project.purpose } : {}),
           workspacePath,
           enabled: agent.enabled === true,
           archived: project ? isProjectArchived(project) : false,
@@ -5506,8 +5525,9 @@ BEHAVIOR / SAFETY
   - Without --workspacePath, creates an empty directory at ~/.myagents/projects/<sanitized-name>
     (or copies --template into it). Fails closed with WORKSPACE_ALREADY_EXISTS if that path
     already exists; never silently appends '-2'.
-  - Newly created Agents always start with enabled=false (proactive Heartbeat/Memory paused),
-    even when initialized from --template mino. Does not start AI or open network access.
+  - The personal assistant starts disabled, including for --template mino.
+  - The built-in --template timo creates a Team AI workspace with its own main chat,
+    heartbeat and automatic memory maintenance. Open Team AI to manage it.
   - Registering an already-registered --workspacePath without config/name overrides is idempotent;
     passing config/name overrides for an already-registered workspace fails closed so existing
     settings are not overwritten (use 'myagents agent set <agentId> ...' instead).`,
@@ -9256,6 +9276,7 @@ export async function handleAgentShow(payload: {
     };
   }
   const { agent, project, workspacePath } = identity;
+  const teamMemory = project?.purpose === 'team-ai' ? teamMemorySettings(agent) : undefined;
   const projectPluginIds = identity.association === 'project-linked' ? project?.enabledPluginIds : undefined;
   const enabledPluginIds = agent.enabledPluginIds ?? projectPluginIds;
 
@@ -9300,6 +9321,18 @@ export async function handleAgentShow(payload: {
       agentId: agent.id,
       name: agent.name,
       enabled: agent.enabled,
+      // Keep the personal switch compatible. Team settings describe configured
+      // intent, including while archival suspends scheduled work.
+      ...(teamMemory ? {
+        purpose: project?.purpose,
+        teamSettings: {
+          heartbeat: agent.teamHeartbeatIndependent === true
+            ? agent.heartbeat?.enabled ?? DEFAULT_HEARTBEAT_CONFIG.enabled
+            : heartbeatOnTeamEntry(agent).enabled === true,
+          memoryAutoUpdate: teamMemory.memoryAutoUpdate.enabled,
+          memoryEvolution: teamMemory.memoryEvolution.enabled,
+        },
+      } : {}),
       projectId: project?.id ?? null,
       workspacePath,
       archived: project ? isProjectArchived(project) : false,

@@ -191,12 +191,13 @@
     "timo": {
       "title": "Team partner Timo",
       "description": "A team-oriented AI Agent built to evolve with your workflow. Starts with 6 orthogonal configs and adapts as you work together.",
-      "intro": "A long-term teammate built for multi-person collaboration and real business work. Ships with 6 orthogonal rules and channel-isolated memory so it steadily adapts to your team, boundaries, and goals.",
+      "intro": "A long-term teammate with six built-in team guides. The main chat, groups and private chats keep separate histories and share business knowledge stored in the workspace.",
       "capEvolveTitle": "Adapts to your team",
       "capEvolveDescription": "Maintains project memory, channel context, and 6 orthogonal rules as you collaborate",
       "capMethodsTitle": "Team workflow built in",
       "capMethodsDescription": "Guided onboarding, evidence-based delivery, and continuous Heartbeat follow-ups",
-      "hint": "Other settings can be changed in Agent settings after creation"
+      "hint": "Opens Team AI and shows its sidebar shortcut. Adjust memory and heartbeat in Agent settings.",
+      "shortcutFailed": "Workspace created. To show the sidebar shortcut, turn on the Team AI panel in Settings → About & Help → Lab."
     },
     "template": {
       "detailTitle": "Template · {{name}}",
@@ -233,6 +234,7 @@
       "exists": "This folder already exists",
       "archived": "This folder is archived. Restore it from the archive",
       "createFailed": "Failed to create: {{message}}",
+      "activationDeferred": "Workspace created. Startup is still pending. Check memory and heartbeat in Agent settings. You don’t need to create the workspace again.",
       "pickFailed": "Failed to choose folder: {{message}}",
       "addTemplateFailed": "Failed to add template: {{message}}",
       "updateTemplateFailed": "Failed to save template: {{message}}",

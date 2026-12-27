@@ -62,6 +62,54 @@ test('custom and multiple memory files are all audited without synthesizing opti
   assert.doesNotMatch(notes, /custom-rules\.md|first principle|second principle/);
   assert.equal(readdirSync(join(repo, '.claude/rules')).length, 3);
 });
+test('Timo audits six rules, lists both log layouts and keeps each Bot’s notes separate', t => {
+  const repo = workspace(t);
+  const names = readdirSync(join(root, 'bundled-workspaces/timo/.claude/rules')).filter(name => name.endsWith('.md'));
+  assert.equal(names.length, 6);
+  const recent = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  const paths = [
+    `memory/${recent}.md`, `memory/daily/${recent}.md`,
+    'memory/channels/feishu/bot-one/group/chat_id/same%2Fid.md',
+    'memory/channels/feishu/bot-two/group/chat_id/same%2Fid.md',
+  ];
+  for (const path of [...paths, 'memory/channels/README.md', 'memory/daily/2000-01-01.md']) {
+    mkdirSync(join(repo, path, '..'), { recursive: true });
+    writeFileSync(join(repo, path), '## 结论\n业务原文\n');
+  }
+  for (const name of names) rule(repo, name);
+  rule(repo, '03-TEAM.md', [
+    `${paths[2]}#结论`, `${paths[3]}#旧结论`, paths[1],
+    'memory/channels/feishu/bot-one/direct/user_id/missing.md',
+  ].join('\n'));
+  const report = JSON.parse(run('gardener', repo, '--json'));
+  const pointers = report.filter(item => item.check === 'pointer');
+  assert.equal(pointers.length, 2);
+  assert.ok(pointers.some(item => item.level === 'WARN' && item.message.includes('bot-two')));
+  assert.ok(pointers.some(item => item.level === 'RED' && item.message.includes('missing.md')));
+  const preparation = run('molt', repo);
+  for (const path of paths) assert.ok(preparation.includes(path), path);
+  assert.doesNotMatch(preparation, /README|2000-01-01|业务原文/);
+  run('molt', repo, '--init-progress');
+  const notes = progress(repo);
+  for (const name of names) {
+    assert.ok(report.some(item => item.check === 'budget' && item.message.includes(name)), name);
+    assert.ok(notes.includes(name), name);
+  }
+});
+test('Team memory helpers skip linked log and channel directories', { skip: process.platform === 'win32' }, t => {
+  const repo = workspace(t);
+  const external = workspace(t);
+  const recent = new Date(Date.now() - 86_400_000).toISOString().slice(0, 10);
+  mkdirSync(join(repo, 'memory/channels'), { recursive: true });
+  writeFileSync(join(external, `${recent}.md`), 'example');
+  symlinkSync(external, join(repo, 'memory/daily'));
+  symlinkSync(external, join(repo, 'memory/channels/linked'));
+  rule(repo, '06-MEMORY.md', `memory/channels/linked/${recent}.md#result`);
+  const pointers = JSON.parse(run('gardener', repo, '--json')).filter(item => item.check === 'pointer');
+  assert.equal(pointers.length, 1);
+  assert.equal(pointers[0].level, 'INFO');
+  assert.ok(!run('molt', repo).includes(recent + '.md'));
+});
 test('inspecting an idle workspace needs no setup and creates no maintenance files', t => {
   const repo = workspace(t);
   run('molt', repo);

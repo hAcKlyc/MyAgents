@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   toastWarning: vi.fn(),
   systemPromptsEditing: false,
   workspacePath: '/Users/me/mino',
+  team: false,
   agentRuntime: 'codex',
   agentPermissionMode: 'plan',
 }));
@@ -139,7 +140,7 @@ vi.mock('@/hooks/useConfig', () => ({
       agents: [{
         id: 'agent-1',
         name: 'mino',
-        enabled: true,
+        enabled: !mocks.team,
         workspacePath: mocks.workspacePath,
         runtime: mocks.agentRuntime,
         permissionMode: mocks.agentPermissionMode,
@@ -155,6 +156,7 @@ vi.mock('@/hooks/useConfig', () => ({
     projects: [{
       id: 'workspace-1',
       agentId: 'agent-1',
+      purpose: mocks.team ? 'team-ai' : undefined,
       displayName: 'mino',
       icon: 'bolt',
       isAgent: true,
@@ -176,6 +178,7 @@ describe('WorkspaceConfigPanel i18n', () => {
     mocks.agentPermissionMode = 'plan';
     mocks.systemPromptsEditing = false;
     mocks.workspacePath = '/Users/me/mino';
+    mocks.team = false;
     await i18n.changeLanguage('en-US');
     const runtimes = {
       builtin: { installed: true },
@@ -237,6 +240,16 @@ describe('WorkspaceConfigPanel i18n', () => {
     expect(await screen.findByText('Current')).toBeInTheDocument();
     expect(screen.queryByText('Agent 设置')).not.toBeInTheDocument();
     expect(screen.queryByText('基础设置')).not.toBeInTheDocument();
+  });
+
+  it('offers one memory and heartbeat settings page for a team without the personal assistant', async () => {
+    mocks.team = true;
+    render(<WorkspaceConfigPanel agentDir={mocks.workspacePath} onClose={vi.fn()} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: 'Memory & heartbeat' }));
+    expect(screen.getByRole('switch', { name: 'Heartbeat' })).toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Memory Update' })).toBeChecked();
+    expect(screen.getByRole('switch', { name: 'Memory Evolution' })).toBeChecked();
+    expect(screen.getByText(/separately for the team main chat/)).toBeInTheDocument();
   });
 
   it('uses the shared permission menu in Agent settings', async () => {

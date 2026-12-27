@@ -97,6 +97,7 @@ import {
 } from '@/config/services/agentConfigService';
 import {
   archiveProject,
+  reconcileProjectAgentMode,
   unarchiveProject,
 } from '@/config/services/projectService';
 import { useConfig } from '@/hooks/useConfig';
@@ -1061,9 +1062,16 @@ export default memo(function GlobalSidebar({
       const wasEnabled = agent?.enabled === true;
       const archived = await archiveProject(latest.id, { agentEnabledBeforeArchive: wasEnabled });
       if (!archived) throw new Error(`Project ${latest.id} not found`);
-      if (agent && wasEnabled) await setAgentEnabledForLifecycle(agent.id, false);
-      if (agent) await stopAgentChannelsForLifecycle(agent);
-      await refreshConfig();
+      try {
+        if (agent && wasEnabled) await setAgentEnabledForLifecycle(agent.id, false);
+        else if (archived.purpose === 'team-ai' && archived.agentId) {
+          // Teams own scheduled work even when the personal assistant is off.
+          await reconcileProjectAgentMode(archived.agentId);
+        }
+      } finally {
+        if (agent) await stopAgentChannelsForLifecycle(agent);
+        await refreshConfig();
+      }
       toastRef.current.success(tLauncher('toasts.workspaceArchived'));
     } catch (error) {
       console.error('[GlobalSidebar] Failed to archive workspace:', error);
@@ -1081,14 +1089,16 @@ export default memo(function GlobalSidebar({
       const shouldRestoreAgent = latest.archivedAgentEnabledBeforeArchive === true;
       const restored = await unarchiveProject(latest.id);
       if (!restored) throw new Error(`Project ${latest.id} not found`);
-      if (shouldRestoreAgent && latest.agentId) {
+      if (restored.agentId && (shouldRestoreAgent || restored.purpose === 'team-ai')) {
         try {
-          await setAgentEnabledForLifecycle(latest.agentId, true);
+          if (shouldRestoreAgent) await setAgentEnabledForLifecycle(restored.agentId, true);
+          else await reconcileProjectAgentMode(restored.agentId);
         } catch (error) {
-          await archiveProject(latest.id, {
+          await archiveProject(restored.id, {
             archivedAtIso: latest.archivedAt,
-            agentEnabledBeforeArchive: true,
+            agentEnabledBeforeArchive: shouldRestoreAgent,
           });
+          if (restored.purpose === 'team-ai') await reconcileProjectAgentMode(restored.agentId);
           throw error;
         }
       }

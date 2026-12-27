@@ -4532,10 +4532,36 @@ async fn task_turn_authorize_handler(
             "error": "Task execution was canceled before dispatch",
         }));
     }
-    let history_scope = match crate::task::get_task_store() {
-        Some(store) => store.get(task_id).await.and_then(|task| task.history_scope),
+    let task = match crate::task::get_task_store() {
+        Some(store) => store.get(task_id).await,
         None => None,
     };
+    if let Some(batch) = task.as_ref().filter(|row| {
+        row.managed_kind.as_deref() == Some(task::MANAGED_KIND_MEMORY_AUTO_UPDATE_BATCH)
+    }) {
+        // Only the host can attest to same-Session maintenance. The batch never
+        // inherits a chat's rights, even while its own Session is being resumed.
+        if !crate::memory_auto_update::can_dispatch_memory_update(
+            batch,
+            session_id,
+            get_agents(),
+            get_im_bots(),
+        )
+        .await
+            || !scheduler
+                .owns_execution_session(task_id, queue_id, session_id)
+                .await
+        {
+            return Json(serde_json::json!({
+                "ok": false, "code": "task_permission_changed",
+                "error": "Memory update target is no longer current",
+            }));
+        }
+        return Json(serde_json::json!({
+            "ok": true, "historyScope": "deny", "memoryUpdate": true,
+        }));
+    }
+    let history_scope = task.and_then(|task| task.history_scope);
     Json(serde_json::json!({ "ok": true, "historyScope": history_scope.unwrap_or_else(||"deny".into()) }))
 }
 

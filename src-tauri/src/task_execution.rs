@@ -161,20 +161,18 @@ async fn release_task_owner(sidecar: &ManagedSidecarManager, task_id: &str, sess
     }
 }
 
-fn proactive_memory_evolution_agent_by_id<'a>(
+fn memory_evolution_target<'a>(
     agents: &'a [crate::im::AgentConfigRust],
     agent_id: &str,
-) -> Option<&'a crate::im::AgentConfigRust> {
-    agents.iter().find(|agent| {
-        agent.id == agent_id
-            && agent.enabled
-            && crate::im::primary_session::effective_mode(agent_id, agent.enabled)
-                == crate::im::types::AgentWorkspaceMode::PersonalProactive
-            && agent
-                .memory_evolution
-                .as_ref()
-                .is_some_and(|config| config.enabled)
-    })
+) -> Option<(
+    &'a crate::im::AgentConfigRust,
+    crate::im::types::AgentWorkspaceMode,
+)> {
+    let agent = agents.iter().find(|agent| agent.id == agent_id)?;
+    let mode = crate::im::primary_session::effective_mode(agent_id, agent.enabled);
+    agent
+        .memory_evolution_enabled_for(mode)
+        .then_some((agent, mode))
 }
 
 pub(crate) async fn execute_managed_task(
@@ -252,11 +250,15 @@ pub(crate) async fn execute_task(
                 .any(|agent| agent.id == task.workspace_id)
                 .then(|| task.workspace_id.clone())
         });
-        let effective = target_agent_id
+        let Some((_, mode)) = target_agent_id
             .as_deref()
-            .and_then(|agent_id| proactive_memory_evolution_agent_by_id(&agents, agent_id))
-            .is_some_and(|agent| !crate::im::is_agent_workspace_archived(agent));
-        if !effective {
+            .and_then(|agent_id| memory_evolution_target(&agents, agent_id))
+            .filter(|(agent, _)| {
+                !crate::im::is_agent_workspace_archived(agent)
+                    && crate::cron_task::normalize_path(&agent.resolved_workspace_path)
+                        == crate::cron_task::normalize_path(&workspace.agent_dir)
+            })
+        else {
             return Ok(TaskExecutionOutcome {
                 success: true,
                 turn_dispatched: false,
@@ -266,15 +268,16 @@ pub(crate) async fn execute_task(
                 failure_retryable: false,
                 ai_exit_reason: Some("proactive-agent-disabled".to_string()),
                 output_text: Some(
-                    "Memory evolution skipped because Proactive Agent is disabled or archived."
+                    "Memory evolution is disabled or its workspace is no longer active."
                         .to_string(),
                 ),
                 session_id: None,
                 duration_ms: started.elapsed().as_millis() as u64,
             });
-        }
-        crate::workspace_files::memory_rules::ensure_memory_rule_substrate_for_workspace(
+        };
+        crate::workspace_files::memory_rules::ensure_memory_rules_for_mode(
             &workspace.agent_dir,
+            mode,
         )
         .map_err(|error| {
             TaskExecutionFailure::permanent(format!("ensure memory rule substrate: {error}"))
@@ -495,26 +498,18 @@ mod tests {
 
     #[test]
     fn memory_evolution_requires_both_master_and_child_switches() {
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(true, true)],
-            "agent-1",
-        )
-        .is_some());
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(false, true)],
-            "agent-1",
-        )
-        .is_none());
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(true, false)],
-            "agent-1",
-        )
-        .is_none());
-        assert!(proactive_memory_evolution_agent_by_id(
-            &[memory_evolution_agent(true, true)],
-            "agent-2",
-        )
-        .is_none());
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(true, true)], "agent-1",).is_some()
+        );
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(false, true)], "agent-1",).is_none()
+        );
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(true, false)], "agent-1",).is_none()
+        );
+        assert!(
+            memory_evolution_target(&[memory_evolution_agent(true, true)], "agent-2",).is_none()
+        );
     }
 
     #[test]

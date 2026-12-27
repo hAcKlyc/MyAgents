@@ -5,10 +5,12 @@ import type { SessionEngine } from './types';
 import { cancelTaskSessionBirth } from './task-session-birth';
 import { withScheduledTurnDispatchLock } from './scheduled-turn-lock';
 import { createTaskDispatchGuard, createTaskTurnOrchestrator } from './task-turn-orchestrator';
+import { createMemoryUpdateDispatchGuard } from './memory-update-admission';
+import { createScheduledDispatchGuard } from './scheduled-turn-preparation';
 
 const mocks = vi.hoisted(() => ({
   metadata: new Map<string, Record<string, unknown>>(),
-  authorize: vi.fn(async (..._args: unknown[]): Promise<{ok: boolean; historyScope?: string; code?: string; error?: string}> => ({ ok: true })),
+  authorize: vi.fn(async (..._args: unknown[]): Promise<{ok: boolean; historyScope?: string; memoryUpdate?: boolean; code?: string; error?: string}> => ({ ok: true })),
   createSession: vi.fn(async (_workspacePath: string, snapshot: Record<string, unknown>) => ({
     id: String(snapshot.id),
     ...snapshot,
@@ -150,6 +152,43 @@ describe('Task turn orchestrator', () => {
     mocks.authorize.mockResolvedValueOnce({ ok: true, historyScope: scope });
     expect(await guard()).toEqual({ accepted: true, historyScope: scope });
     expect(await guard()).toEqual({ accepted: true, historyScope: 'deny' });
+  });
+
+  it.each(['peer:' + 'a'.repeat(64), 'team:' + 'a'.repeat(64), 'deny'])(
+    'same-session memory cannot read other history or reclassify %s, including when deferred',
+    async historyScope => {
+      mocks.metadata.set('session-1', { id: 'session-1', historyScope });
+      mocks.authorize.mockResolvedValue({ ok: true, memoryUpdate: true, historyScope: 'deny' });
+      const defer = vi.fn();
+      let busy = false;
+      const guard = createScheduledDispatchGuard({
+        preceding: createMemoryUpdateDispatchGuard(
+          createTaskDispatchGuard('task-1', 'queue-1', 'session-1', 'memory-update'),
+          () => busy,
+          defer,
+        ),
+        requiredSystemSkill: 'myagents-memory-update',
+      });
+      expect(await guard()).toEqual({ accepted: true, historyScope: 'deny' });
+      busy = true;
+      expect(await guard.recheckBeforeAdmission?.()).toMatchObject({ accepted: false, code: 'session_busy' });
+      expect(mocks.authorize).toHaveBeenLastCalledWith('/api/task/turn/authorize', 'POST', {
+        taskId: 'task-1', queueId: 'queue-1', sessionId: 'session-1', atAdmission: true,
+      });
+      expect(defer).toHaveBeenCalledOnce();
+      expect(mocks.updateSessionMetadata).not.toHaveBeenCalled();
+    },
+  );
+
+  it('requires the host and the caller to agree on the maintenance task, including late admission', async () => {
+    const update = createTaskDispatchGuard('task-1', 'queue-1', 'session-1', 'memory-update');
+    const ordinary = createTaskDispatchGuard('task-1', 'queue-1', 'session-1');
+    expect(await update()).toMatchObject({ accepted: false });
+    mocks.authorize.mockResolvedValue({ ok: true, memoryUpdate: true });
+    expect(await ordinary()).toMatchObject({ accepted: false });
+    expect(await update()).toMatchObject({ accepted: true, historyScope: 'deny' });
+    mocks.authorize.mockResolvedValue({ ok: false, code: 'task_permission_changed' });
+    expect(await update.recheckBeforeAdmission?.()).toMatchObject({ accepted: false, code: 'task_permission_changed' });
   });
 
   it.each([true,false])('isolates existing peer history before scheduled dispatch, same peer = %s', async same => {

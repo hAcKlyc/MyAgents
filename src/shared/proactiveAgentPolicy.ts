@@ -29,6 +29,17 @@ export function heartbeatOnTeamEntry(agent: Pick<AgentConfig, 'enabled' | 'heart
   };
 }
 
+/** New and existing Team AI workspaces share the same defaults. An explicit
+ * opt-out, custom cadence and run history survive a change of workspace mode. */
+export function teamMemorySettings(
+  agent: Pick<AgentConfig, 'memoryAutoUpdate' | 'memoryEvolution'> = {},
+): { memoryAutoUpdate: MemoryAutoUpdateConfig; memoryEvolution: MemoryEvolutionConfig } {
+  return {
+    memoryAutoUpdate: { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, ...agent.memoryAutoUpdate },
+    memoryEvolution: { ...DEFAULT_MEMORY_EVOLUTION_CONFIG, ...agent.memoryEvolution },
+  };
+}
+
 export interface ProactiveAgentConfigSource {
   enabled: boolean;
   primaryImAutoBindState?: AgentConfig['primaryImAutoBindState'];

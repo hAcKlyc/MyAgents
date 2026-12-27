@@ -9,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   projects: [] as Project[],
   userTemplates: [] as WorkspaceTemplate[],
   addProject: vi.fn(),
+  updateConfig: vi.fn(),
+  teamAiPanelEnabled: false,
+  toastWarning: vi.fn(),
   openDialog: vi.fn(),
   invoke: vi.fn(),
   checkPaths: vi.fn(),
@@ -20,7 +23,10 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@/hooks/useConfig', () => ({
-  useConfig: () => ({ projects: mocks.projects, addProject: mocks.addProject }),
+  useConfig: () => ({
+    projects: mocks.projects, addProject: mocks.addProject,
+    config: { teamAiPanelEnabled: mocks.teamAiPanelEnabled }, updateConfig: mocks.updateConfig,
+  }),
 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.openDialog }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -40,7 +46,7 @@ vi.mock('@/hooks/useWorkspaceFileService', () => ({
   useWorkspaceFileService: () => ({ checkPaths: mocks.checkPaths, openPathExternal: mocks.openPathExternal }),
 }));
 vi.mock('@/components/Toast', () => ({
-  useToast: () => ({ error: mocks.toastError, success: vi.fn(), info: vi.fn(), warning: vi.fn() }),
+  useToast: () => ({ error: mocks.toastError, success: vi.fn(), info: vi.fn(), warning: mocks.toastWarning }),
 }));
 vi.mock('@/analytics', () => ({ track: mocks.track }));
 vi.mock('@/utils/browserMock', () => ({ isBrowserDevMode: () => false, pickFolderForDialog: vi.fn() }));
@@ -68,7 +74,10 @@ beforeEach(() => {
   mocks.projects = [];
   mocks.userTemplates = [];
   mocks.existingPaths = new Set();
-  mocks.addProject.mockReset().mockImplementation(async (path: string) => project({ id: 'new', path }));
+  mocks.addProject.mockReset().mockImplementation(async (path: string, options: Partial<Project>) => project({ id: 'new', path, purpose: options.purpose }));
+  mocks.teamAiPanelEnabled = false;
+  mocks.updateConfig.mockReset().mockResolvedValue(undefined);
+  mocks.toastWarning.mockReset();
   mocks.openDialog.mockReset();
   mocks.invoke.mockReset().mockResolvedValue(undefined);
   mocks.checkPaths.mockReset().mockResolvedValue({ results: {} });
@@ -157,6 +166,7 @@ describe('NewAgentPanel local project', () => {
 
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
     expect(mocks.addProject).toHaveBeenCalledWith('/work/my-app', {
+      onActivationDeferred: expect.any(Function),
       displayName: '我的应用',
       icon: undefined,
       onExisting: 'reject',
@@ -227,6 +237,7 @@ describe('NewAgentPanel Mino', () => {
     const [path, options] = mocks.addProject.mock.calls[0];
     expect(path).toBe('/Users/me/.myagents/projects/mino');
     expect(options).toMatchObject({
+      purpose: undefined,
       displayName: 'mino',
       icon: 'lightning',
       templateId: 'mino',
@@ -266,6 +277,53 @@ describe('NewAgentPanel Timo', () => {
     return screen.findByRole('textbox', { name: tl('newAgentPanel.nameLabel') });
   }
 
+  it.each([false, true])('creates a Team AI from the ordinary picker and exposes the shortcut only when hidden (already visible=%s)', async visible => {
+    mocks.teamAiPanelEnabled = visible;
+    mocks.userTemplates = [{ id: 'timo', name: 'Timo', description: 'local', isBuiltin: false, path: '/t/timo' }];
+    const { onCreated, onClose } = renderPanel();
+    fireEvent.click(screen.getByText(tl('newAgentPanel.timo.title')));
+    await screen.findByText(tl('newAgentPanel.timo.hint'));
+    fireEvent.click(createButton());
+    await waitFor(() => expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'new', purpose: 'team-ai' })));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(mocks.updateConfig.mock.calls).toEqual(visible ? [] : [[{ teamAiPanelEnabled: true }]]);
+  });
+
+  it('opens a committed workspace even if showing the sidebar shortcut failed', async () => {
+    mocks.updateConfig.mockRejectedValueOnce(new Error('disk full'));
+    const { onCreated } = renderPanel();
+    fireEvent.click(screen.getByText(tl('newAgentPanel.timo.title')));
+    await screen.findByText(tl('newAgentPanel.timo.hint'));
+    fireEvent.click(createButton());
+    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
+    expect(mocks.toastWarning).toHaveBeenCalledWith(tl('newAgentPanel.timo.shortcutFailed'));
+    expect(mocks.addProject).toHaveBeenCalledOnce();
+  });
+
+  it('warns and opens the committed team when startup is deferred', async () => {
+    mocks.addProject.mockImplementationOnce(async (path, options) => {
+      options.onActivationDeferred();
+      return project({ id: 'created-team', path, purpose: options.purpose });
+    });
+    const { onCreated, onClose } = renderPanel();
+    fireEvent.click(screen.getByText(tl('newAgentPanel.timo.title')));
+    await screen.findByText(tl('newAgentPanel.timo.hint'));
+    fireEvent.click(createButton());
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(mocks.toastWarning).toHaveBeenCalledWith(tl('newAgentPanel.errors.activationDeferred'));
+    expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'created-team', purpose: 'team-ai' }));
+    expect(mocks.updateConfig).toHaveBeenCalledWith({ teamAiPanelEnabled: true });
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('leaves the shortcut hidden when creation fails', async () => {
+    await openTimo();
+    mocks.addProject.mockRejectedValueOnce(new Error('disk full'));
+    fireEvent.click(createButton());
+    expect(await screen.findByRole('alert')).toHaveTextContent('disk full');
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
+  });
+
   it('shows three team capabilities and creates from the bundled Timo template with Agent defaults', async () => {
     const nameInput = await openTimo('team-ai');
     expect(nameInput).toHaveValue('timo');
@@ -293,6 +351,7 @@ describe('NewAgentPanel Timo', () => {
       templateSource: 'builtin',
       onExisting: 'reject',
     });
+    expect(options.agentDefaults?.enabled).toBe(false);
     expect(options.agentDefaults?.heartbeat?.enabled).toBe(true);
     expect(options.agentDefaults?.memoryAutoUpdate?.enabled).toBe(true);
     expect(options.agentDefaults?.memoryEvolution?.enabled).toBe(true);
@@ -362,7 +421,7 @@ describe('NewAgentPanel keyboard and busy states', () => {
 });
 
 describe('NewAgentPanel user template', () => {
-  it.each(['research', 'mino'])('keeps the selected user template %s through preview and creation', async id => {
+  it.each(['research', 'mino', 'timo'])('keeps the selected user template %s through preview and creation', async id => {
     const path = '/t/' + id;
     mocks.userTemplates = [{ id, name: '研究助手', description: '读论文', isBuiltin: false, path, icon: 'book' }];
     mocks.checkPaths.mockResolvedValue({ results: {
@@ -383,11 +442,13 @@ describe('NewAgentPanel user template', () => {
       destPath: '/Users/me/.myagents/projects/研究助手',
     });
     expect(mocks.addProject.mock.calls[0][1]).toMatchObject({
+      purpose: undefined,
       displayName: '研究助手',
       templateId: id,
       templateSource: 'user',
       agentDefaults: undefined,
     });
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
   });
 });
 

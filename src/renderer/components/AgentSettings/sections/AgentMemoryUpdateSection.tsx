@@ -5,6 +5,7 @@ import { ChevronDownIcon } from '@/components/icons';
 import type { AgentConfig } from '../../../../shared/types/agent';
 import type { MemoryAutoUpdateConfig } from '../../../../shared/types/im';
 import { DEFAULT_MEMORY_AUTO_UPDATE_CONFIG } from '../../../../shared/types/im';
+import { teamMemorySettings } from '../../../../shared/proactiveAgentPolicy';
 import { patchAgentConfig } from '@/config/services/agentConfigService';
 import { useToast } from '@/components/Toast';
 
@@ -12,15 +13,16 @@ const FilePreviewModal = lazy(() => import('../../FilePreviewModal'));
 
 interface AgentMemoryUpdateSectionProps {
   agent: AgentConfig;
+  team: boolean;
   workspacePath: string;
   onAgentChanged: () => void | Promise<void>;
 }
 
 const INTERVAL_OPTIONS = [24, 48, 72] as const;
 
-export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgentChanged }: AgentMemoryUpdateSectionProps) {
+export default function AgentMemoryUpdateSection({ agent, team, workspacePath, onAgentChanged }: AgentMemoryUpdateSectionProps) {
   const { t } = useTranslation('settings');
-  const config = agent.memoryAutoUpdate;
+  const config = team ? teamMemorySettings(agent).memoryAutoUpdate : agent.memoryAutoUpdate;
 
   const toast = useToast();
   const toastRef = useRef(toast);
@@ -28,12 +30,12 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
 
   const [previewFile, setPreviewFile] = useState<{ workspace: string; content: string } | null>(null);
   const [moreSettingsOpen, setMoreSettingsOpen] = useState(false);
+  const [thresholdDraft, setThresholdDraft] = useState<string | null>(null);
 
   const updateConfig = useCallback(async (patch: Partial<MemoryAutoUpdateConfig>) => {
-    const current = agent.memoryAutoUpdate ?? { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, enabled: false };
     try {
       await patchAgentConfig(agent.id, {
-        memoryAutoUpdate: { ...current, ...patch },
+        memoryAutoUpdatePatch: patch,
       }, {
         memoryAutoUpdateReconcileFailure: 'throw',
       });
@@ -44,14 +46,13 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
     } finally {
       await onAgentChanged();
     }
-  }, [agent.id, agent.memoryAutoUpdate, onAgentChanged, t]);
-
-  // Resolve file path (cross-platform separator)
+  }, [agent.id, onAgentChanged, t]);
 
   const ensureRuleSubstrate = useCallback(async (): Promise<boolean> => {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('cmd_ensure_memory_rule_substrate', {
+        agentId: agent.id,
         workspacePath,
       });
       return true;
@@ -60,13 +61,14 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
       toastRef.current.error(t('agentSettings.memory.fileError'));
       return false;
     }
-  }, [workspacePath, t]);
+  }, [agent.id, workspacePath, t]);
 
   // Read or create file via Rust invoke (bypasses Tauri fs plugin scope)
   const ensureFile = useCallback(async (): Promise<{ ok: boolean; content: string }> => {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       const result = await invoke<{ content: string; created: boolean }>('cmd_ensure_update_memory_file', {
+        agentId: agent.id,
         workspacePath,
       });
       if (result.created) {
@@ -78,7 +80,7 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
       toastRef.current.error(t('agentSettings.memory.fileError'));
       return { ok: false, content: '' };
     }
-  }, [workspacePath, t]);
+  }, [agent.id, workspacePath, t]);
 
   const handleToggle = useCallback(async () => {
     const newEnabled = !(config?.enabled ?? false);
@@ -133,7 +135,7 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
               >
                 UPDATE_MEMORY.md
               </button>
-              {' '}{t('agentSettings.memory.descriptionSuffix')}
+              {' '}{t(team ? 'agentSettings.memory.teamDescriptionSuffix' : 'agentSettings.memory.descriptionSuffix')}
             </p>
           </div>
           <button
@@ -191,18 +193,20 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
                 {/* Update Window */}
                 <div>
                   <label className="block text-sm font-medium text-[var(--ink)] mb-2">{t('agentSettings.memory.window')}</label>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="time"
+                      aria-label={t('agentSettings.memory.windowStart')}
                       value={windowStart}
-                      onChange={e => updateConfig({ updateWindowStart: e.target.value })}
+                      onChange={e => { if (e.target.value) void updateConfig({ updateWindowStart: e.target.value }); }}
                       className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                     />
                     <span className="text-xs text-[var(--ink-muted)]">—</span>
                     <input
                       type="time"
+                      aria-label={t('agentSettings.memory.windowEnd')}
                       value={windowEnd}
-                      onChange={e => updateConfig({ updateWindowEnd: e.target.value })}
+                      onChange={e => { if (e.target.value) void updateConfig({ updateWindowEnd: e.target.value }); }}
                       className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none focus:ring-1 focus:ring-[var(--accent)]"
                     />
                     <span className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-sm text-[var(--ink)]">
@@ -218,29 +222,39 @@ export default function AgentMemoryUpdateSection({ agent, workspacePath, onAgent
                     <span className="text-xs text-[var(--ink-muted)]">{t('agentSettings.memory.thresholdPrefix')}</span>
                     <input
                       type="number"
+                      aria-label={t('agentSettings.memory.threshold')}
                       min={3}
                       max={50}
-                      value={queryThreshold}
-                      onChange={e => {
-                        const v = parseInt(e.target.value, 10);
-                        if (v >= 3 && v <= 50) updateConfig({ queryThreshold: v });
+                      value={thresholdDraft ?? queryThreshold}
+                      onChange={e => setThresholdDraft(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') e.currentTarget.blur();
+                        if (e.key === 'Escape') {
+                          e.stopPropagation();
+                          setThresholdDraft(null);
+                        }
                       }}
-                      className="w-14 rounded-md bg-[var(--paper-inset)] px-2 py-1 text-xs text-[var(--ink)] text-center border border-[var(--line)]"
+                      onBlur={e => {
+                        const value = e.currentTarget.valueAsNumber;
+                        setThresholdDraft(null);
+                        if (Number.isInteger(value) && value >= 3 && value <= 50 && value !== queryThreshold) {
+                          void updateConfig({ queryThreshold: value });
+                        }
+                      }}
+                      className="w-14 shrink-0 rounded-md bg-[var(--paper-inset)] px-2 py-1 text-xs text-[var(--ink)] text-center border border-[var(--line)]"
                     />
                     <span className="text-xs text-[var(--ink-muted)]">{t('agentSettings.memory.thresholdSuffix')}</span>
                   </div>
                 </div>
-
-                {/* Last batch info */}
-                {lastBatchLabel && (
-                  <div className="border-t border-dashed border-[var(--line)] pt-3">
-                    <span className="text-xs text-[var(--ink-muted)]">
-                      {t('agentSettings.memory.lastUpdated', { time: lastBatchLabel })}
-                    </span>
-                  </div>
-                )}
               </div>
             )}
+          </div>
+        )}
+        {lastBatchLabel && (
+          <div className="border-t border-dashed border-[var(--line)] pt-3" aria-live="polite">
+            <span className="text-xs text-[var(--ink-muted)]">
+              {t('agentSettings.memory.lastUpdated', { time: lastBatchLabel })}
+            </span>
           </div>
         )}
       </div>

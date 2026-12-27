@@ -2045,7 +2045,15 @@ function printAgentShow(data: Record<string, unknown>): void {
   console.log(`  projectId: ${String(data.projectId ?? '')}`);
   console.log(`  current:   ${data.isCurrent ? 'yes' : 'no'}`);
   console.log(`  lifecycle: ${data.archived ? 'archived' : 'active'}`);
-  console.log(`  proactive: ${data.enabled ? 'enabled' : 'disabled'}`);
+  if (data.purpose === 'team-ai') {
+    const settings = data.teamSettings as Record<string, boolean> | undefined;
+    const state = (key: string) => settings?.[key] == null ? 'unknown' : settings[key] ? 'on' : 'off';
+    console.log('  purpose:   Team AI');
+    console.log(`  settings:  heartbeat=${state('heartbeat')}  memoryAutoUpdate=${state('memoryAutoUpdate')}  memoryEvolution=${state('memoryEvolution')}`);
+    if (data.archived) console.log('  Scheduled work is paused while archived.');
+  } else {
+    console.log(`  proactive: ${data.enabled ? 'enabled' : 'disabled'}`);
+  }
   if (data.workspacePath) console.log(`  workspace: ${String(data.workspacePath)}`);
   const channelCount = data.channelCount;
   if (typeof channelCount === 'number') console.log(`  channels:  ${channelCount}`);
@@ -2109,7 +2117,12 @@ function printAgentCreate(data: Record<string, unknown>): void {
   console.log(`  projectId: ${String(data.projectId ?? '')}`);
   console.log(`  name:      ${String(data.name ?? '')}`);
   console.log(`  workspace: ${String(data.workspacePath ?? '')}`);
-  console.log(`  proactive: ${data.enabled ? 'enabled' : 'disabled'}`);
+  if (data.purpose === 'team-ai') {
+    console.log('  purpose:   Team AI');
+    console.log(`  Check heartbeat and memory settings with myagents agent show ${shellQuoteArg(String(data.agentId))}`);
+  } else {
+    console.log(`  proactive: ${data.enabled ? 'enabled' : 'disabled'}`);
+  }
   if (data.templateId) {
     console.log(`  template:  ${String(data.templateId)} (${String(data.templateSource ?? 'builtin')})`);
   }
@@ -2296,7 +2309,8 @@ export function printAgentList(agents: Array<Record<string, unknown>>): void {
     const remote = a.isLocal === false;
     const lifecycle = a.association === 'unlinked' ? 'unlinked'
       : !remote && typeof a.archived === 'boolean' ? (a.archived ? 'archived' : 'active') : 'unknown';
-    const proactive = !remote && typeof a.enabled === 'boolean' ? (a.enabled ? 'enabled' : 'disabled') : 'unknown';
+    const proactive = remote ? 'unknown' : a.purpose === 'team-ai' ? 'Team AI'
+      : typeof a.enabled === 'boolean' ? (a.enabled ? 'enabled' : 'disabled') : 'unknown';
     console.log(
       pad(current, 3)
       + pad(separateId ? '(see Agent ID below)' : id, idWidth)
@@ -2315,6 +2329,9 @@ export function printAgentList(agents: Array<Record<string, unknown>>): void {
     } else if (!remote && typeof a.workspacePath === 'string' && a.workspacePath.trim()) {
       console.log(`  Workspace: ${a.workspacePath.trim()}`);
     }
+  }
+  if (agents.some(agent => agent.isLocal !== false && agent.purpose === 'team-ai')) {
+    console.log('Team AI manages heartbeat and memory separately. Check each setting with myagents agent show <agentId>.');
   }
   if (agents.some(agent => agent.isCurrent === true)) {
     console.log('\n* current Agent for this CLI caller');

@@ -44,6 +44,21 @@ function project(overrides: Partial<Project> = {}): Project {
 }
 
 describe('agentConfigService template Agent defaults', () => {
+  it('creates a team from a local folder with independent memory and no personal binding', () => {
+    const agent = buildAgentForProject(project({ purpose: 'team-ai' }));
+    expect(agent).toMatchObject({
+      enabled: false, heartbeat: { enabled: true }, channels: [],
+      memoryAutoUpdate: { enabled: true, intervalHours: 24, queryThreshold: 3, updateWindowStart: '21:00', updateWindowEnd: '09:00' },
+      memoryEvolution: { enabled: true },
+    });
+    expect(agent.primaryImAutoBindState).toBeUndefined();
+    agent.memoryAutoUpdate!.enabled = false;
+    agent.memoryEvolution!.enabled = false;
+    const next = buildAgentForProject(project({ purpose: 'team-ai' }));
+    expect(next.memoryAutoUpdate!.enabled).toBe(true);
+    expect(next.memoryEvolution!.enabled).toBe(true);
+  });
+
   it('builds ordinary projects as disabled basic Agents', () => {
     const agent = buildAgentForProject(project({
       enabledPluginIds: ['plugin-one'],
@@ -169,7 +184,7 @@ describe('agentConfigService template Agent defaults', () => {
     });
   });
 
-  it('creates proactive Timo Team AI Agents without arming personal primary IM auto-bind', () => {
+  it('creates a Timo team without enabling the personal assistant or arming its primary IM auto-bind', () => {
     const cfg: AppConfig = {
       defaultPermissionMode: 'auto',
       themeId: 'myagents-default',
@@ -195,7 +210,7 @@ describe('agentConfigService template Agent defaults', () => {
     expect(cfg.agents).toHaveLength(1);
     expect(cfg.agents![0]).toMatchObject({
       name: 'Timo',
-      enabled: true,
+      enabled: false,
       heartbeat: timoPreset.agentDefaults!.heartbeat,
       memoryAutoUpdate: timoPreset.agentDefaults!.memoryAutoUpdate,
       memoryEvolution: timoPreset.agentDefaults!.memoryEvolution,

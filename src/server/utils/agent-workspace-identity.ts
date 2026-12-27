@@ -9,7 +9,7 @@ import {
   type ResolvedAgentWorkspaceProjection,
   type ResolvedAgentWorkspaceIdentity,
 } from '../../shared/agentWorkspaceIdentity';
-import { type PermissionMode, type Project } from '../../shared/config-types';
+import { type PermissionMode, type Project, workspacePurposeOnCreation } from '../../shared/config-types';
 import {
   normalizeWorkspacePathIdentity,
   workspacePathsEqual,
@@ -305,6 +305,7 @@ function buildAgentForPersistedProject(
 
 export interface RegisterWorkspaceAgentResult {
   created: boolean;
+  purpose?: Project['purpose'];
   agentId: string;
   projectId: string;
   name: string;
@@ -410,6 +411,7 @@ export async function registerWorkspaceAgent(
       }
 
       const existing = matches[0];
+      const purpose = existing ? existing.purpose : workspacePurposeOnCreation(options);
       if (existing) {
         if (
           existing.internal === true ||
@@ -509,6 +511,7 @@ export async function registerWorkspaceAgent(
       if (!priorIdentity && options.applyInitialAgentPatch) {
         const draftProject: ProjectSlim = {
           id: projectId,
+          purpose,
           agentId: stableAgentId,
           name: projectName,
           path: workspacePath,
@@ -546,6 +549,7 @@ export async function registerWorkspaceAgent(
         if (currentMatches.length === 0) {
           const project: ProjectSlim = {
             id: projectId,
+            purpose,
             agentId: stableAgentId,
             name: projectName,
             path: workspacePath,
@@ -617,8 +621,8 @@ export async function registerWorkspaceAgent(
                   { suppressTemplateDefaults: isTargetProject },
                 );
                 if (isTargetProject && built.id === stableAgentId) {
-                  // CLI-created / registered Agents always start with enabled=false
-                  // and never auto-enable template proactive tasks (Heartbeat/Memory).
+                  // CLI registration never arms the personal assistant. Team
+                  // capabilities are independent children of Project.purpose.
                   return {
                     ...built,
                     ...(initialPatchResult ? initialPatchResult.agent : {}),
@@ -647,7 +651,10 @@ export async function registerWorkspaceAgent(
               changed = true;
             }
           }
-          return changed ? { ...current, agents } : current;
+          const showTeams = !priorIdentity && purpose === 'team-ai';
+          return changed || showTeams
+            ? { ...current, agents, ...(showTeams ? { teamAiPanelEnabled: true } : {}) }
+            : current;
         });
       } catch (error) {
         throw new WorkspaceAgentRegistrationError(
@@ -680,6 +687,7 @@ export async function registerWorkspaceAgent(
       });
       return {
         created: !priorIdentity,
+        ...(projectAfterCommit.purpose ? { purpose: projectAfterCommit.purpose } : {}),
         agentId: finalAgentId,
         projectId,
         name: agent.name,

@@ -1473,6 +1473,27 @@ pub struct AgentConfigRust {
 }
 
 impl AgentConfigRust {
+    // Team AI owns its maintenance independently of the personal Agent switch.
+    // Older teams may have no child settings. An explicit opt-out always wins.
+    pub fn memory_auto_update_for(
+        &self,
+        mode: AgentWorkspaceMode,
+    ) -> Option<MemoryAutoUpdateConfig> {
+        match mode {
+            AgentWorkspaceMode::Standard => None,
+            AgentWorkspaceMode::PersonalProactive => self.memory_auto_update.clone(),
+            AgentWorkspaceMode::TeamAi => Some(self.memory_auto_update.clone().unwrap_or_default()),
+        }
+    }
+
+    pub fn memory_evolution_enabled_for(&self, mode: AgentWorkspaceMode) -> bool {
+        mode != AgentWorkspaceMode::Standard
+            && self
+                .memory_evolution
+                .as_ref()
+                .map_or(mode == AgentWorkspaceMode::TeamAi, |config| config.enabled)
+    }
+
     pub fn primary_matches(&self, mode: AgentWorkspaceMode) -> bool {
         mode != AgentWorkspaceMode::Standard && (self.primary_session_id.is_none()
             || self.team_primary == (mode == AgentWorkspaceMode::TeamAi))
@@ -1993,6 +2014,34 @@ mod tests {
             runtime_selection_available: true,
             default_integrated_runtime: None,
             setup_completed: Some(true),
+        }
+    }
+
+    #[test]
+    fn team_memory_defaults_are_independent_and_preserve_explicit_choices() {
+        use AgentWorkspaceMode::*;
+        let mut agent = base_agent();
+        agent.enabled = false;
+        assert!(agent.memory_auto_update_for(TeamAi).unwrap().enabled);
+        assert!(agent.memory_evolution_enabled_for(TeamAi));
+        assert!(agent.memory_auto_update_for(Standard).is_none());
+        assert!(!agent.memory_evolution_enabled_for(Standard));
+        assert!(agent.memory_auto_update_for(PersonalProactive).is_none());
+        assert!(!agent.memory_evolution_enabled_for(PersonalProactive));
+        agent.memory_auto_update = Some(MemoryAutoUpdateConfig {
+            enabled: false,
+            interval_hours: 48,
+            ..Default::default()
+        });
+        agent.memory_evolution = Some(MemoryEvolutionConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        for mode in [TeamAi, PersonalProactive] {
+            let config = agent.memory_auto_update_for(mode).unwrap();
+            assert!(!config.enabled);
+            assert_eq!(config.interval_hours, 48);
+            assert!(!agent.memory_evolution_enabled_for(mode));
         }
     }
 

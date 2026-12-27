@@ -191,12 +191,13 @@
     "timo": {
       "title": "团队伙伴 Timo",
       "description": "面向团队协作、可持续演进的 AI 伙伴。用 6 份正交设定起步，在真实业务中越用越懂你们。",
-      "intro": "面向团队与多人协作的长期业务搭档。自带 6 份彼此独立的核心设定与渠道隔离记忆，在真实干活中持续贴合你们的团队与目标。",
+      "intro": "面向多人协作的长期业务搭档，内置 6 份团队设定。主对话、各群聊和私聊的历史彼此独立，共享工作区本地的业务记忆。",
       "capEvolveTitle": "持续贴合团队演进",
       "capEvolveDescription": "自动维护项目记忆、群聊上下文与 6 轴设定，越用越懂团队边界",
       "capMethodsTitle": "内置团队工作法",
       "capMethodsDescription": "自带冷启动自检、业务调研交付与 Heartbeat 持续跟进能力",
-      "hint": "其他设置创建后可在「Agent 设置」中修改"
+      "hint": "创建后将打开 Team AI 并显示侧栏入口。可在「Agent 设置」调整记忆与心跳。",
+      "shortcutFailed": "工作区已创建。侧栏入口未能保存，可在「设置 → 关于与帮助 → 实验室」开启 Team AI 面板。"
     },
     "template": {
       "detailTitle": "模板 · {{name}}",
@@ -233,6 +234,7 @@
       "exists": "该文件夹已经存在",
       "archived": "该文件夹已在归档中，可以从归档恢复",
       "createFailed": "创建失败：{{message}}",
+      "activationDeferred": "工作区已创建，启动待完成。可在「Agent 设置」检查记忆和心跳，无需重新创建。",
       "pickFailed": "选择文件夹失败：{{message}}",
       "addTemplateFailed": "添加模板失败：{{message}}",
       "updateTemplateFailed": "保存模板失败：{{message}}",

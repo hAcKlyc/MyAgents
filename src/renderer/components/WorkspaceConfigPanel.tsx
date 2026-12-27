@@ -307,7 +307,7 @@ export default function WorkspaceConfigPanel({ agentDir: openingPath, projectId,
         setDetailView({ type: 'none' });
         setActiveTab(next);
     };
-    const label = (key: Page) => key === 'memory' && mode === 'team-ai' ? t('agentSettings.heartbeat.title') : t(`agentSettings.panel.tabs.${pages[key][0]}`);
+    const label = (key: Page) => t(`agentSettings.panel.tabs.${pages[key][0]}`);
     const navItem = (key: Page) => {
         const Icon = pages[key][1];
         return (

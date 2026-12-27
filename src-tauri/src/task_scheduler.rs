@@ -1324,6 +1324,18 @@ impl TaskSchedulerController {
         execution_is_authorized(&self.executions, task_id, queue_id).await
     }
 
+    /// A memory batch reuses one queue while advancing through existing Sessions.
+    pub(crate) async fn owns_execution_session(
+        &self,
+        id: &str,
+        queue: &str,
+        session: &str,
+    ) -> bool {
+        self.executions.read().await.get(id).is_some_and(|turn| {
+            !turn.canceled && turn.queue_id == queue && turn.session_id.as_deref() == Some(session)
+        })
+    }
+
     /// Commit an ordinary Task↔Session relation only after the exact Runtime
     /// queue accepted its first Task turn, then flush comments that were
     /// waiting for the first usable execution Session.
@@ -4685,7 +4697,27 @@ mod tests {
                 .bind_execution_session("managed-task", "stale-queue", "session-b")
                 .await
         );
+        assert!(
+            controller
+                .owns_execution_session("managed-task", &queue_id, "session-a")
+                .await
+        );
+        assert!(
+            !controller
+                .owns_execution_session("managed-task", &queue_id, "session-b")
+                .await
+        );
+        assert!(
+            !controller
+                .owns_execution_session("managed-task", "stale-queue", "session-a")
+                .await
+        );
         controller.cancel_execution("managed-task").await;
+        assert!(
+            !controller
+                .owns_execution_session("managed-task", &queue_id, "session-a")
+                .await
+        );
         assert!(
             !controller
                 .bind_execution_session("managed-task", &queue_id, "session-b")

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::path_safety::{resolve_inside_workspace, validate_workspace_root};
+use crate::im::types::AgentWorkspaceMode;
 
 const SOUL_TEMPLATE: &str = include_str!("../../../src/shared/default-soul.md");
 const USER_TEMPLATE: &str = include_str!("../../../src/shared/default-user.md");
@@ -44,11 +45,30 @@ pub fn default_update_memory_content() -> &'static str {
     UPDATE_MEMORY_TEMPLATE
 }
 
-pub fn ensure_memory_rule_substrate_for_workspace(
+pub(crate) fn ensure_memory_rules_for_mode(
     workspace_path: &str,
-) -> Result<Option<MemoryRuleSubstrateResult>, String> {
+    mode: AgentWorkspaceMode,
+) -> Result<(), String> {
     let workspace_root = validate_workspace_root(workspace_path)?;
-    ensure_memory_rule_substrate(&workspace_root)
+    ensure_rules_for_mode(&workspace_root, mode).map(|_| ())
+}
+
+fn ensure_rules_for_mode(
+    workspace_root: &Path,
+    mode: AgentWorkspaceMode,
+) -> Result<Option<MemoryRuleSubstrateResult>, String> {
+    // Imported team directories need not have Timo's 06-MEMORY.md. Do not
+    // install a personal SOUL/USER profile when enabling maintenance there.
+    if mode == AgentWorkspaceMode::TeamAi {
+        return Ok(None);
+    }
+    ensure_memory_rule_substrate(workspace_root)
+}
+
+fn settings_mode(agent_id: Option<&str>) -> AgentWorkspaceMode {
+    agent_id.map_or(AgentWorkspaceMode::PersonalProactive, |id| {
+        crate::im::primary_session::effective_mode(id, true)
+    })
 }
 
 /// An existing memory Markdown file opts the workspace out of the entire
@@ -111,19 +131,22 @@ pub fn ensure_memory_rule_substrate(
 #[tauri::command]
 pub async fn cmd_ensure_memory_rule_substrate(
     workspace_path: String,
+    agent_id: Option<String>,
 ) -> Result<Option<MemoryRuleSubstrateResult>, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_memory_rule_substrate_for_workspace(&workspace_path)
+        let root = validate_workspace_root(&workspace_path)?;
+        ensure_rules_for_mode(&root, settings_mode(agent_id.as_deref()))
     })
     .await
     .map_err(|e| format!("ensure memory rule substrate task failed: {}", e))?
 }
 
-pub fn ensure_update_memory_file_for_workspace(
+pub(crate) fn ensure_update_memory_file_for_mode(
     workspace_path: &str,
+    mode: AgentWorkspaceMode,
 ) -> Result<UpdateMemoryFileResult, String> {
-    ensure_memory_rule_substrate_for_workspace(workspace_path)?;
     let workspace_root = validate_workspace_root(workspace_path)?;
+    ensure_rules_for_mode(&workspace_root, mode)?;
     let path = resolve_inside_workspace(&workspace_root, "UPDATE_MEMORY.md")?;
     ensure_update_memory_file_at(&path)
 }
@@ -174,9 +197,10 @@ pub(crate) fn ensure_update_memory_file_at(path: &Path) -> Result<UpdateMemoryFi
 #[tauri::command]
 pub async fn cmd_ensure_update_memory_file(
     workspace_path: String,
+    agent_id: Option<String>,
 ) -> Result<UpdateMemoryFileResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        ensure_update_memory_file_for_workspace(&workspace_path)
+        ensure_update_memory_file_for_mode(&workspace_path, settings_mode(agent_id.as_deref()))
     })
     .await
     .map_err(|e| format!("ensure UPDATE_MEMORY.md task failed: {}", e))?
@@ -286,6 +310,25 @@ mod tests {
     use crate::workspace_files::test_support::make_test_workspace;
 
     #[test]
+    fn imported_team_maintains_workspace_without_creating_personal_profiles() {
+        let dir = make_test_workspace("team_memory_rules");
+        let workspace = dir.to_string_lossy();
+        let mode = AgentWorkspaceMode::TeamAi;
+        ensure_memory_rules_for_mode(&workspace, mode).unwrap();
+        assert!(
+            ensure_update_memory_file_for_mode(&workspace, mode)
+                .unwrap()
+                .created
+        );
+        fs::write(dir.join("UPDATE_MEMORY.md"), "team rules").unwrap();
+        let existing = ensure_update_memory_file_for_mode(&workspace, mode).unwrap();
+        assert_eq!(existing.content, "team rules");
+        assert!(!existing.created);
+        assert!(!dir.join(".claude/rules").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn existing_memory_markdown_skips_all_default_rules() {
         for (filename, content) in [
             ("06-MEMORY.md", "custom memory"),
@@ -301,7 +344,11 @@ mod tests {
             // Both direct callers and UPDATE_MEMORY preparation must respect
             // the workspace's existing scheme on every subsequent invocation.
             ensure_memory_rule_substrate(&dir).unwrap();
-            ensure_update_memory_file_for_workspace(&dir.to_string_lossy()).unwrap();
+            ensure_update_memory_file_for_mode(
+                &dir.to_string_lossy(),
+                AgentWorkspaceMode::PersonalProactive,
+            )
+            .unwrap();
             ensure_memory_rule_substrate(&dir).unwrap();
 
             assert_eq!(fs::read_dir(&rules).unwrap().count(), 1, "{filename}");
@@ -412,7 +459,8 @@ mod tests {
         let workspace = dir.to_string_lossy();
 
         let created =
-            ensure_update_memory_file_for_workspace(&workspace).expect("create update file");
+            ensure_update_memory_file_for_mode(&workspace, AgentWorkspaceMode::PersonalProactive)
+                .expect("create update file");
         assert!(created.created);
         assert_eq!(created.content, default_update_memory_content());
 
@@ -420,7 +468,8 @@ mod tests {
             "---\ndescription: custom\n---\nKeep project decisions in memory/topics/product.md.\n";
         fs::write(dir.join("UPDATE_MEMORY.md"), custom).expect("replace with user content");
         let existing =
-            ensure_update_memory_file_for_workspace(&workspace).expect("read update file");
+            ensure_update_memory_file_for_mode(&workspace, AgentWorkspaceMode::PersonalProactive)
+                .expect("read update file");
         assert!(!existing.created);
         assert_eq!(existing.content, custom);
         assert_eq!(

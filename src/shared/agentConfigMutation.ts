@@ -1,6 +1,7 @@
 import { codexTierAfterModelChange } from './codexSpeed';
 import { parseAgentRuntimePreference, resolveAgentRuntimePreference, runtimeTypeForAgentRuntimePreference, type AgentRuntimePreference } from './integrated-runtimes/identity';
 import type { AgentConfig } from './types/agent';
+import { DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, type MemoryAutoUpdateConfig } from './types/im';
 import { buildRuntimeChangePatch, getDefaultRuntimePermissionMode, projectPermissionModeForRuntime, type RuntimeConfig, type RuntimeModelInfo, type RuntimeSource, type RuntimeType } from './types/runtime';
 import { providerRequiresClaudeSdk } from './integrated-runtimes/provider-constraints';
 import { CODEX_SUBSCRIPTION_PROVIDER_ID } from './config-types';
@@ -18,6 +19,9 @@ export interface ReasoningEffortSource {
 
 /** Field intent, resolved only by the config writer against its locked latest record. */
 export type AgentConfigMutation = Partial<Omit<AgentConfig, 'id'>> & {
+  /** UI edits must not overwrite a scheduler result committed since the last render. */
+  memoryAutoUpdatePatch?: Partial<Omit<MemoryAutoUpdateConfig, 'lastBatchAt' | 'lastBatchSessionCount'>>;
+  memoryEvolutionEnabled?: boolean;
   /** Only a standalone effort edit in this execution context can update defaults. */
   reasoningEffortSource?: ReasoningEffortSource;
   runtimeConfigPatch?: {
@@ -29,7 +33,14 @@ export type AgentConfigMutation = Partial<Omit<AgentConfig, 'id'>> & {
 };
 
 export function resolveAgentConfigMutation(current: AgentConfig, mutation: AgentConfigMutation): Partial<Omit<AgentConfig, 'id'>> {
-  const { runtimeConfigPatch, runtimeBackedProviderSelection, reasoningEffortSource: _source, ...patch } = mutation;
+  const { runtimeConfigPatch, runtimeBackedProviderSelection, reasoningEffortSource: _source,
+    memoryAutoUpdatePatch, memoryEvolutionEnabled, ...patch } = mutation;
+  if (memoryAutoUpdatePatch) {
+    patch.memoryAutoUpdate = { ...DEFAULT_MEMORY_AUTO_UPDATE_CONFIG, ...current.memoryAutoUpdate, ...memoryAutoUpdatePatch };
+  }
+  if (memoryEvolutionEnabled !== undefined) {
+    patch.memoryEvolution = { ...current.memoryEvolution, enabled: memoryEvolutionEnabled };
+  }
   const previous = resolveAgentRuntimePreference({ ...current, runtimeSource: current.runtimeConfig?.source });
   if (runtimeConfigPatch
       && (previous?.family !== runtimeConfigPatch.preference.family || previous.id !== runtimeConfigPatch.preference.id)) {

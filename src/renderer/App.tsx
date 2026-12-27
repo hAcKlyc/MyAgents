@@ -3878,22 +3878,23 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
     });
   }, [handleOpenTaskCreate, tabWorkspaceController]);
 
+  const openTeamAiWorkspace = useCallback((request: TeamAiOpenRequest) => {
+    if (!request?.projectId) return;
+    if (!canRetargetTeamAi(tabWorkspaceController.getSnapshot(), canClose)) {
+      toastRef.current.warning(t('teamAi.closeDialogFirst'));
+      return;
+    }
+    const result = tabWorkspaceController.open('teamai', {
+      title: t('tabs.teamAi'), projectId: request.projectId, filter: request.filter,
+    });
+    request.opened = result.kind !== 'rejected';
+  }, [tabWorkspaceController, canClose, t]);
+
   useEffect(() => {
-    const open = (event: Event) => {
-      const request = (event as CustomEvent<TeamAiOpenRequest>).detail;
-      if (!request?.projectId) return;
-      if (!canRetargetTeamAi(tabWorkspaceController.getSnapshot(), canClose)) {
-        toastRef.current.warning(t('teamAi.closeDialogFirst'));
-        return;
-      }
-      const result = tabWorkspaceController.open('teamai', {
-        title: t('tabs.teamAi'), projectId: request.projectId, filter: request.filter,
-      });
-      request.opened = result.kind !== 'rejected';
-    };
+    const open = (event: Event) => openTeamAiWorkspace((event as CustomEvent<TeamAiOpenRequest>).detail);
     window.addEventListener(CUSTOM_EVENTS.OPEN_TEAM_AI, open);
     return () => window.removeEventListener(CUSTOM_EVENTS.OPEN_TEAM_AI, open);
-  }, [tabWorkspaceController, canClose, t]);
+  }, [openTeamAiWorkspace]);
 
   // Listen for OPEN_TASK_CENTER custom event from child components
   useEffect(() => {
@@ -5211,7 +5212,7 @@ export default function App({ rendererAttachment = COLD_RENDERER_ATTACHMENT }: {
             registerBulkCloseBlocker={registerBulkCloseBlocker}
             newAgentPanelOpen={newAgentPanelOpen}
             newAgentPurpose={newAgentPurpose}
-            onTeamAiCreated={project => tabWorkspaceController.open('teamai', { title: t('tabs.teamAi'), projectId: project.id })}
+            onTeamAiCreated={project => openTeamAiWorkspace({ projectId: project.id })}
             onNewAgentPanelOpenChange={(open) => { setNewAgentPanelOpen(open); if (!open) setNewAgentPurpose(undefined); }}
             tabs={tabs}
             activeTab={activeTab}

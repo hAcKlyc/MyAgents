@@ -364,6 +364,38 @@ pub(crate) fn resolve_scope_from_channels(
 }
 
 impl ResolvedChannelScope {
+    /// This describes the current chat, independently of whether a previous
+    /// mixed turn has permanently restricted the Session's history to "deny".
+    pub(crate) fn history_binding(&self) -> Result<Option<String>, String> {
+        use sha2::{Digest, Sha256};
+        if self.team_primary {
+            let agent = self.primary_agent_id.as_deref().ok_or("Unknown team")?;
+            return Ok(Some(super::primary_session::team_scope(agent)));
+        }
+        if self.primary_bindings.is_some() {
+            return Ok(Some("primary".to_string()));
+        }
+        let Some((target, key)) = self.binding.as_ref().zip(self.session_key.as_ref()) else {
+            return Ok(None);
+        };
+        let channel = self
+            .channels
+            .iter()
+            .find(|c| c.id == target.channel_id)
+            .ok_or("Unknown channel")?;
+        let identity = json!([
+            channel.agent_id,
+            channel.id,
+            key,
+            self.source_type,
+            target.id
+        ]);
+        Ok(Some(format!(
+            "peer:{:x}",
+            Sha256::digest(identity.to_string().as_bytes())
+        )))
+    }
+
     pub fn projection(&self) -> Value {
         json!({"ok":true,"isTeamPrimary":self.team_primary,"isPrimarySession":self.primary_bindings.is_some(),"primaryBindings":self.primary_bindings.as_deref().unwrap_or_default(),"defaultTarget": self.binding,"conversationRef":self.binding.as_ref().zip(self.session_key.as_ref()).map(|(b,k)| json!({"channelId":b.channel_id,"sessionKey":k})),"sourceType":self.source_type,"bindingName":self.binding_name,"channels":self.channels.iter().map(|channel| json!({
             "channelId":channel.id,"platform":channel.platform.to_string(),"name":channel.name,"mode":channel.mode,

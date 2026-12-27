@@ -9,7 +9,7 @@ import { useConfigData } from './useConfigData';
 import { useConfigActions } from './useConfigActions';
 import { rebuildAndPersistAvailableProviders } from './services/providerService';
 import { addProject as addProjectService, patchProjectInIntent, reconcileProjectAgentMode } from './services/projectService';
-import { reconcilePersistedAgentWorkspaceIdentitiesLocked } from './services/agentConfigService';
+import { configureMemoryAutoUpdateTaskForAgent, configureMemoryEvolutionTasksForAgent, reconcilePersistedAgentWorkspaceIdentitiesLocked } from './services/agentConfigService';
 import { atomicModifyConfig } from './services/appConfigService';
 
 const mocks = vi.hoisted(() => ({
@@ -224,6 +224,54 @@ describe('ConfigProvider external config invalidation', () => {
 
     await waitFor(() => expect(rebuildAndPersistAvailableProviders).toHaveBeenCalledTimes(1));
     expect(mocks.config).toEqual(savedConfig);
+  });
+
+  it('starts memory maintenance for pre-existing teams with no personal assistant or stored child settings', async () => {
+    mocks.config.agents = [
+      { id: 'team', name: 'Team', enabled: false, permissionMode: 'auto', channels: [] },
+      { id: 'ordinary', name: 'Ordinary', enabled: false, permissionMode: 'auto', channels: [] },
+    ];
+    mocks.projects = [
+      { ...project('a', 'Team', '/team'), agentId: 'team', purpose: 'team-ai' },
+      { ...project('b', 'Ordinary', '/ordinary'), agentId: 'ordinary' },
+    ];
+    render(<ConfigProvider><Probe /></ConfigProvider>);
+    const team = expect.objectContaining({ agentId: 'team', projectId: 'a', workspacePath: '/team' });
+    await waitFor(() => expect(configureMemoryAutoUpdateTaskForAgent).toHaveBeenCalledExactlyOnceWith(team));
+    expect(configureMemoryEvolutionTasksForAgent).toHaveBeenCalledExactlyOnceWith(team);
+    expect(mocks.config.agents[0].enabled).toBe(false);
+    expect(mocks.config.agents[0].memoryEvolution).toBeUndefined();
+  });
+
+  it.each([true, false])('publishes a new team when activation is deferred (failed=%s), and registers each new Agent once', async failed => {
+    mocks.projects = [];
+    const created = { ...project('created', 'Created', '/created'), purpose: 'team-ai' as const, agentId: 'team' };
+    const repaired = { ...project('other', 'Other', '/other'), agentId: 'assistant' };
+    const onActivationDeferred = vi.fn();
+    render(<ConfigProvider><Probe /></ConfigProvider>);
+    await waitFor(() => expect(mocks.reconcileIdentities).toHaveBeenCalled());
+    vi.mocked(addProjectService).mockResolvedValueOnce(created);
+    vi.mocked(patchProjectInIntent).mockResolvedValueOnce({ project: created, reconcileMode: 'primary' });
+    vi.mocked(reconcilePersistedAgentWorkspaceIdentitiesLocked).mockImplementationOnce(async () => {
+      mocks.config.agents = [
+        { id: 'team', name: 'Team', enabled: false, permissionMode: 'auto', channels: [], memoryEvolution: { enabled: true } },
+        { id: 'assistant', name: 'Assistant', enabled: true, permissionMode: 'auto', channels: [], memoryEvolution: { enabled: true } },
+      ];
+      mocks.projects = [created, repaired];
+      return {
+        config: mocks.config, projects: mocks.projects, changed: true, createdAgents: mocks.config.agents, agentProjections: [], diagnostics: [],
+      };
+    });
+    if (failed) vi.mocked(reconcileProjectAgentMode).mockRejectedValueOnce(new Error('Startup unavailable'));
+    await act(async () => {
+      expect(await mocks.addProjectAction!('/created', { purpose: 'team-ai', onActivationDeferred })).toEqual(created);
+    });
+    expect(onActivationDeferred).toHaveBeenCalledTimes(failed ? 1 : 0);
+    expect(reconcileProjectAgentMode).toHaveBeenCalledTimes(2);
+    expect(reconcileProjectAgentMode).toHaveBeenCalledWith('team', 'primary');
+    expect(reconcileProjectAgentMode).toHaveBeenCalledWith('assistant', 'primary');
+    expect(configureMemoryEvolutionTasksForAgent).not.toHaveBeenCalled();
+    expect(screen.getByTestId('snapshot')).toHaveTextContent('created');
   });
 
   it('does not restore a Channel deleted while startup provider maintenance is pending', async () => {

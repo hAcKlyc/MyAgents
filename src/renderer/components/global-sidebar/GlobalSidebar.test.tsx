@@ -12,7 +12,13 @@ vi.mock('@/components/WorkspaceConfigPanel', async () => {
 });
 
 const mocks = vi.hoisted(() => ({
-  config: { defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; teamPrimary?: boolean; primarySessionId?: string}> },
+  config: { teamAiPanelEnabled: false, defaultWorkspacePath: null as string | null, agents: [] as Array<{id: string; enabled: boolean; teamPrimary?: boolean; primarySessionId?: string}> },
+  createdPurpose: undefined as 'team-ai' | undefined,
+  archive: vi.fn(),
+  unarchive: vi.fn(),
+  reconcile: vi.fn(),
+  setEnabled: vi.fn(),
+  stopChannels: vi.fn(),
   projects: [] as Array<Record<string, unknown>>,
   taskData: {
     sessions: [] as Array<Record<string, unknown>>,
@@ -75,6 +81,19 @@ vi.mock('@/features/account/useMyAgentsAccount', () => ({
 }));
 
 vi.mock('./useSidebarActivity', () => ({ useSidebarActivity: () => mocks.background }));
+
+vi.mock('@/config/services/projectService', async original => ({
+  ...await original<typeof import('@/config/services/projectService')>(),
+  archiveProject: mocks.archive,
+  unarchiveProject: mocks.unarchive,
+  reconcileProjectAgentMode: mocks.reconcile,
+}));
+
+vi.mock('@/config/services/agentConfigService', async original => ({
+  ...await original<typeof import('@/config/services/agentConfigService')>(),
+  setAgentEnabledForLifecycle: mocks.setEnabled,
+  stopAgentChannelsForLifecycle: mocks.stopChannels,
+}));
 
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
@@ -167,12 +186,12 @@ vi.mock('@/api/sessionClient', async (importOriginal) => {
 vi.mock('@/components/launcher', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/components/launcher')>()),
   // The panel has its own suite; here only its contract with the sidebar matters.
-  NewAgentPanel: ({ onCreated, onClose }: { onCreated: (project: { id: string; name: string; path: string }) => void; onClose: () => void }) => (
+  NewAgentPanel: ({ onCreated, onClose }: { onCreated: (project: { id: string; name: string; path: string; purpose?: 'team-ai' }) => void; onClose: () => void }) => (
     <button
       type="button"
       data-testid="fake-new-agent-panel"
       onClick={() => {
-        onCreated({ id: 'project-1', name: 'Project one', path: '/work/project-one' });
+        onCreated({ id: 'project-1', name: 'Project one', path: '/work/project-one', purpose: mocks.createdPurpose });
         onClose();
       }}
     />
@@ -235,6 +254,8 @@ describe('GlobalSidebar rail flyout', () => {
     mocks.deleteSession.mockResolvedValue({ deleted: true });
     mocks.updateSession.mockReset();
     mocks.config.defaultWorkspacePath = null;
+    mocks.config.teamAiPanelEnabled = false;
+    mocks.createdPurpose = undefined;
     mocks.config.agents = [];
     mocks.configError = null;
     mocks.forcedRail = true;
@@ -686,6 +707,31 @@ describe('GlobalSidebar rail flyout', () => {
 
     expect(onNewAgentPanelOpenChange).toHaveBeenLastCalledWith(false);
     expect(addButton).toHaveFocus();
+  });
+
+  it('opens the newly created team by its project id even from the ordinary picker', () => {
+    const onTeamAiCreated = vi.fn();
+    mocks.createdPurpose = 'team-ai';
+    renderSidebar({ newAgentPanelOpen: true, onTeamAiCreated });
+    fireEvent.click(screen.getByTestId('fake-new-agent-panel'));
+    expect(onTeamAiCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'project-1', purpose: 'team-ai' }));
+  });
+
+  it('lets users hide the sidebar entry again without removing the team', async () => {
+    vi.useRealTimers();
+    mocks.projects.push({ id: 'Team', agentId: 'Team', name: 'Team', path: '/work/Team', purpose: 'team-ai' });
+    mocks.config.teamAiPanelEnabled = true;
+    const onOpenTeamAi = vi.fn();
+    const view = renderSidebar({ onOpenTeamAi });
+    fireEvent.click(screen.getByRole('button', { name: '更多' }));
+    const shortcut = await screen.findByRole('menuitem', { name: 'Team AI' });
+    fireEvent.click(shortcut);
+    expect(onOpenTeamAi).toHaveBeenCalledOnce();
+    mocks.config.teamAiPanelEnabled = false;
+    view.rerender(sidebar({ onOpenTeamAi }));
+    fireEvent.click(screen.getByRole('button', { name: '更多' }));
+    expect(screen.queryByRole('menuitem', { name: 'Team AI' })).toBeNull();
+    expect(mocks.removeProject).not.toHaveBeenCalled();
   });
 
   it('flashes the workspace created from the New Agent panel', () => {
@@ -2185,6 +2231,37 @@ describe('GlobalSidebar rail flyout', () => {
     });
 
     expect(screen.getByTestId('task-center-overlay')).toBeInTheDocument();
+  });
+
+  it.each([false, true])('reconciles team work on archive and restore without changing personal mode (personal=%s)', async enabled => {
+    const team = { id: 'p1', agentId: 'a1', name: 'Team', path: '/work/team', purpose: 'team-ai' };
+    const archived = { ...team, archivedAt: '2026-07-20T00:00:00Z', archivedAgentEnabledBeforeArchive: enabled };
+    mocks.archive.mockResolvedValueOnce(archived);
+    mocks.unarchive.mockResolvedValueOnce(team);
+    mocks.projects.push(team);
+    mocks.config.agents.push({ id: 'a1', enabled });
+    const view = renderSidebar();
+    fireEvent.click(screen.getByRole('button', { name: 'Agent 工作区' }));
+    fireEvent.contextMenu(screen.getByText('Team').closest('[data-global-sidebar-workspace-row]')!);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('launcher:workspaceCard.archive')) }));
+    });
+    expect(mocks.archive).toHaveBeenCalledWith('p1', { agentEnabledBeforeArchive: enabled });
+    expect(mocks.stopChannels).toHaveBeenCalledOnce();
+    expect(mocks.reconcile.mock.calls).toEqual(enabled ? [] : [['a1']]);
+    mocks.config.agents = [{ id: 'a1', enabled: false }];
+    mocks.projects = [archived];
+    view.rerender(sidebar());
+    fireEvent.click(screen.getByRole('button', { name: /已归档/ }));
+    fireEvent.click(within(screen.getByText('Team').parentElement!).getByRole('button', {
+      name: String(i18n.t('launcher:workspaceCard.more')),
+    }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: String(i18n.t('launcher:workspaceCard.unarchive')) }));
+    });
+    expect(mocks.unarchive).toHaveBeenCalledWith('p1');
+    expect(mocks.setEnabled.mock.calls).toEqual(enabled ? [['a1', false], ['a1', true]] : []);
+    expect(mocks.reconcile.mock.calls).toEqual(enabled ? [] : [['a1'], ['a1']]);
   });
 
   it('keeps archived workspaces reachable when there are no active workspaces', () => {

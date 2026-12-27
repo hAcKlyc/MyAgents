@@ -81,7 +81,7 @@ export function createTaskDispatchGuard(
   taskId: string,
   queueId: string,
   sessionId: string,
-  checkTarget?: (scope: string) => Promise<boolean>,
+  checkTarget?: 'memory-update' | ((scope: string) => Promise<boolean>),
 ): DispatchGuard {
   let canceled = false;
   const check = async (atAdmission: boolean): ReturnType<DispatchGuard> => {
@@ -98,6 +98,12 @@ export function createTaskDispatchGuard(
       return { accepted: false, code: 'task_dispatch_canceled', error: 'Task execution was canceled before dispatch' };
     }
     if (response.ok === true) {
+      if ((response.memoryUpdate === true) !== (checkTarget === 'memory-update')) {
+        return { accepted: false, code: 'task_permission_changed', error: 'Task maintenance identity changed' };
+      }
+      // A host-verified maintenance turn contributes no other chat's content.
+      // Restrict this turn's history access without reclassifying its Session.
+      if (checkTarget === 'memory-update') return { accepted: true, historyScope: 'deny' };
       const scope = typeof response.historyScope === 'string' ? response.historyScope : 'deny';
       if (checkTarget && !(await checkTarget(scope))) {
         return { accepted:false, code:'task_permission_changed', error:'The bound session or its permissions changed. Review this Task.' };

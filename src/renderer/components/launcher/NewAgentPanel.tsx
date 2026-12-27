@@ -47,6 +47,7 @@ import {
   DEFAULT_BUNDLED_WORKSPACE_TEMPLATE_ID,
   PRESET_TEMPLATES,
   TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID,
+  workspacePurposeOnCreation,
 } from '@/config/types';
 import { ProjectAlreadyExistsError } from '@/config/services/projectService';
 import { addUserTemplate, loadUserTemplates, removeUserTemplate, updateUserTemplate } from '@/config/services/templateService';
@@ -131,7 +132,7 @@ async function folderLeaf(path: string): Promise<string> {
 export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewAgentPanelProps) {
   const { t } = useTranslation('launcher');
   const toast = useToast();
-  const { projects, addProject } = useConfig();
+  const { config, projects, addProject, updateConfig } = useConfig();
 
   const [page, setPage] = useState<Page>({ view: 'list' });
   const [pageEnter, setPageEnter] = useState<'forward' | 'back' | null>(null);
@@ -374,12 +375,14 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
   const handleCreate = useCallback(async () => {
     if (!draft || busy || !canCreate) return;
     const displayName = draft.name.trim();
+    const onActivationDeferred = () => toastRef.current.warning(t('newAgentPanel.errors.activationDeferred'));
     setBusy('creating');
     setError(null);
     try {
       let project: Project;
       if (draft.kind === 'local') {
         project = await addProject(draft.folderPath, {
+          onActivationDeferred,
           purpose,
           displayName,
           icon: draft.icon || undefined,
@@ -401,16 +404,27 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         } else {
           throw new Error('Template has no source path');
         }
+        const templateSource = template.isBuiltin ? 'builtin' : 'user';
         project = await addProject(destPath, {
-          purpose,
+          onActivationDeferred,
+          purpose: workspacePurposeOnCreation({ purpose, templateId: template.id, templateSource }),
           displayName,
           icon: draft.icon || undefined,
           templateId: template.id,
-          templateSource: template.isBuiltin ? 'builtin' : 'user',
+          templateSource,
           agentDefaults: template.isBuiltin ? template.agentDefaults : undefined,
           onExisting: 'reject',
         });
-        track('workspace_create', { source: 'template', templateSource: template.isBuiltin ? 'builtin' : 'user' });
+        track('workspace_create', { source: 'template', templateSource });
+        if (template.isBuiltin && template.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID && !config.teamAiPanelEnabled) {
+          // The workspace is already registered. A sidebar preference failure
+          // must still open it and must never prompt another creation attempt.
+          try {
+            await updateConfig({ teamAiPanelEnabled: true });
+          } catch {
+            toastRef.current.warning(t('newAgentPanel.timo.shortcutFailed'));
+          }
+        }
       }
       if (!mountedRef.current) return;
       setBusy(null);
@@ -425,7 +439,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         setError(t('newAgentPanel.errors.createFailed', { message: errorMessage(err) }));
       }
     }
-  }, [addProject, busy, canCreate, draft, onClose, onCreated, purpose, t, template]);
+  }, [addProject, busy, canCreate, config.teamAiPanelEnabled, draft, onClose, onCreated, purpose, t, template, updateConfig]);
 
   // ---------- user templates ----------
 

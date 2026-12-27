@@ -617,6 +617,8 @@ describe('Team AI workspaces', () => {
     fireEvent.click(screen.getByRole('button', { name: 'teamAi.join' }));
     fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: /Support/ }));
     const dialog = within(screen.getByRole('alertdialog'));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('teamAi.memoryUpdateOn');
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('teamAi.memoryEvolutionOn');
     const join = dialog.getByRole('button', { name: 'teamAi.join' });
     fireEvent.click(join);
     expect(join).toBeDisabled();

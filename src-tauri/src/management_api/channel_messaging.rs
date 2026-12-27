@@ -1070,20 +1070,6 @@ fn current_grant(grant: &str) -> bool {
         .is_some_and(|bindings| bindings.iter().any(|b| primary_grant(session,&agent,b)==grant))
 }
 
-fn history_binding(scope: &ResolvedChannelScope) -> Result<Option<String>, String> {
-    use sha2::{Digest, Sha256};
-    if scope.team_primary {
-        return Ok(Some(im::primary_session::team_scope(scope.primary_agent_id.as_deref().ok_or("Unknown team")?)));
-    }
-    if scope.primary_bindings.is_some() {
-        return Ok(Some("primary".to_string()));
-    }
-    let Some((target, key)) = scope.binding.as_ref().zip(scope.session_key.as_ref()) else { return Ok(None) };
-    let channel = scope.channels.iter().find(|c| c.id == target.channel_id).ok_or("Unknown channel")?;
-    let identity = json!([channel.agent_id, channel.id, key, scope.source_type, target.id]);
-    Ok(Some(format!("peer:{:x}", Sha256::digest(identity.to_string().as_bytes()))))
-}
-
 pub(super) async fn history_context_handler(
     headers: HeaderMap, Json(request): Json<HistoryContext>,
 ) -> Json<Value> {
@@ -1109,14 +1095,14 @@ pub(super) async fn history_context_handler(
             }
             _ => None,
         };
-        let bound = history_binding(&resolved)?;
+        let bound = resolved.history_binding()?;
         // A watch is delivered by the observed Sidecar. Re-resolve the
         // original observer instead of trusting its registration-time role.
         let observer = if let Some(id) = request.observer_session_id.as_deref() {
             let workspace = crate::session_metadata::persisted_session_workspace(id).ok_or("Observer missing")?;
             let scope = resolve_scope(get_agents(), get_im_bots(), id, std::path::Path::new(&workspace.agent_dir),
                 ScopeRequest::TurnContext(None)).await?;
-            history_binding(&scope)?
+            scope.history_binding()?
         } else { None };
         let inherited=if let Some(id)=request.task_id {
             let queue=request.queue_id.ok_or("Missing execution")?;

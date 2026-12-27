@@ -236,6 +236,7 @@ export interface ChannelConfigSlim {
 
 /** Minimal Project shape */
 export interface ProjectSlim {
+  purpose?: Project['purpose'];
   workspaceType?: Project['workspaceType'];
   systemPresetId?: Project['systemPresetId'];
   agentNetworkExposureRevision?: number;

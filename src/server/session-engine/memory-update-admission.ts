@@ -6,8 +6,8 @@ export function createMemoryUpdateDispatchGuard(
   hasRecentActivity: () => boolean,
   onDeferred: () => void,
 ): DispatchGuard {
-  const guard: DispatchGuard = async () => {
-    const authorized = await authority();
+  const check = async (authorize: DispatchGuard): ReturnType<DispatchGuard> => {
+    const authorized = await authorize();
     if (!authorized.accepted) return authorized;
     if (hasRecentActivity()) {
       onDeferred();
@@ -15,6 +15,9 @@ export function createMemoryUpdateDispatchGuard(
     }
     return authorized;
   };
+  const guard: DispatchGuard = () => check(authority);
+  const late = authority.recheckBeforeAdmission;
+  if (late) guard.recheckBeforeAdmission = () => check(late);
   guard.cancel = () => authority.cancel?.();
   return guard;
 }

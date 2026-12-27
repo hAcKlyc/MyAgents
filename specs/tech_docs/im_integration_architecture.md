@@ -30,7 +30,7 @@ channel.enabled
   && 所属 Project 未归档
 ```
 
-- `agent.enabled` 仅控制 Heartbeat、Memory Update 与 Memory Evo 等主动能力，不影响 Channel 开关；关闭主动能力不得隐式停掉渠道。
+- `agent.enabled` 控制个人助理模式。Team AI 按 `Project.purpose` 识别，心跳、记忆更新和长期记忆进化各自读取子开关。两种模式都不影响 Channel 开关；关闭主动能力不得隐式停掉渠道。
 - 工作区归档在持久化归档意图后显式停止全部 Channel 与托管任务；取消归档不修改 `channel.enabled`，由标准自动启动与监控循环恢复符合条件的渠道。
 - 启动、停止、热配置、监控重启、代理重建与删除共用按 `{ agentId, channelId }` 定位的生命周期锁；取锁后必须重读磁盘最新配置，防止凭过期快照并发拉起重复实例。
 - 历史数据兼容迁移在配置锁内幂等执行，迁移标记只记录已提交状态，不得在后续读取时覆盖用户对主动能力或渠道开关的修改。
@@ -261,7 +261,7 @@ Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持�
 <a id="team-ai-管理投影"></a>
 ## 11. Team AI 会话管理
 
-Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，实验开关只控制侧栏入口，不影响后台执行（界面规范见 [App Shell](../design/app_shell.md#team-ai)）。
+Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，以内置 Timo 新建时直接设置团队用途并显示侧栏入口。同名用户模板不推断用途，之后切换模式以当前 Project 为准。实验开关只控制侧栏入口，不影响后台执行（界面规范见 [App Shell](../design/app_shell.md#team-ai)）。
 
 ### 11.1 聊天身份与历史
 
@@ -271,6 +271,8 @@ Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器�
 - `peer_history` 持久化为 health 快照中的 `peerSessionHistory`，仅作可重建历史索引（未提交候选不入历史，删除 Session 后保留失效引用不重建）。状态观测按进程代次限量读取且优先当前 Session，浏览不启动 Sidecar 或注册 Tab 租约，明确区分「未运行」与「观测失败」；最近活动时间取 Session 元数据 `lastActiveAt`（Router 的 `last_active` 仅用于进程内 Heartbeat 选择）。
 
 ### 11.2 聊天专属配置
+
+聊天历史按来源隔离。同一团队 Bot 从各自的业务对话中积累工作区记忆，回复时核对受众与分享范围。记忆内容不赋予消息发送权或其他聊天的历史读取权。详见[系统记忆维护](./task_center.md#4-managed-task系统记忆维护)。
 
 仅 Team AI 使用 `config.json` 中的 `agents[].channels[].peerProfiles[sessionKey]` 定义该聊天未来新建 Session 的配置（不替代已有 Session 快照，也不修改 Agent 默认值；普通渠道写入受 `channelExecutionConfigChangeError` 保护不可修改该字段）。数据结构定义于 `src/shared/teamAi.ts::TeamPeerProfile`，由 `src/server/utils/peer-profile.ts` 验证与组合（含 Runtime/source、Provider、模型、推理强度与工具，不含权限）。
 

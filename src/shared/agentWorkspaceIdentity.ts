@@ -5,6 +5,7 @@ import {
   type WorkspaceTemplateAgentDefaults,
 } from './config-types';
 import { DEFAULT_HEARTBEAT_CONFIG } from './types/im';
+import { teamMemorySettings } from './proactiveAgentPolicy';
 import type { AgentConfig } from './types/agent';
 import { readLegacyAgentWorkspacePath } from './legacyAgentWorkspace';
 import { normalizeWorkspacePathIdentity } from './workspacePath';
@@ -537,14 +538,14 @@ export function buildAgentForProject(
     mcpEnabledServers: project.mcpEnabledServers,
     enabledPluginIds: project.enabledPluginIds,
     enabledOfficialToolIds: project.enabledOfficialToolIds,
-    ...(project.purpose === 'team-ai'
-      ? { teamHeartbeatIndependent: true, heartbeat: cloneHeartbeatConfig(DEFAULT_HEARTBEAT_CONFIG) }
-      : { heartbeat: cloneHeartbeatConfig(agentDefaults?.heartbeat) }),
-    memoryAutoUpdate: agentDefaults?.memoryAutoUpdate
-      ? { ...agentDefaults.memoryAutoUpdate }
-      : undefined,
-    memoryEvolution: agentDefaults?.memoryEvolution
-      ? { ...agentDefaults.memoryEvolution }
-      : undefined,
+    ...(project.purpose === 'team-ai' ? {
+      teamHeartbeatIndependent: true,
+      heartbeat: cloneHeartbeatConfig(DEFAULT_HEARTBEAT_CONFIG),
+      ...teamMemorySettings(agentDefaults),
+    } : {
+      heartbeat: cloneHeartbeatConfig(agentDefaults?.heartbeat),
+      memoryAutoUpdate: agentDefaults?.memoryAutoUpdate ? { ...agentDefaults.memoryAutoUpdate } : undefined,
+      memoryEvolution: agentDefaults?.memoryEvolution ? { ...agentDefaults.memoryEvolution } : undefined,
+    }),
   };
 }

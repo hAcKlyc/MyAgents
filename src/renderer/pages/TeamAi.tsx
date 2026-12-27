@@ -26,7 +26,7 @@ import { orderWorkspaceSelectorProjects } from '@/components/launcher/WorkspaceS
 import WorkspaceIcon from '@/components/launcher/WorkspaceIcon';
 import { DropdownMenu } from '@/components/ui/DropdownMenu';
 import { Popover } from '@/components/ui/Popover';
-import { heartbeatOnTeamEntry } from '../../shared/proactiveAgentPolicy';
+import { heartbeatOnTeamEntry, teamMemorySettings } from '../../shared/proactiveAgentPolicy';
 import { TeamAiIcon, CheckIcon, ChevronDownIcon, CloseIcon, FolderIcon, FolderOpenIcon, MessageIcon, PlusIcon, SettingsIcon } from '@/components/icons';
 import { ChannelOverlay, type ChannelOverlayEntry } from '@/components/AgentSettings/sections/AgentChannelsSection';
 import { getAgentById } from '@/config/services/agentConfigService';
@@ -214,12 +214,16 @@ export default function TeamAi({
 
   const joiningAgent = joiningProject?.agentId ? getAgentById(config, joiningProject.agentId) : undefined;
   const heartbeat = joiningAgent && heartbeatOnTeamEntry(joiningAgent);
+  const memory = teamMemorySettings(joiningAgent);
   const picker = joining && joiningProject ? (
     <ConfirmDialog
       title={t('teamAi.joinTitle', { name: joiningProject.displayName || joiningProject.name })}
       message={<>{t('teamAi.joinMessage')} {' '}
         {heartbeat?.enabled ? t('teamAi.heartbeatOn', { minutes: heartbeat.intervalMinutes }) : t('teamAi.heartbeatOff')}
         {heartbeat?.enabled && heartbeat.activeHours && ` ${heartbeat.activeHours.start}–${heartbeat.activeHours.end} (${heartbeat.activeHours.timezone})`}
+        <br />
+        {t(memory.memoryAutoUpdate.enabled ? 'teamAi.memoryUpdateOn' : 'teamAi.memoryUpdateOff')}{' '}
+        {t(memory.memoryEvolution.enabled ? 'teamAi.memoryEvolutionOn' : 'teamAi.memoryEvolutionOff')}
         <br />
         <button className="text-[var(--accent)] underline" disabled={joining.saving} onClick={() => {
           void openPathExternal({ fullPath: joiningProject.path, workspace: joiningProject.path }).catch(failure => {
@@ -386,7 +390,9 @@ export default function TeamAi({
       {leavingProjectId === project.id && (
         <ConfirmDialog
           title={t('teamAi.leaveTitle', { name: project.displayName || project.name })}
-          message={t('teamAi.leaveMessage')}
+          message={t('teamAi.leaveMessage', {
+            mode: t(agent?.enabled ? 'agentSettings.general.modes.personal-proactive' : 'agentSettings.general.modes.standard', { ns: 'settings' }),
+          })}
           confirmText={t('teamAi.leaveConfirm')}
           onConfirm={() => {
             setLeavingProjectId(undefined);

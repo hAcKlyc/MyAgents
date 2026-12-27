@@ -2,14 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { currentSupportedLocale } from '@/i18n/format';
 import type { AgentConfig } from '../../../../shared/types/agent';
-import {
-  DEFAULT_MEMORY_EVOLUTION_CONFIG,
-  type MemoryEvolutionConfig,
-} from '../../../../shared/types/im';
-import {
-  configureMemoryEvolutionTasksForAgent,
-  patchAgentConfig,
-} from '@/config/services/agentConfigService';
+import { teamMemorySettings } from '../../../../shared/proactiveAgentPolicy';
+import { patchAgentConfig } from '@/config/services/agentConfigService';
 import { useToast } from '@/components/Toast';
 import { isTauriEnvironment } from '@/utils/browserMock';
 import { listenWithCleanup } from '@/utils/tauriListen';
@@ -18,56 +12,62 @@ import {
   type MemoryEvolutionLastRun,
 } from './memoryEvolutionStatus';
 
+const jobs = ['gardener', 'molt'] as const;
+type EvolutionStatus = Record<typeof jobs[number], MemoryEvolutionLastRun | null>;
+
 interface AgentMemoryEvolutionSectionProps {
   agent: AgentConfig;
-  workspaceId: string;
+  team: boolean;
   workspacePath: string;
-  onAgentChanged: () => void;
+  onAgentChanged: () => void | Promise<void>;
 }
 
 export default function AgentMemoryEvolutionSection({
   agent,
-  workspaceId,
+  team,
   workspacePath,
   onAgentChanged,
 }: AgentMemoryEvolutionSectionProps) {
   const { t } = useTranslation('settings');
   const toast = useToast();
   const toastRef = useRef(toast);
-  const [lastRun, setLastRun] = useState<MemoryEvolutionLastRun | null>(null);
+  const [runs, setRuns] = useState<EvolutionStatus | null>(null);
 
   useEffect(() => {
     toastRef.current = toast;
   }, [toast]);
 
-  const refreshLastRun = useCallback(async () => {
-    if (!isTauriEnvironment()) return;
-    try {
-      const { invoke } = await import('@tauri-apps/api/core');
-      const status = await invoke<MemoryEvolutionLastRun | null>('cmd_get_memory_evolution_status', {
-        workspacePath,
-      });
-      setLastRun(status);
-    } catch (e) {
-      console.warn('[AgentMemoryEvolutionSection] Memory evolution status read failed:', e);
-    }
-  }, [workspacePath]);
-
   useEffect(() => {
-    void refreshLastRun();
+    setRuns(null);
     if (!isTauriEnvironment()) return;
 
     const abortController = new AbortController();
+    let generation = 0;
+    const refreshLastRun = async () => {
+      const request = ++generation;
+      try {
+        const { invoke } = await import('@tauri-apps/api/core');
+        const status = await invoke<EvolutionStatus>('cmd_get_memory_evolution_status', {
+          agentId: agent.id,
+          workspacePath,
+        });
+        if (!abortController.signal.aborted && request === generation) setRuns(status);
+      } catch (e) {
+        console.warn('[AgentMemoryEvolutionSection] Memory evolution status read failed:', e);
+      }
+    };
+    void refreshLastRun();
     void listenWithCleanup('cron:execution-complete', () => {
       void refreshLastRun();
     }, abortController.signal);
     return () => abortController.abort();
-  }, [refreshLastRun]);
+  }, [agent.id, workspacePath]);
 
   const ensureRuleSubstrate = useCallback(async (): Promise<boolean> => {
     try {
       const { invoke } = await import('@tauri-apps/api/core');
       await invoke('cmd_ensure_memory_rule_substrate', {
+        agentId: agent.id,
         workspacePath,
       });
       return true;
@@ -76,51 +76,28 @@ export default function AgentMemoryEvolutionSection({
       toastRef.current.error(t('agentSettings.memory.fileError'));
       return false;
     }
-  }, [workspacePath, t]);
+  }, [agent.id, workspacePath, t]);
 
-  const updateConfig = useCallback(async (patch: Partial<MemoryEvolutionConfig>) => {
-    const current = agent.memoryEvolution ?? {
-      ...DEFAULT_MEMORY_EVOLUTION_CONFIG,
-      enabled: false,
-    };
-    await patchAgentConfig(agent.id, {
-      memoryEvolution: { ...current, ...patch },
-    });
-    onAgentChanged();
-  }, [agent.id, agent.memoryEvolution, onAgentChanged]);
-
-  const configureManagedTasks = useCallback(async (enabled: boolean): Promise<boolean> => {
-    try {
-      await configureMemoryEvolutionTasksForAgent(agent, workspaceId, workspacePath, enabled);
-      return true;
-    } catch (e) {
-      console.warn('[AgentMemoryEvolutionSection] Configure managed tasks failed:', e);
-      toastRef.current.error(t('agentSettings.memoryEvolution.taskError'));
-      return false;
-    }
-  }, [agent, t, workspaceId, workspacePath]);
-
-  const enabled = agent.memoryEvolution?.enabled ?? false;
-  const lastRunTime = lastRun
-    ? formatMemoryEvolutionRunTime(lastRun.executedAt, Date.now(), currentSupportedLocale())
-    : '';
-
+  const enabled = team ? teamMemorySettings(agent).memoryEvolution.enabled : agent.memoryEvolution?.enabled ?? false;
   const handleToggle = useCallback(async () => {
     const nextEnabled = !enabled;
     if (nextEnabled) {
       const ok = await ensureRuleSubstrate();
       if (!ok) return;
     }
-    await updateConfig({ enabled: nextEnabled });
-    const tasksOk = await configureManagedTasks(nextEnabled);
-    if (!tasksOk) {
-      try {
-        await updateConfig({ enabled });
-      } catch (e) {
-        console.warn('[AgentMemoryEvolutionSection] Rollback memory evolution config failed:', e);
-      }
+    try {
+      // Rust reconciles managed tasks after the intent commits. Re-read that
+      // authority even if task setup failed after the config write.
+      await patchAgentConfig(agent.id, { memoryEvolutionEnabled: nextEnabled }, {
+        memoryAutoUpdateReconcileFailure: 'throw',
+      });
+    } catch (e) {
+      console.warn('[AgentMemoryEvolutionSection] Configure managed tasks failed:', e);
+      toastRef.current.error(t('agentSettings.memoryEvolution.taskError'));
+    } finally {
+      await onAgentChanged();
     }
-  }, [configureManagedTasks, enabled, ensureRuleSubstrate, updateConfig]);
+  }, [agent.id, enabled, ensureRuleSubstrate, onAgentChanged, t]);
 
   return (
     <div className="space-y-4">
@@ -130,7 +107,7 @@ export default function AgentMemoryEvolutionSection({
             {t('agentSettings.memoryEvolution.title')}
           </h3>
           <p className="mt-1 text-sm leading-relaxed text-[var(--ink-muted)]">
-            {t('agentSettings.memoryEvolution.description')}
+            {t(team ? 'agentSettings.memoryEvolution.teamDescription' : 'agentSettings.memoryEvolution.description')}
           </p>
         </div>
         <button
@@ -149,20 +126,24 @@ export default function AgentMemoryEvolutionSection({
           />
         </button>
       </div>
-      {lastRun && lastRunTime && (
-        <div className="border-t border-dashed border-[var(--line)] pt-3" aria-live="polite">
-          <span
-            className={`text-xs ${lastRun.success ? 'text-[var(--ink-muted)]' : 'text-[var(--danger)]'}`}
-          >
-            {t(
-              lastRun.success
-                ? 'agentSettings.memoryEvolution.lastRunSuccess'
-                : 'agentSettings.memoryEvolution.lastRunFailure',
-              { time: lastRunTime },
-            )}
-          </span>
-        </div>
-      )}
+      <dl className="space-y-2 border-t border-dashed border-[var(--line)] pt-3" aria-live="polite">
+        {jobs.map(job => {
+          const run = runs?.[job];
+          const time = run ? formatMemoryEvolutionRunTime(run.executedAt, Date.now(), currentSupportedLocale()) : '';
+          return (
+            <div key={job} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+              <dt className="text-sm text-[var(--ink-secondary)]">
+                {t(job === 'gardener' ? 'agentSettings.memoryEvolution.gardener' : 'agentSettings.memoryEvolution.molt')}
+              </dt>
+              <dd className={`text-xs ${run?.success === false ? 'text-[var(--danger)]' : 'text-[var(--ink-muted)]'}`}>
+                {run && time
+                  ? t(run.success ? 'agentSettings.memoryEvolution.lastRunSuccess' : 'agentSettings.memoryEvolution.lastRunFailure', { time })
+                  : runs && t('agentSettings.memoryEvolution.noRuns')}
+              </dd>
+            </div>
+          );
+        })}
+      </dl>
     </div>
   );
 }

@@ -5,7 +5,7 @@ import { useToast } from '@/components/Toast';
 import ConfirmDialog from '@/components/ConfirmDialog';
 import { useAgentStatuses } from '@/hooks/useAgentStatuses';
 import { isProjectActiveForUser } from '@/config/types';
-import { setProactiveAgentEnabled, reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
+import { patchAgentProjectConfig, setProactiveAgentEnabled, reconcilePersistedAgentWorkspaceIdentities } from '@/config/services/agentConfigService';
 import WorkspaceDirectories from './WorkspaceDirectories';
 import AgentImSyncPrompt from './AgentImSyncPrompt';
 import WorkspaceBasicsSection from './WorkspaceBasicsSection';
@@ -72,7 +72,16 @@ export default function WorkspaceGeneralTab({
     setToggling(true);
     try {
       const enabled = next === 'personal-proactive';
-      if (!agent && enabled) {
+      if (project.purpose === 'team-ai') {
+        // Leaving a team changes ownership, not the user's heartbeat or
+        // memory choices. Project the new mode once both records are saved.
+        const owner = agent ?? (await reconcilePersistedAgentWorkspaceIdentities())
+          .agentProjections.find(item => item.projectId === project.id)?.agent;
+        if (!owner) throw new Error(`Missing team Agent for Project '${project.id}'.`);
+        await patchAgentProjectConfig(owner.id, { enabled }, project.id,
+          { purpose: undefined, ...(enabled && !project.isAgent ? { isAgent: true } : {}) },
+          { memoryAutoUpdateReconcileFailure: 'throw' });
+      } else if (!agent && enabled) {
         const identity = await reconcilePersistedAgentWorkspaceIdentities();
         const created = identity.agentProjections.find(item => item.projectId === project.id)?.agent;
         if (!created) throw new Error(`Could not create Agent for Project '${project.id}'.`);
@@ -84,7 +93,6 @@ export default function WorkspaceGeneralTab({
           await patchProject(project.id, { isAgent: true });
         }
       }
-      if (project.purpose === 'team-ai') await patchProject(project.id, { purpose: undefined });
       await refreshConfig();
       if (isMountedRef.current) await refreshStatuses();
     } catch (e) {
@@ -123,13 +131,11 @@ export default function WorkspaceGeneralTab({
 
   if (page === 'memory') return agent && mode !== 'standard' ? (
     <div className={inset}>
-      <div className="space-y-5 divide-y divide-[var(--line)] [&>div]:pb-5">
+      <div key={agent.id} className="space-y-5 divide-y divide-[var(--line)] [&>div]:pb-5">
         {mode === 'team-ai' && <p className="text-sm text-[var(--ink-muted)]">{t('agentSettings.heartbeat.teamDescription')}</p>}
         <AgentHeartbeatSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
-        {mode === 'personal-proactive' && <>
-        <AgentMemoryUpdateSection agent={agent} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
-        <AgentMemoryEvolutionSection agent={agent} workspaceId={project.id} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
-        </>}
+        <AgentMemoryUpdateSection agent={agent} team={mode === 'team-ai'} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
+        <AgentMemoryEvolutionSection agent={agent} team={mode === 'team-ai'} workspacePath={project.path} onAgentChanged={handleAgentChanged} />
       </div>
     </div>
   ) : null;
@@ -185,9 +191,10 @@ export default function WorkspaceGeneralTab({
         <ConfirmDialog
           title={mode === 'team-ai' ? t('agentSettings.general.leaveTeamTitle')
             : t('agentSettings.general.switchMode', { mode: t(`agentSettings.general.modes.${pendingMode}`) })}
-          message={[mode === 'team-ai' && t('agentSettings.general.leaveTeamMessage'),
-            pendingMode === 'personal-proactive' ? t('agentSettings.general.enableAssistant')
-              : mode === 'personal-proactive' && t('agentSettings.general.disableAssistant')].filter(Boolean).join(' ')}
+          message={mode === 'team-ai'
+            ? [t('agentSettings.general.leaveTeamMessage'), t(pendingMode === 'personal-proactive'
+              ? 'agentSettings.general.leaveTeamForAssistant' : 'agentSettings.general.leaveTeamForProject')].join(' ')
+            : t(pendingMode === 'personal-proactive' ? 'agentSettings.general.enableAssistant' : 'agentSettings.general.disableAssistant')}
           confirmVariant="primary"
           onConfirm={() => {
             const target = pendingMode;

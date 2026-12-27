@@ -3285,6 +3285,28 @@ describe('Batch 2 CLI ergonomics: agent create/templates/set, model list spacing
     }
   });
 
+  it('shows the Team AI mode and its own settings even with the personal switch off', () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const team = { agentId: 'team-1', name: 'Ops', enabled: false, purpose: 'team-ai', archived: false };
+    try {
+      printResult('agent', 'create', { success: true, data: team }, false);
+      printAgentList([team]);
+      printResult('agent', 'show', {
+        success: true,
+        data: { ...team, archived: true, teamSettings: { heartbeat: true, memoryAutoUpdate: false, memoryEvolution: true } },
+      }, false);
+      const output = log.mock.calls.flat().join('\n');
+      expect(output.match(/purpose:\s+Team AI/g)).toHaveLength(2);
+      expect(output).toContain('myagents agent show team-1');
+      expect(output).toMatch(/team-1\s+active\s+Team AI/);
+      expect(output).toContain('heartbeat=on  memoryAutoUpdate=off  memoryEvolution=on');
+      expect(output).toContain('paused while archived');
+      expect(output).not.toContain('proactive: disabled');
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('renders agent templates, agent create effectiveDefaults, and agent list Description/Workspace details', () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
     try {

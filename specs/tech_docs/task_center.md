@@ -107,13 +107,15 @@ Task 执行统一经 `task_execution.rs` → Rust Sidecar 桥接 → Node `Sessi
 <a id="4-managed-task"></a>
 ## 4. Managed Task（系统记忆维护）
 
+Team AI 的候选会话限于当前团队主对话与能核实归属的群聊、私聊。按 Project、Agent、主对话指针或聊天绑定核对，切换模式后不回扫旧个人主对话。宿主在投递时核实维护任务、队列及目标 Session。维护轮次不能另查其他聊天历史，原会话的历史归属保持不变。已有混合来源的聊天仍须核对当前绑定，维护后继续保留 `deny`。
+
 Memory 自动更新与 Memory Gardener / Molt 作为带 `managedKind` 的隐藏 Task 由同一调度器运行（默认从普通任务列表隐藏，保留历史与审计）：
 
 - **自动更新扫描**读取已激活的 [SQLite 会话元数据](session_architecture.md#session-index)。空库表示没有候选。读取或解析索引失败、派发前复核时整份索引消失，均使批次失败，摘要的 `scanError` 只记录脱敏原因。单会话失败计数保持独立。复核发现单条会话已删除时跳过该条。
-- **默认记忆规则检测**：`workspace_files::memory_rules` 仅检查工作区 `.claude/rules/` 直接子文件中是否存在文件名含 `memory` 的普通 `.md` 文件（忽略大小写，不读正文、不递归、不跟随符号链接）；存在即整组跳过 `02-SOUL.md`、`03-USER.md`、`04-MEMORY.md` 的默认补齐（不影响 `UPDATE_MEMORY.md`）。三个记忆 Skill 以工作区现有约定为准，按忽略大小写的文件名线索盘点各层。
+- **默认记忆规则检测**。团队工作区沿用已有目录与规则，缺少记忆规则时也不补个人画像。其他工作区的 `workspace_files::memory_rules` 仅检查工作区 `.claude/rules/` 直接子文件中是否存在文件名含 `memory` 的普通 `.md` 文件（忽略大小写，不读正文、不递归、不跟随符号链接）；存在即整组跳过 `02-SOUL.md`、`03-USER.md`、`04-MEMORY.md` 的默认补齐（不影响 `UPDATE_MEMORY.md`）。三个记忆 Skill 以工作区现有约定为准，按忽略大小写的文件名线索盘点各层。
 - **任务正文同步与调度形态**：Gardener / Molt 的 `task.md` 由 `memory_evolution` 在启动定时器前于控制锁内同步收敛（仅更新正文，不改 Task 行与历史；系统 Skill 通过 `SYSTEM_SKILLS_VERSION` 先行同步）。`memory_auto_update_batch` 绕过 `SessionEngine` 新建流程，执行时逐个绑定存量 Session；Gardener / Molt 则独立创建隐藏执行 Session，不发桌面弹窗与跳转链接，Agent 设置的 Evo 面板直接展示两者的 `lastExecution` 摘要。
 - **调度更新**。三种任务共用 `TaskStore::reconcile_managed_task`。在 Task 控制锁内重读任务，按差异生成补丁，复用原地编辑的校验、落盘与定时器唤醒逻辑。首轮前仅在窗口变化或首次时间缺失、无效时设置 `startAt`。间隔任务已有 `lastScheduledAt` 后沿用该时间计算下轮，仍可更新补跑窗口。执行未结算或保存失败时保留原计划，关闭功能和移除 Agent 仍显式停用。
-- **配置与权限隔离**。Evo 每次按完整目标替换 `runtime / runtimeConfig`，避免切回内置引擎残留不兼容配置。`memory_auto_update` 按精确 Agent ID 串行读盘，仅在 `Agent.enabled && memoryAutoUpdate.enabled` 时启用，关闭顶层开关不改写子配置。Agent Heartbeat 不属于 Managed Task，仍由 IM 生命周期独立调度，详见 [`im_integration_architecture.md`](im_integration_architecture.md)。
+- **配置与权限隔离**。会话更新只在当前 Session 内提炼业务记忆。Gardener 和 Molt 在各自的隐藏会话中按需读取 `UPDATE_MEMORY.md`，基于工作区文件维护长期认知，保留来源、适用范围和披露边界。Evo 每次按完整目标替换 `runtime / runtimeConfig`，避免切回内置引擎残留不兼容配置。`memory_auto_update` 按精确 Agent ID 串行读盘，Agent 助理需要同时打开个人模式和相应子开关。Team AI 的会话更新与长期进化独立生效，缺少配置时默认开启，显式关闭优先。工作区归档时停止维护。Agent Heartbeat 不属于 Managed Task，仍由 IM 生命周期独立调度，详见 [`im_integration_architecture.md`](im_integration_architecture.md)。
 
 ## 5. Legacy Cron 迁移
 

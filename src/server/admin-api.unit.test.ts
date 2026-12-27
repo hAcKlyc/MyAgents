@@ -4814,6 +4814,34 @@ describe('admin-api Agent / Session discovery', () => {
     expect(JSON.stringify(listed)).not.toContain('do-not-expose');
   });
 
+  it('reports Team AI settings independently of the personal switch and template provenance', async () => {
+    writeJson(join(scratch, '.myagents', 'config.json'), { agents: [
+      { id: 'team', name: 'Team', enabled: false, teamHeartbeatIndependent: true, channels: [],
+        memoryAutoUpdate: { enabled: false } },
+      { id: 'legacy', name: 'Legacy', enabled: false, channels: [],
+        heartbeat: { enabled: true }, memoryEvolution: { enabled: false } },
+      { id: 'former', name: 'Former', enabled: true, channels: [] },
+    ] });
+    writeJson(join(scratch, '.myagents', 'projects.json'), [
+      { id: 'p1', name: 'Team', path: '/team', agentId: 'team', purpose: 'team-ai' },
+      { id: 'p2', name: 'Legacy', path: '/legacy', agentId: 'legacy', purpose: 'team-ai' },
+      { id: 'p3', name: 'Former', path: '/former', agentId: 'former', templateId: 'timo', templateSource: 'builtin' },
+    ]);
+    const { handleAgentList, handleAgentShow } = await import('./admin-api');
+    const listed = await handleAgentList();
+    expect(listed.data).toContainEqual(expect.objectContaining({ agentId: 'team', enabled: false, purpose: 'team-ai' }));
+    expect(listed.data).not.toContainEqual(expect.objectContaining({ agentId: 'former', purpose: 'team-ai' }));
+    expect((await handleAgentShow({ agentId: 'team' })).data).toMatchObject({
+      enabled: false, purpose: 'team-ai',
+      teamSettings: { heartbeat: true, memoryAutoUpdate: false, memoryEvolution: true },
+    });
+    expect((await handleAgentShow({ agentId: 'legacy' })).data).toMatchObject({
+      teamSettings: { heartbeat: false, memoryAutoUpdate: true, memoryEvolution: false },
+    });
+    const former = await handleAgentShow({ agentId: 'former' });
+    expect(former.data).not.toHaveProperty('teamSettings');
+  });
+
   it('returns visible Project-backed and legacy orphan Agents while marking only the selected Project Agent current', async () => {
     agentSessionMocks.agentDir = '/tmp/current-workspace';
     writeJson(join(scratch, '.myagents', 'config.json'), {
@@ -5744,6 +5772,42 @@ describe('Batch 2 CLI ergonomics: agent templates, create, atomic set, and show'
           templateId: 'mino',
         }),
       );
+
+      const team = await handleAgentCreate({ name: 'Team Bot', template: 'timo', runtime: 'dsh' });
+      expect(team.success, team.error).toBe(true);
+      const teamId = (team.data as Record<string, unknown>).agentId;
+      expect(team.data).toMatchObject({ created: true, purpose: 'team-ai', templateId: 'timo' });
+      expect(readJson(join(safeHome, '.myagents', 'projects.json'))).toContainEqual(
+        expect.objectContaining({ agentId: teamId, purpose: 'team-ai', templateSource: 'builtin' }),
+      );
+      const teamConfig = JSON.parse(readFileSync(join(safeHome, '.myagents', 'config.json'), 'utf8')) as Record<string, unknown>;
+      expect(teamConfig.teamAiPanelEnabled).toBe(true);
+      expect(teamConfig.agents).toContainEqual(expect.objectContaining({
+        id: teamId,
+        teamHeartbeatIndependent: true,
+        heartbeat: expect.objectContaining({ enabled: true }),
+        memoryAutoUpdate: expect.objectContaining({ enabled: true }),
+        memoryEvolution: expect.objectContaining({ enabled: true }),
+      }));
+      expect(managementApiMocks.managementApi).toHaveBeenCalledWith(
+        '/api/agent/reload-config', 'POST', { agentId: teamId, patch: { reconcilePrimaryMode: true } },
+        expect.anything(),
+      );
+
+      managementApiMocks.managementApi.mockImplementation(async (path?: string, _method?: string, body?: unknown) => {
+        if (path === '/api/agent/reload-config') return { ok: false, error: 'offline' };
+        if (path !== '/api/workspace/materialize-template') return { ok: true };
+        const destPath = (body as { destPath: string }).destPath;
+        mkdirSync(destPath, { recursive: true });
+        return { ok: true, path: destPath };
+      });
+      const pendingTeam = await handleAgentCreate({ name: 'Offline Team', template: 'timo' });
+      expect(pendingTeam).toMatchObject({
+        success: false,
+        code: 'TEAM_AI_SETUP_DEFERRED',
+        data: { created: true, purpose: 'team-ai' },
+        error: expect.stringContaining('was created'),
+      });
 
       // Existing workspacePath with custom name/config succeeds once, then fails closed if re-run with overrides.
       const regFirst = await handleAgentCreate({

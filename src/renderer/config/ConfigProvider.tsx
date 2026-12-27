@@ -187,16 +187,9 @@ async function reconcileMemoryEvolutionTasks(
     const projections = resolveAgentWorkspaceProjections(projects, agents).agentProjections;
     for (const projection of projections) {
         const agent = projection.agent;
-        if (!agent.memoryEvolution) continue;
-        const project = projection.project;
-        if (!project) continue;
+        if (!projection.project || (!agent.memoryEvolution && projection.project.purpose !== 'team-ai')) continue;
         try {
-            await configureMemoryEvolutionTasksForAgent(
-                agent,
-                project.id,
-                projection.workspacePath,
-                agent.memoryEvolution.enabled,
-            );
+            await configureMemoryEvolutionTasksForAgent(projection);
         } catch (err) {
             console.warn(
                 `[ConfigProvider] Memory evolution task reconcile failed for agent ${agent.id}:`,
@@ -216,9 +209,9 @@ async function reconcileMemoryAutoUpdateTasks(
     const projections = resolveAgentWorkspaceProjections(projects, agents).agentProjections;
     for (const projection of projections) {
         const agent = projection.agent;
-        if (!agent.memoryAutoUpdate) continue;
+        if (!agent.memoryAutoUpdate && projection.project?.purpose !== 'team-ai') continue;
         try {
-            await configureMemoryAutoUpdateTaskForAgent(agent, projection.workspacePath);
+            await configureMemoryAutoUpdateTaskForAgent(projection);
         } catch (err) {
             console.warn(
                 `[ConfigProvider] Memory auto-update task reconcile failed for agent ${agent.id}:`,
@@ -288,6 +281,8 @@ export interface AddProjectOptions {
     templateId?: string;
     templateSource?: WorkspaceTemplateSource;
     agentDefaults?: WorkspaceTemplateAgentDefaults;
+    /** Creation committed successfully, but background work could not be activated. */
+    onActivationDeferred?: () => void;
     /** `reject` = create-only: an already-registered (non-hidden) path throws
      *  `ProjectAlreadyExistsError` inside the projects lock and nothing is
      *  written. Default `reuse` keeps the historical refresh-and-patch path. */
@@ -1010,35 +1005,37 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
         // Otherwise only a real Project catalog change (e.g. unhiding) needs fanout.
         if (catalogChanged && !identityResult.changed) notifyConfigChanged('addProject');
 
-        const modeAgentIds = new Set(identityResult.createdAgents.filter(agent => agent.enabled || agent.teamHeartbeatIndependent).map(agent => agent.id));
+        // A primary sync also provisions both memory jobs from that Agent's
+        // persisted workspace. An identity repair can create several Agents.
+        const modeAgentIds = new Set(identityResult.createdAgents
+            .filter(agent => agent.enabled || identityResult.projects.some(p => p.agentId === agent.id && p.purpose === 'team-ai'))
+            .map(agent => agent.id));
         // Full mode reconciliation can change primarySessionId, so include existing Agents in the reload below.
         if (reconcileMode === 'primary' && project.agentId) modeAgentIds.add(project.agentId);
-        for (const agentId of modeAgentIds) await reconcileProjectAgentMode(agentId, 'primary');
+        let activationDeferred = false;
+        const activate = async (agentId: string, scope: ProjectAgentReconciliation) => {
+            try {
+                await reconcileProjectAgentMode(agentId, scope);
+            } catch (error) {
+                if (!options.onActivationDeferred) throw error;
+                console.warn(`[ConfigProvider] Agent ${agentId} activation deferred after workspace registration:`, error);
+                if (agentId === project.agentId) activationDeferred = true;
+            }
+        };
+        for (const agentId of modeAgentIds) await activate(agentId, 'primary');
         if (reconcileMode === 'heartbeat' && project.agentId && !modeAgentIds.has(project.agentId)) {
-            await reconcileProjectAgentMode(project.agentId, 'heartbeat');
+            await activate(project.agentId, 'heartbeat');
         }
-        for (const createdAgent of identityResult.createdAgents) {
-            if (createdAgent.teamHeartbeatIndependent) continue;
-            if (createdAgent.memoryAutoUpdate?.enabled) {
-                try {
-                    await configureMemoryAutoUpdateTaskForAgent(createdAgent, project.path);
-                } catch (err) {
-                    console.warn(`[ConfigProvider] Memory auto-update task provisioning deferred for ${createdAgent.id}:`, err);
-                }
-            }
-            if (createdAgent.memoryEvolution?.enabled) {
-                try {
-                    await configureMemoryEvolutionTasksForAgent(createdAgent, project.id, project.path, true);
-                } catch (err) {
-                    console.warn(
-                        `[ConfigProvider] Memory evolution task provisioning failed for agent ${createdAgent.id}:`,
-                        err,
-                    );
-                }
+        let finalConfig = identityResult.config;
+        if (modeAgentIds.size) {
+            try {
+                finalConfig = await loadAppConfig();
+            } catch (error) {
+                if (!options.onActivationDeferred) throw error;
+                console.warn('[ConfigProvider] Using committed configuration after workspace activation:', error);
+                activationDeferred = true;
             }
         }
-
-        const finalConfig = modeAgentIds.size ? await loadAppConfig() : identityResult.config;
         if (acceptLocalDiskWrite()) {
             setConfig(finalConfig);
             setProjects([
@@ -1046,6 +1043,7 @@ export function ConfigProvider({ children }: { children: React.ReactNode }) {
                 ...identityResult.projects.filter((item) => item.id !== project.id),
             ]);
         }
+        if (activationDeferred) options.onActivationDeferred?.();
         return project;
     }, [acceptLocalDiskWrite]);
 

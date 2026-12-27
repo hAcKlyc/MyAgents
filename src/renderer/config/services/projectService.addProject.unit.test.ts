@@ -197,6 +197,31 @@ describe('persisted workspace purpose', () => {
     expect(state.resolvePrimary).toHaveBeenCalledTimes(2);
   });
 
+  it('defaults only the missing team memory child and preserves the existing switch, schedule and status', async () => {
+    state.projects[0].purpose = undefined;
+    const update = {
+      enabled: false, intervalHours: 72 as const, queryThreshold: 15,
+      updateWindowStart: '22:00', updateWindowEnd: '05:00', lastBatchSessionCount: 7,
+    };
+    Object.assign(state.config.agents![0], { enabled: false, memoryAutoUpdate: update });
+    await patchProject('p', { purpose: 'team-ai' });
+    expect(state.config.agents![0]).toMatchObject({
+      enabled: false, heartbeat: { enabled: false }, memoryAutoUpdate: update, memoryEvolution: { enabled: true },
+    });
+    expect(state.config.agents![0].primaryImAutoBindState).toBeUndefined();
+    expect(state.timeline).toEqual(['write-config', 'write-projects', 'release-projects', 'release-intent', 'reconcile']);
+  });
+
+  it('defaults memory updates on entry without resetting an explicit evolution opt-out', async () => {
+    state.projects[0].purpose = undefined;
+    state.config.agents![0].memoryEvolution = { enabled: false, lastMoltStatus: 'completed' };
+    await patchProject('p', { purpose: 'team-ai' });
+    expect(state.config.agents![0]).toMatchObject({
+      memoryAutoUpdate: { enabled: true, intervalHours: 24, queryThreshold: 3, updateWindowStart: '21:00', updateWindowEnd: '09:00' },
+      memoryEvolution: { enabled: false, lastMoltStatus: 'completed' },
+    });
+  });
+
   it('retries a failed projection of an already persisted purpose without arming twice', async () => {
     state.resolvePrimary.mockRejectedValueOnce(new Error('Runner unavailable'));
     await expect(patchProject('p', { purpose: undefined })).rejects.toThrow('Runner unavailable');

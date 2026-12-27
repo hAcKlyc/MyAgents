@@ -3965,6 +3965,39 @@ describe('external SessionEngine with fake runtime', () => {
     });
   });
 
+  it('serializes a fast guarded reply with its pending legacy user append', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'done' }], {
+      runtimeType: 'antigravity', deferMessagePersist: true,
+    });
+    const sessionId = 'session-guarded-append';
+    const workspacePath = join(harness.home, 'workspace');
+    mkdirSync(workspacePath, { recursive: true });
+    await insertLegacyRow({
+      id: sessionId, agentDir: workspacePath, title: 'Task', createdAt: 't', lastActiveAt: 't',
+      runtime: 'antigravity', runtimeSource: 'system-cli',
+    });
+    const scenario = { type: 'cron', taskId: 'task-guarded-append', intervalMinutes: 15, aiCanExit: false } as const;
+    await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+    const drain = vi.spyOn(await import('./tool-attachments'), 'awaitInFlightSaves');
+    const append = vi.spyOn(await import('./external-session/transcript-persistence'), 'appendAndPersistExternalAssistantTurn');
+    const accepted = async () => ({ accepted: true as const });
+    const run = runInjectedTurn(harness, {
+      sessionId, workspacePath, scenario, queueId: 'guarded-queue', prompt: 'run once',
+      turnOwner: { kind: 'task', id: scenario.taskId }, timeoutMs: 5000, pollMs: 10,
+      beforeDispatch: Object.assign(accepted, { recheckBeforeAdmission: accepted }),
+    });
+    try {
+      await waitFor(() => harness.messagePersistStarted() && drain.mock.calls.length > 0, 'fast terminal during admission save');
+      expect(append).not.toHaveBeenCalled();
+    } finally {
+      harness.releaseMessagePersist();
+    }
+    expect(await run).toMatchObject({ success: true });
+    const { messages } = await harness.sessionStore.loadSessionTranscript(sessionId);
+    expect(messages.map(row => row.role)).toEqual(['user', 'assistant']);
+    expect(messages[0]?.content).toContain('run once');
+  });
+
   it('keeps the exact Task queue reusable after a confirmed pre-prompt timeout (#741)', async () => {
     const harness = await createHarness([{ kind: 'success', text: 'done' }], { runtimeType: 'antigravity' });
     const { RuntimeStartupError } = await import('./types');
