@@ -132,7 +132,7 @@ async function folderLeaf(path: string): Promise<string> {
 export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewAgentPanelProps) {
   const { t } = useTranslation('launcher');
   const toast = useToast();
-  const { config, projects, addProject, updateConfig } = useConfig();
+  const { projects, addProject } = useConfig();
 
   const [page, setPage] = useState<Page>({ view: 'list' });
   const [pageEnter, setPageEnter] = useState<'forward' | 'back' | null>(null);
@@ -416,15 +416,6 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
           onExisting: 'reject',
         });
         track('workspace_create', { source: 'template', templateSource });
-        if (template.isBuiltin && template.id === TEAM_BUNDLED_WORKSPACE_TEMPLATE_ID && !config.teamAiPanelEnabled) {
-          // The workspace is already registered. A sidebar preference failure
-          // must still open it and must never prompt another creation attempt.
-          try {
-            await updateConfig({ teamAiPanelEnabled: true });
-          } catch {
-            toastRef.current.warning(t('newAgentPanel.timo.shortcutFailed'));
-          }
-        }
       }
       if (!mountedRef.current) return;
       setBusy(null);
@@ -439,7 +430,7 @@ export default memo(function NewAgentPanel({ onClose, onCreated, purpose }: NewA
         setError(t('newAgentPanel.errors.createFailed', { message: errorMessage(err) }));
       }
     }
-  }, [addProject, busy, canCreate, config.teamAiPanelEnabled, draft, onClose, onCreated, purpose, t, template, updateConfig]);
+  }, [addProject, busy, canCreate, draft, onClose, onCreated, purpose, t, template]);
 
   // ---------- user templates ----------
 

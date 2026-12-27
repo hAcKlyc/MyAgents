@@ -10,7 +10,6 @@ const mocks = vi.hoisted(() => ({
   userTemplates: [] as WorkspaceTemplate[],
   addProject: vi.fn(),
   updateConfig: vi.fn(),
-  teamAiPanelEnabled: false,
   toastWarning: vi.fn(),
   openDialog: vi.fn(),
   invoke: vi.fn(),
@@ -25,7 +24,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/hooks/useConfig', () => ({
   useConfig: () => ({
     projects: mocks.projects, addProject: mocks.addProject,
-    config: { teamAiPanelEnabled: mocks.teamAiPanelEnabled }, updateConfig: mocks.updateConfig,
+    updateConfig: mocks.updateConfig,
   }),
 }));
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: mocks.openDialog }));
@@ -75,7 +74,6 @@ beforeEach(() => {
   mocks.userTemplates = [];
   mocks.existingPaths = new Set();
   mocks.addProject.mockReset().mockImplementation(async (path: string, options: Partial<Project>) => project({ id: 'new', path, purpose: options.purpose }));
-  mocks.teamAiPanelEnabled = false;
   mocks.updateConfig.mockReset().mockResolvedValue(undefined);
   mocks.toastWarning.mockReset();
   mocks.openDialog.mockReset();
@@ -277,8 +275,7 @@ describe('NewAgentPanel Timo', () => {
     return screen.findByRole('textbox', { name: tl('newAgentPanel.nameLabel') });
   }
 
-  it.each([false, true])('creates a Team AI from the ordinary picker and exposes the shortcut only when hidden (already visible=%s)', async visible => {
-    mocks.teamAiPanelEnabled = visible;
+  it('opens Team AI from the ordinary Timo picker without changing global preferences', async () => {
     mocks.userTemplates = [{ id: 'timo', name: 'Timo', description: 'local', isBuiltin: false, path: '/t/timo' }];
     const { onCreated, onClose } = renderPanel();
     fireEvent.click(screen.getByText(tl('newAgentPanel.timo.title')));
@@ -286,18 +283,7 @@ describe('NewAgentPanel Timo', () => {
     fireEvent.click(createButton());
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'new', purpose: 'team-ai' })));
     expect(onClose).toHaveBeenCalledOnce();
-    expect(mocks.updateConfig.mock.calls).toEqual(visible ? [] : [[{ teamAiPanelEnabled: true }]]);
-  });
-
-  it('opens a committed workspace even if showing the sidebar shortcut failed', async () => {
-    mocks.updateConfig.mockRejectedValueOnce(new Error('disk full'));
-    const { onCreated } = renderPanel();
-    fireEvent.click(screen.getByText(tl('newAgentPanel.timo.title')));
-    await screen.findByText(tl('newAgentPanel.timo.hint'));
-    fireEvent.click(createButton());
-    await waitFor(() => expect(onCreated).toHaveBeenCalledOnce());
-    expect(mocks.toastWarning).toHaveBeenCalledWith(tl('newAgentPanel.timo.shortcutFailed'));
-    expect(mocks.addProject).toHaveBeenCalledOnce();
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
   });
 
   it('warns and opens the committed team when startup is deferred', async () => {
@@ -312,11 +298,11 @@ describe('NewAgentPanel Timo', () => {
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
     expect(mocks.toastWarning).toHaveBeenCalledWith(tl('newAgentPanel.errors.activationDeferred'));
     expect(onCreated).toHaveBeenCalledWith(expect.objectContaining({ id: 'created-team', purpose: 'team-ai' }));
-    expect(mocks.updateConfig).toHaveBeenCalledWith({ teamAiPanelEnabled: true });
+    expect(mocks.updateConfig).not.toHaveBeenCalled();
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
-  it('leaves the shortcut hidden when creation fails', async () => {
+  it('reports Timo creation failure without changing preferences', async () => {
     await openTimo();
     mocks.addProject.mockRejectedValueOnce(new Error('disk full'));
     fireEvent.click(createButton());

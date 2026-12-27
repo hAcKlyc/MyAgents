@@ -77,7 +77,7 @@ node .claude/skills/support/scripts/redact-log-output.mjs < ./logs/unified-YYYY-
 | AI 不回复、工作 Agent 派发、休眠/唤醒、历史恢复、会话检索、回溯/分叉异常 | `references/session-sidecar.md` |
 | 网络/代理、Provider 可达性、npm 拉包、终端与 Runtime env 差异 | `references/proxy-env.md` |
 | 白屏、整页渲染错误、悬浮窗/桌宠打不开或卡在连接 | `references/frontend-render.md` |
-| 找不到入口、实验室开关、技能缺失/停用/更新、CLI 或 Runtime/Space 不可用 | `references/feature-gates.md` |
+| 找不到入口、侧栏布局、技能缺失/停用/更新、CLI 或 Runtime/Space 不可用 | `references/feature-gates.md` |
 
 ## Step 3 - 被动证据与 active probe
 

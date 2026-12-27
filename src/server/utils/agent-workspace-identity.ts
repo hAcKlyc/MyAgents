@@ -653,10 +653,7 @@ export async function registerWorkspaceAgent(
               changed = true;
             }
           }
-          const showTeams = !priorIdentity && purpose === 'team-ai';
-          return changed || showTeams
-            ? { ...current, agents, ...(showTeams ? { teamAiPanelEnabled: true } : {}) }
-            : current;
+          return changed ? { ...current, agents } : current;
         });
       } catch (error) {
         throw new WorkspaceAgentRegistrationError(

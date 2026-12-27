@@ -40,7 +40,7 @@ metadata:
 | AgentNet 官方和自部署网络、本机/远端 Session 协作、@ Agent、跨设备会话搜索、回读、观察与结果回传 | `references/agent-network.md` |
 | 记录与录音、自动化任务、定时/Cron、任务编辑与结果通知、Goal Mode | `references/automation.md` |
 | 协作空间 / Team Space、Space Goal、Issue、Registered Agent、Delivery、共享 Skill/Tool、官方工具市场 | `references/cloud-space.md` |
-| 实验室门控、外部调用、生效时机、本地数据、安全、语言、更新与功能可用性 | `references/settings-safety.md` |
+| 侧栏入口、外部调用、生效时机、本地数据、安全、语言、更新与功能可用性 | `references/settings-safety.md` |
 
 ## 五组最容易混淆的概念
 

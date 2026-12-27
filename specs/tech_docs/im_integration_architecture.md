@@ -261,7 +261,7 @@ Task / Cron 通知已迁出 Heartbeat 内存队列，统一由 `TaskStore` 持�
 <a id="team-ai-管理投影"></a>
 ## 11. Team AI 会话管理
 
-Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，以内置 Timo 新建时直接设置团队用途并显示侧栏入口。同名用户模板不推断用途，之后切换模式以当前 Project 为准。实验开关只控制侧栏入口，不影响后台执行（界面规范见 [App Shell](../design/app_shell.md#team-ai)）。
+Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器或数据库。Project 服务在 `projects.json` 写锁内维护 `purpose = 'team-ai'`，以内置 Timo 新建时直接设置团队用途。同名用户模板不推断用途，之后切换模式以当前 Project 为准。桌面端创建团队后打开管理面板并选中新工作区。面板入口默认在侧栏「更多」中，位置由用户的[侧栏布局](../design/app_shell.md#4-全局侧栏)决定。创建工作区不修改布局，调整布局也不影响后台执行。界面规范见 [Team AI](../design/app_shell.md#team-ai)。
 
 ### 11.1 聊天身份与历史
 

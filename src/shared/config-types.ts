@@ -1067,8 +1067,6 @@ export interface AppConfig {
   /** 开发者选项，仅初始化新工作区的 Agent，隐藏开发者入口不改变此值。 */
   newAgentIntegratedRuntime?: 'claude-agent-sdk' | 'dsh';
   experimentalSplitView?: boolean; // 实验性：文件预览在右侧分屏而非弹窗
-  /** 实验室：显示 Team AI 面板入口。默认关闭；只控制导航，不停用 Agent 或 Channel。 */
-  teamAiPanelEnabled?: boolean;
   /** 隐藏开发者开关：桌面宠物功能门控。默认开；普通用户不可见。 */
   floatingBallDevGate?: boolean;
   /** 隐藏开发者开关：协作空间（MyAgents Space / Cloud Space）。默认开。
@@ -2940,7 +2938,6 @@ export const DEFAULT_CONFIG: AppConfig = {
   showDevTools: false,
   showChatHistoryEntry: false,
   openChatLinksInSystemBrowser: false,
-  teamAiPanelEnabled: false,
   teamSpaceDevGate: true, // 默认开放协作空间；开发者可关闭
   agentNetworkSelfhostDevGate: false,
   spaceEnvironment: 'production',
