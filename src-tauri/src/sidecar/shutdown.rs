@@ -148,6 +148,49 @@ pub fn is_update_shutdown_in_progress() -> bool {
     UPDATE_SHUTDOWN_IN_PROGRESS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Capture the known writers after creation closes, before owners can release
+/// their Sidecars. Never infer ownership by scanning other processes on exit.
+pub(crate) fn session_writer_pids(manager: &ManagedSidecarManager) -> Option<Vec<u32>> {
+    let guard = manager.lock().ok()?;
+    let mut pids = Vec::new();
+    for global in guard.instances.values() {
+        pids.push(global.process.as_ref()?.id());
+    }
+    for session in guard.sidecars.values() {
+        pids.push(session.process.id());
+    }
+    for recovery in guard.recovering_sidecars.values() {
+        pids.push(recovery.process.id());
+    }
+    Some(pids)
+}
+
+fn session_writers_stopped(pids: Option<&[u32]>) -> bool {
+    pids.is_some_and(|pids| {
+        pids.iter().all(|&pid| {
+            i32::try_from(pid)
+                .is_ok_and(|pid| crate::utils::file_lock::is_pid_alive(pid) == Some(false))
+        })
+    })
+}
+
+/// Termination settlement can return after sending the final signal. Only
+/// replace the legacy index if each known writer has actually stopped.
+pub(crate) fn publish_session_snapshot_on_exit(pids: Option<Vec<u32>>) {
+    use crate::logger::{persist_lifecycle, LogLevel};
+    if !session_writers_stopped(pids.as_deref()) {
+        persist_lifecycle(
+            LogLevel::Warn,
+            "[session-index] action=snapshot result=skipped reason=writers_unconfirmed",
+        );
+    } else if let Err(reason) = crate::session_index::publish_compatibility_snapshot() {
+        persist_lifecycle(
+            LogLevel::Warn,
+            format!("[session-index] action=snapshot result=failed reason={reason}"),
+        );
+    }
+}
+
 /// Stop all Sidecar instances through their exact birth-time process-tree authority.
 ///
 /// `reason` is required because this is an application-wide destructive
@@ -261,9 +304,14 @@ pub fn shutdown_for_update_verified<R: Runtime>(
     if let Some(document_manager) = crate::document_processing::global() {
         document_manager.shutdown()?;
     }
+    #[cfg(target_os = "windows")]
+    let writers = session_writer_pids(manager);
     let protected_roots = update_protected_roots(app_handle);
     shutdown_for_update_inner(manager, &protected_roots)?;
     wait_for_update_file_locks(app_handle)?;
+    // NSIS installation exits the host directly, bypassing ExitRequested.
+    #[cfg(target_os = "windows")]
+    publish_session_snapshot_on_exit(writers);
     Ok(())
 }
 
@@ -437,6 +485,30 @@ fn describe_process_matches(matches: &[crate::process_cleanup::ProcessMatch]) ->
 #[cfg(test)]
 mod lifecycle_quiesce_tests {
     use super::*;
+
+    #[test]
+    fn compatibility_snapshot_requires_confirmed_writer_exit() {
+        let manager = create_sidecar_state(None);
+        assert!(session_writers_stopped(
+            session_writer_pids(&manager).as_deref()
+        ));
+        assert!(!session_writers_stopped(None));
+        assert!(!session_writers_stopped(Some(&[u32::MAX])));
+
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.insert_test_ready_global(31419);
+            guard.insert_test_ready_frontend_sidecar("s", 31420, SidecarOwner::Tab("t".into()));
+        }
+        let pids = session_writer_pids(&manager).expect("global and session writers");
+        assert_eq!(pids.len(), 2);
+        assert!(!session_writers_stopped(Some(&pids)));
+        manager
+            .lock()
+            .unwrap()
+            .begin_session_sidecar_replacement("s");
+        assert_eq!(session_writer_pids(&manager), Some(pids));
+    }
 
     #[test]
     fn app_exit_closes_admission_and_waits_for_inflight_creation() {

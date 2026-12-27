@@ -383,7 +383,18 @@ fn enqueue_or_sync_append(line: String) {
             }
         }
     }
-    // Sync fallback (used pre-init and at shutdown). Held briefly.
+    sync_append(&line);
+}
+
+/// The host may terminate before the next buffered flush. Persist only the
+/// final lifecycle outcomes synchronously, with the regular format/test gate.
+pub(crate) fn persist_lifecycle(level: LogLevel, message: impl Into<String>) {
+    if should_persist_logs() {
+        sync_append(&format_line(&create_log_entry(level, message.into())));
+    }
+}
+
+fn sync_append(line: &str) {
     let _guard = SYNC_WRITE_FALLBACK.lock();
     let _ = ensure_logs_dir();
     let path = get_log_file_path();

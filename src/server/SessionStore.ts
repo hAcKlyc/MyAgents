@@ -241,7 +241,7 @@ export async function activateSessionTranscript(sessionId: string): Promise<Sess
     // Adopt the actual read; a slow or temporarily inaccessible file is not corrupt.
     const task = (async () => {
         const result = await reading;
-        let effective = metadata;
+        let recovery: Partial<SessionMetadata> | undefined;
         if (metadata.pendingConversationMutation) {
             const intent = metadata.pendingConversationMutation;
             const stamp = intent.transcript;
@@ -251,23 +251,21 @@ export async function activateSessionTranscript(sessionId: string): Promise<Sess
             }
             if (decoded.header.generation === stamp.targetGeneration && decoded.revision >= stamp.targetRevision) {
                 const messages = transcriptMessages(decoded.projection);
-                effective = intent.kind === 'codex-rewind'
-                    ? finalizeCodexRewindMetadata(metadata, intent, messages)
-                    : finalizeBuiltinRewindMetadata(metadata, intent, messages);
+                recovery = conversationRewindPatch(metadata, intent, messages);
             } else if (decoded.header.generation === stamp.sourceGeneration) {
-                effective = { ...metadata, pendingConversationMutation: undefined };
+                recovery = { pendingConversationMutation: undefined };
             } else {
                 throw new TranscriptStorageError('invalid-history', 'Pending conversation mutation generation is ambiguous');
             }
         }
-        const transcript = createActiveTranscript(effective, 'recoverBirth' in result && result.recoverBirth === true, result.decoded, result.incomplete);
+        const transcript = createActiveTranscript(recovery ? { ...metadata, ...recovery } : metadata, 'recoverBirth' in result && result.recoverBirth === true, result.decoded, result.incomplete);
         if (sessionUsesDsh(metadata)) {
             for (const root of metadata.pendingDshRootInputs ?? []) if (root.userMessage && !transcript.writer.projection.messages.has(root.clientUserMessageId)) {
                 assertDshProductInputMatches(root, root.userMessage);
                 transcript.writer.observe({ kind: 'message-create', message: fromStoredTranscriptMessage(root.userMessage) });
             }
         }
-        if (effective !== metadata) transcript.patchMetadata(effective);
+        if (recovery) transcript.patchMetadata(recovery);
         for (const message of transcript.writer.projection.messages.values()) {
             if (message.transcriptState === 'streaming') transcript.writer.observe({
                 kind: 'message-update', messageId: message.id, details: { transcriptState: 'interrupted' },
@@ -3319,7 +3317,6 @@ export async function clearPendingDshMutation(input: {
     }
 }
 
-type CodexRewindIntent = Extract<PendingConversationMutation, { kind: 'codex-rewind' }>;
 type BuiltinRewindIntent = Extract<PendingConversationMutation, { kind: 'builtin-rewind' }>;
 
 function conversationMutationSuccess(
@@ -3340,36 +3337,24 @@ function conversationMutationSuccess(
     };
 }
 
-function finalizeCodexRewindMetadata(
+// The writer publishes after the logical rewind. Only change fields owned by
+// that mutation, leaving concurrent browser receipts and user edits intact.
+function conversationRewindPatch(
     current: SessionMetadata,
-    intent: CodexRewindIntent,
+    intent: PendingConversationMutation,
     messages: SessionMessage[],
-): SessionMetadata {
+): Partial<SessionMetadata> {
     const { preview } = resolveLastVisibleTurnPreview(messages);
+    const binding = intent.kind === 'codex-rewind'
+        ? { runtimeSessionId: intent.replacementRuntimeSessionId ?? undefined }
+        : {
+            sdkSessionId: intent.replacementSdkSessionId,
+            sdkResumeSessionAt: intent.resumeSessionAt,
+            unifiedSession: false,
+            forkFrom: intent.resumeSessionAt ? current.forkFrom : undefined,
+        };
     return {
-        ...current,
-        runtimeSessionId: intent.replacementRuntimeSessionId ?? undefined,
-        pendingConversationMutation: undefined,
-        runtimeUsageTotals: undefined,
-        lastContextUsage: undefined,
-        ...deriveTurnSummary(messages),
-        stats: calculateSessionStats(messages),
-        lastMessagePreview: preview,
-    };
-}
-
-function finalizeBuiltinRewindMetadata(
-    current: SessionMetadata,
-    intent: BuiltinRewindIntent,
-    messages: SessionMessage[],
-): SessionMetadata {
-    const { preview } = resolveLastVisibleTurnPreview(messages);
-    return {
-        ...current,
-        sdkSessionId: intent.replacementSdkSessionId,
-        sdkResumeSessionAt: intent.resumeSessionAt,
-        unifiedSession: false,
-        forkFrom: intent.resumeSessionAt ? current.forkFrom : undefined,
+        ...binding,
         pendingConversationMutation: undefined,
         runtimeUsageTotals: undefined,
         lastContextUsage: undefined,
@@ -3414,9 +3399,7 @@ async function resolvePendingConversationMutationLocked(
             return conversationMutationSuccess(sessionId, restored, messages);
         }
         if (messages.length === intent.targetMessageCount) {
-            const completed = intent.kind === 'codex-rewind'
-                ? finalizeCodexRewindMetadata(current, intent, messages)
-                : finalizeBuiltinRewindMetadata(current, intent, messages);
+            const completed = { ...current, ...conversationRewindPatch(current, intent, messages) };
             all[index] = completed;
             tx.save(all);
             return conversationMutationSuccess(sessionId, completed, messages);
@@ -3990,9 +3973,7 @@ async function commitV2ConversationMutation(
     }
     const target = selectV2Messages(active.writer.projection, targetIds);
     const messages = transcriptMessages(target);
-    const updated = intent.kind === 'codex-rewind'
-        ? finalizeCodexRewindMetadata(current, intent, messages)
-        : finalizeBuiltinRewindMetadata(current, intent, messages);
+    const updated = conversationRewindPatch(current, intent, messages);
     // This is the logical commit. Native binding and live history now describe
     // the same target; file publication is asynchronous and cannot undo it.
     active.beginConversationMutation(intent, updated, target);

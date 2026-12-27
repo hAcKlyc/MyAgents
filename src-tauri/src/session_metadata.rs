@@ -181,6 +181,9 @@ fn validate_primary_directory(path: &str, app_data_dir: Option<&Path>) -> Result
 pub(crate) fn redact_session_metadata(mut session: Value) -> Option<Value> {
     crate::mcp_selection::normalize_mcp_selection_field(&mut session);
     let obj = session.as_object_mut()?;
+    // Match Node's session-metadata-wire projection. Execution markers are
+    // private to recovery and should not invalidate the visible history.
+    obj.remove("pendingBrowserExecutions");
     if obj
         .get("materializationState")
         .and_then(Value::as_str)
@@ -386,7 +389,8 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
         .parent()
         .ok_or_else(|| "会话数据库缺少父目录".to_string())?
         .to_path_buf();
-    let _observer = crate::session_index::observer(&data_dir)?;
+    let observer = crate::session_index::observer(&data_dir)?;
+    let mut first_snapshot = crate::session_index::needs_first_snapshot(&observer);
     let sessions_dir = data_dir.join("sessions");
     std::fs::create_dir_all(&sessions_dir)
         .map_err(|error| format!("创建 Session 目录失败：{}", error))?;
@@ -451,6 +455,16 @@ fn run_session_metadata_watcher(app_handle: AppHandle) -> Result<(), String> {
     }
 
     loop {
+        // Empty installs have no previous history to fall back on. Publish
+        // once from this background watcher on the first visible projection.
+        if first_snapshot && snapshot.as_ref().is_some_and(|rows| !rows.is_empty()) {
+            first_snapshot = false;
+            if let Ok(_permit) = crate::sidecar::begin_lifecycle_spawn_permit() {
+                if crate::session_index::publish_compatibility_snapshot().is_err() {
+                    ulog_warn!("[session-metadata] first compatibility snapshot deferred to exit");
+                }
+            }
+        }
         let mut touched = std::collections::HashSet::new();
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(events)) => {
@@ -676,6 +690,23 @@ mod tests {
         assert_eq!(
             value["mcpEnabledServers"],
             json!(["playwright", "tavily-search"])
+        );
+    }
+
+    #[test]
+    fn browser_execution_markers_do_not_change_the_client_projection() {
+        let row = json!({"id": "s", "agentDir": "/workspace"});
+        let mut pending = row.clone();
+        pending["pendingBrowserExecutions"] = json!(["turn-id"]);
+        let projected = redact_session_metadata(pending).unwrap();
+        assert_eq!(projected, row);
+        assert_eq!(
+            changed_agent_dirs(
+                &projection_snapshot(vec![row]),
+                &projection_snapshot(vec![projected]),
+                None
+            ),
+            None
         );
     }
 

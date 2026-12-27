@@ -348,6 +348,76 @@ pub fn has_matching_processes_with_roots(
     !find_matching_processes_with_roots(patterns, protected_roots).is_empty()
 }
 
+#[cfg(unix)]
+fn orphan_writer(parent: Option<Pid>, exe: Option<&Path>, args: &[std::ffi::OsString]) -> bool {
+    if parent != Some(Pid::from_u32(1))
+        || exe
+            .and_then(Path::file_name)
+            .is_none_or(|name| name != "node")
+    {
+        return false;
+    }
+    // Match the native argv assembled by append_sidecar_entrypoint_args.
+    args.windows(6).any(|a| {
+        let script = Path::new(&a[0]);
+        (script.ends_with("server-dist.js") || script.ends_with("src/server/index.ts"))
+            && a[1] == "--port"
+            && a[2]
+                .to_str()
+                .and_then(|port| port.parse::<u16>().ok())
+                .is_some_and(|port| port > 0)
+            && a[3] == crate::sidecar::SIDECAR_MARKER
+            && a[4] == "--sidecar-role"
+            && (a[5] == "global" || a[5] == "session")
+    })
+}
+
+/// Legacy writers must be gone before the first SQLite import. Normal startup
+/// cleanup runs later and also owns unrelated children such as Plugin Bridge.
+pub(crate) fn legacy_writers_active(recover_orphans: bool) -> bool {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing()
+            .with_cmd(sysinfo::UpdateKind::Always)
+            .with_user(sysinfo::UpdateKind::Always)
+            .with_exe(sysinfo::UpdateKind::Always),
+    );
+    let user = system
+        .process(Pid::from_u32(std::process::id()))
+        .and_then(|p| p.user_id());
+    let mut active = false;
+    for process in system.processes().values() {
+        let args = process.cmd();
+        let Some(index) = args
+            .iter()
+            .position(|arg| arg == crate::sidecar::SIDECAR_MARKER)
+        else {
+            continue;
+        };
+        if args.get(index + 1).is_some_and(|arg| arg == "--plugin-dir")
+            || matches!((user, process.user_id()), (Some(a), Some(b)) if a != b)
+        {
+            continue;
+        }
+        active = true;
+        #[cfg(unix)]
+        if recover_orphans
+            && user.is_some()
+            && user == process.user_id()
+            && orphan_writer(process.parent(), process.exe(), args)
+        {
+            // A signal is a request, never proof of exit. The next scan
+            // must independently observe quiescence before publication.
+            let _ = process.kill_with(sysinfo::Signal::Term);
+        }
+        #[cfg(not(unix))]
+        let _ = recover_orphans;
+    }
+    active
+}
+
 pub fn find_matching_processes_with_roots(
     patterns: &[ProcessPattern],
     protected_roots: &[PathBuf],
@@ -467,6 +537,31 @@ pub fn is_myagents_pid(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_only_retires_exact_orphan_writer_processes() {
+        let node = Some(Path::new("/app/bin/node"));
+        let orphan = Some(Pid::from_u32(1));
+        let mut args: Vec<std::ffi::OsString> = [
+            "node",
+            "/a b/server-dist.js",
+            "--port",
+            "42000",
+            "--myagents-sidecar",
+            "--sidecar-role",
+            "session",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect();
+        assert!(orphan_writer(orphan, node, &args));
+        assert!(!orphan_writer(None, node, &args));
+        assert!(!orphan_writer(Some(Pid::from_u32(42)), node, &args));
+        assert!(!orphan_writer(orphan, Some(Path::new("shell")), &args));
+        args[4] = "echo --myagents-sidecar".into();
+        assert!(!orphan_writer(orphan, node, &args));
+    }
 
     #[test]
     fn root_match_accepts_windows_separator_variants() {

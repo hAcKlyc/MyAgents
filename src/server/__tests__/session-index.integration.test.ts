@@ -111,6 +111,29 @@ it('rolls back a multi-row write and its version on the second row error', async
   expect(storedRows(home)).toEqual(before);
 });
 
+it('keeps the v1 snapshot and deletion history when compatibility setup runs again', () => {
+  expect(peer.prepare('SELECT * FROM session_compatibility').all()).toEqual([]);
+  peer.exec("INSERT INTO session_compatibility VALUES(1,'stamp','digest',1); DELETE FROM sessions WHERE id='two'");
+  peer.exec(readFileSync(new URL('../../../src-tauri/src/session_compatibility.sql', import.meta.url), 'utf8'));
+  expect(peer.prepare('PRAGMA user_version').get()).toEqual({ user_version: 1 });
+  expect(peer.prepare('SELECT * FROM session_compatibility').all()).toEqual([
+    { id: 1, stamp: 'stamp', digest: 'digest', exported_seq: 1 },
+  ]);
+  expect(peer.prepare('SELECT id FROM deleted_sessions').all()).toEqual([{ id: 'two' }]);
+  expect(() => peer.exec("INSERT INTO session_compatibility VALUES(2,'other','other',2)")).toThrow(/CHECK/);
+});
+
+it('records the old ID of a rename without requiring a file removal', async () => {
+  await store.writeMetadata(tx => {
+    const [row] = tx.select(['one', 'renamed']);
+    tx.save([{ ...row, id: 'renamed' }]);
+  });
+  expect(store.pendingRemovals()).toEqual([]);
+  expect(peer.prepare('SELECT id FROM deleted_sessions').all()).toEqual([{ id: 'one' }]);
+  expect(store.readMetadata(['renamed'])).toHaveLength(1);
+  expect(catalog()).toEqual({ seq: 2, last_delete: 2 });
+});
+
 it('refuses replaced or missing stores even if old JSON exists', () => {
   expect(store.readMetadata(['one'])).toHaveLength(1);
   store.closeSessionIndex();
@@ -138,6 +161,7 @@ it.each(['legacy', 'v2'])('keeps %s history and the row on deferred COMMIT failu
   expect(readFileSync(file, 'utf8')).toBe('intact');
   expect(store.readMetadata(['one'])).toHaveLength(1);
   expect(store.pendingRemovals()).toHaveLength(0);
+  expect(peer.prepare('SELECT id FROM deleted_sessions').all()).toEqual([]);
   expect(catalog()?.seq).toBe(1);
 });
 
@@ -165,6 +189,19 @@ it('resumes abandoned DSH removal and reserves the filename until all files are 
   expect(store.pendingRemovals()).toHaveLength(0);
   expect(files.filter(file => existsSync(file))).toEqual([]);
   expect(store.readMetadata(['two'])).toHaveLength(1);
+  expect(peer.prepare('SELECT id FROM deleted_sessions WHERE id=?').get('ONE')).toEqual({ id: 'one' });
+
+  // A compatibility import must skip this name, but a normal birth can reuse
+  // it after cleanup. Deleting the new row keeps a single case-insensitive ID.
+  await store.writeMetadata(tx => {
+    tx.select(['ONE']);
+    tx.save([{ ...old, id: 'ONE' }]);
+  });
+  await store.writeMetadata(tx => {
+    tx.select(['ONE']);
+    tx.save([]);
+  });
+  expect(peer.prepare('SELECT id FROM deleted_sessions').all()).toEqual([{ id: 'one' }]);
 });
 
 it('waits for the V2 deletion outcome when the writer is busy for over two seconds', async () => {

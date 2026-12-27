@@ -910,7 +910,7 @@ pub fn run() {
             wake_lock::cmd_set_force_wake_lock,
         ])
         .setup(move |app| {
-            let session_upgrade_window = session_index::startup(app);
+            let session_startup = session_index::begin_startup();
             // Initialize logging before acquire_lock() and cleanup_stale_sidecars()
             // because those paths need a logger backend for log::warn!/info! calls.
             use tauri_plugin_log::{Target, TargetKind};
@@ -1018,6 +1018,7 @@ pub fn run() {
                     }
                 }
             });
+            let session_upgrade_window = session_index::startup(app, session_startup);
             // Only users who completed the explicit first install have opted
             // into Browser resources. Future app-locked revisions maintain
             // themselves in the background; a never-installed app stays idle.
@@ -1929,6 +1930,7 @@ pub fn run() {
                             false
                         }
                     };
+                    let writers = sidecar::shutdown::session_writer_pids(&sidecar_state_for_exit);
                     if let Some(manager) = document_processing::global() {
                         if let Err(error) = manager.shutdown() {
                             ulog_error!(
@@ -1974,12 +1976,15 @@ pub fn run() {
                     // Clean up browser webviews
                     let bs = browser_state_for_exit.clone();
                     tauri::async_runtime::block_on(browser::close_all_browsers(&bs, _app_handle));
+                    if creation_gate_ok && sidecar_cleanup_ok {
+                        sidecar::shutdown::publish_session_snapshot_on_exit(writers);
+                    }
                     app_dirs::release_lock();
-                    ulog_info!(
-                        "[App] app_lifecycle event=cleanup_complete reason={} creation_gate_ok={} sidecars_ok={}",
-                        shutdown_reason,
-                        creation_gate_ok,
-                        sidecar_cleanup_ok
+                    logger::persist_lifecycle(
+                        logger::LogLevel::Info,
+                        format!(
+                            "[App] app_lifecycle event=cleanup_complete reason={shutdown_reason} creation_gate_ok={creation_gate_ok} sidecars_ok={sidecar_cleanup_ok}"
+                        ),
                     );
                 }
             }
@@ -2161,6 +2166,7 @@ mod nav_guard_tests {
             "signal_all_bots_shutdown(",
             "close_all_terminals(",
             "close_all_browsers(",
+            "publish_session_snapshot_on_exit(",
             "release_lock()",
         ] {
             assert!(
@@ -2174,11 +2180,22 @@ mod nav_guard_tests {
             .and_then(|(_, tail)| tail.split_once("// Handle Dock icon click on macOS"))
             .map(|(handler, _)| handler)
             .expect("app exit handler source");
-        assert!(exit_handler.contains("stop_all_sidecars("));
         assert!(exit_handler.contains("&sidecar_state_for_exit"));
-        assert!(exit_handler.contains("begin_app_exit_shutdown()"));
-        assert!(exit_handler.contains("process_cmd::settle_pending_tree_terminations()"));
-        assert!(exit_handler.contains("app_dirs::release_lock()"));
+        let mut remaining = exit_handler;
+        for step in [
+            "begin_app_exit_shutdown()",
+            "session_writer_pids(",
+            "stop_all_sidecars(",
+            "process_cmd::settle_pending_tree_terminations()",
+            "if creation_gate_ok && sidecar_cleanup_ok",
+            "publish_session_snapshot_on_exit(",
+            "app_dirs::release_lock()",
+        ] {
+            remaining = remaining
+                .split_once(step)
+                .unwrap_or_else(|| panic!("missing or out-of-order exit step: {step}"))
+                .1;
+        }
 
         let updater = include_str!("updater.rs");
         let restart_command = updater

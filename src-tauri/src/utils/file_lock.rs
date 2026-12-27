@@ -85,7 +85,7 @@ impl From<FileLockError> for String {
 /// exit code; an openable process object may already be terminated while a
 /// different handle keeps the object alive. Access failures remain unknown.
 #[cfg(unix)]
-fn is_pid_alive(pid: i32) -> Option<bool> {
+pub(crate) fn is_pid_alive(pid: i32) -> Option<bool> {
     use nix::sys::signal;
     use nix::unistd::Pid;
     match signal::kill(Pid::from_raw(pid), None) {
@@ -96,7 +96,7 @@ fn is_pid_alive(pid: i32) -> Option<bool> {
 }
 
 #[cfg(target_os = "windows")]
-fn is_pid_alive(pid: i32) -> Option<bool> {
+pub(crate) fn is_pid_alive(pid: i32) -> Option<bool> {
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, STILL_ACTIVE,
     };
@@ -129,7 +129,7 @@ fn is_pid_alive(pid: i32) -> Option<bool> {
 }
 
 #[cfg(not(any(unix, target_os = "windows")))]
-fn is_pid_alive(_pid: i32) -> Option<bool> {
+pub(crate) fn is_pid_alive(_pid: i32) -> Option<bool> {
     None
 }
 
@@ -455,9 +455,12 @@ fn lock_age_from_modified(modified: SystemTime) -> Duration {
 /// owner whose liveness cannot be disproved is retained conservatively.
 /// Returns `true` if we removed it (caller should retry mkdir immediately).
 fn try_break_stale_lock(lock_path: &Path, stale: Duration) -> bool {
-    let metadata = match fs::metadata(lock_path) {
-        Ok(m) => m,
-        Err(_) => return true, // gone — retry mkdir
+    let metadata = match fs::symlink_metadata(lock_path) {
+        Ok(m) if m.is_dir() => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        // Retrying immediately on every stat error bypasses the timeout,
+        // including on exit when a dangling symlink occupies the lock path.
+        _ => return false,
     };
 
     // Wall-clock rollback can leave a lock mtime in the future. Treat that as
@@ -686,6 +689,15 @@ mod tests {
         assert_eq!(parse_process_owner("other:42"), None);
         assert_eq!(parse_process_owner("\u{feff}node:42"), None);
         assert_eq!(parse_process_owner("\u{000b}node:42"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_lock_never_requests_an_immediate_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = dir.path().join("test.lock");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &lock).unwrap();
+        assert!(!try_break_stale_lock(&lock, Duration::ZERO));
     }
 
     #[test]

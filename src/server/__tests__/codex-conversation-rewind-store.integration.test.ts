@@ -84,6 +84,33 @@ function writeIntent(sessionId: string, intent: PendingConversationMutation): vo
 }
 
 describe('Codex conversation rewind SessionStore transaction', () => {
+  it('does not replay cached browser receipts when a V2 rewind publishes', async () => {
+    const { id } = await store.createSession(testHome, {
+      runtime: 'codex', runtimeSource: 'system-cli', runtimeSessionId: 'source-thread',
+    });
+    try {
+      const source = transcript();
+      await seedTranscript(id, source);
+      await store.publishSessionForHandoff(id);
+      await store.releaseSessionTranscriptForBinding(id);
+      await store.updateBrowserExecutionMarker(id, 'previous', true);
+      const active = await store.activateSessionTranscript(id);
+      expect(active?.metadata.pendingBrowserExecutions).toEqual(['previous']);
+      await store.updateBrowserExecutionMarker(id, 'previous', false);
+      await store.updateBrowserExecutionMarker(id, 'new', true);
+      const result = await store.commitCodexConversationRewind({
+        sessionId: id, sourceRuntimeSessionId: 'source-thread', replacementRuntimeSessionId: 'replacement-thread',
+        sourceMessages: source, targetMessages: source.slice(0, 2),
+      });
+      expect(result.success).toBe(true);
+      await store.publishSessionForHandoff(id);
+      expect(await store.updateBrowserExecutionMarker(id, 'previous', false)).toBe(false);
+      expect(await store.updateBrowserExecutionMarker(id, 'new', true)).toBe(false);
+    } finally {
+      await store.releaseSessionTranscriptForBinding(id);
+    }
+  });
+
   it('commits transcript truncation and native binding replacement together', async () => {
     const session = await createCodexSession();
     const source = transcript();

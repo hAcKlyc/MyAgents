@@ -10,6 +10,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod compatibility;
+pub(crate) use compatibility::needs_first_snapshot;
+use compatibility::publish;
+#[cfg(test)]
+mod compatibility_tests;
+
 pub(crate) const DIRECTORY: &str = "sessions.sqlite";
 const ARCHIVE: &str = "sessions.json.pre-sqlite";
 const LEGACY: &str = "sessions.json";
@@ -201,6 +207,42 @@ fn projection(raw: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&view)?)
 }
 
+const INVALID_ROW: &str =
+    "SELECT EXISTS (SELECT 1 FROM json_tree(?1) GROUP BY parent,key HAVING count(*)>1)
+              OR EXISTS (SELECT 1 FROM json_tree(?1) WHERE type='integer'
+                         AND atom NOT BETWEEN -9007199254740991 AND 9007199254740991)";
+
+fn validate_row(root: &Path, raw: &str, invalid: &mut rusqlite::Statement<'_>) -> Result<Value> {
+    check_numbers(raw)?;
+    let row = projection(raw)?;
+    let key = row["id"]
+        .as_str()
+        .filter(|s| crate::session_transcript::is_valid_session_id(s))
+        .ok_or("invalid session identity")?;
+    if row
+        .get("agentDir")
+        .and_then(Value::as_str)
+        .is_none_or(str::is_empty)
+    {
+        return Err("session workspace missing".into());
+    }
+    let v2 = match row.get("transcriptFormat") {
+        None => false,
+        Some(x) if x.as_f64() == Some(2.0) => true,
+        _ => return Err("unsupported session format".into()),
+    };
+    let conflict = root
+        .join(if v2 { "sessions" } else { "sessions-v2" })
+        .join(format!("{key}.jsonl"));
+    if conflict.try_exists()?
+        || (v2 && conflict.with_extension("json").try_exists()?)
+        || invalid.query_row([raw], |r| r.get::<_, bool>(0))?
+    {
+        return Err("conflicting session metadata".into());
+    }
+    Ok(row)
+}
+
 fn build(root: &Path, dir: &Path, input: Option<&[u8]>, report: &mut dyn FnMut(u64)) -> Result<()> {
     let bytes = input.unwrap_or(b"[]");
     durable(&dir.join("original.json"), bytes)?;
@@ -222,42 +264,13 @@ fn build(root: &Path, dir: &Path, input: Option<&[u8]>, report: &mut dyn FnMut(u
     )?;
     {
         let mut insert = tx.prepare("INSERT INTO sessions VALUES(?1,?2,1)")?;
-        let mut invalid = tx.prepare(
-            "SELECT EXISTS (SELECT 1 FROM json_tree(?1) GROUP BY parent,key HAVING count(*)>1)
-              OR EXISTS (SELECT 1 FROM json_tree(?1) WHERE type='integer'
-                         AND atom NOT BETWEEN -9007199254740991 AND 9007199254740991)",
-        )?;
+        let mut invalid = tx.prepare(INVALID_ROW)?;
         for (offset, raw) in rows.iter().enumerate() {
             if offset % 256 == 0 {
                 report(1 + offset as u64 * 89 / rows.len() as u64);
             }
-            check_numbers(raw.get())?;
-            let row = projection(raw.get())?;
-            let key = row["id"]
-                .as_str()
-                .filter(|s| crate::session_transcript::is_valid_session_id(s))
-                .ok_or("invalid session identity")?;
-            if row
-                .get("agentDir")
-                .and_then(Value::as_str)
-                .is_none_or(str::is_empty)
-            {
-                return Err("session workspace missing".into());
-            }
-            let v2 = match row.get("transcriptFormat") {
-                None => false,
-                Some(x) if x.as_u64() == Some(2) => true,
-                _ => return Err("unsupported session format".into()),
-            };
-            let conflict = root
-                .join(if v2 { "sessions" } else { "sessions-v2" })
-                .join(format!("{key}.jsonl"));
-            if conflict.try_exists()?
-                || (v2 && conflict.with_extension("json").try_exists()?)
-                || invalid.query_row([raw.get()], |r| r.get::<_, bool>(0))?
-            {
-                return Err("conflicting session metadata".into());
-            }
+            let row = validate_row(root, raw.get(), &mut invalid)?;
+            let key = row["id"].as_str().unwrap();
             insert.execute(params![key, raw.get()])?;
         }
     }
@@ -300,11 +313,10 @@ fn migrate(
     report: &mut dyn FnMut(u64),
 ) -> Result<()> {
     let active = root.join(DIRECTORY);
-    let archive = root.join(ARCHIVE);
+    if root.join(ARCHIVE).try_exists()? {
+        return compatibility::reconcile(root, quiet, report);
+    }
     if !active.try_exists()? {
-        if archive.try_exists()? {
-            return Err("active database missing".into());
-        }
         if !quiet()? {
             return Err("session writer active".into());
         }
@@ -323,46 +335,54 @@ fn migrate(
         crate::durable_fs::rename_directory_noreplace(candidate.path(), &active)?;
         crate::durable_fs::sync_directory(root)?;
     }
-    check(&verify_connection(root)?)?;
-    if !archive.try_exists()? {
-        if !quiet()? {
-            return Err("session writer active".into());
-        }
-        let original = fs::read(active.join("original.json"))?;
-        if let Some(current) = legacy_bytes(root)? {
-            if current != original {
-                return Err("legacy index changed during activation".into());
-            }
-            fs::rename(root.join(LEGACY), archive)?;
-        } else {
-            if original != b"[]" {
-                return Err("legacy index missing at activation".into());
-            }
-            durable(&archive, b"[]")?;
-        }
-        crate::durable_fs::sync_directory(root)?;
+    let mut db = verify_connection(root)?;
+    check(&db)?;
+    if !quiet()? {
+        return Err("session writer active".into());
     }
+    let original = fs::read(active.join("original.json"))?;
+    if !compatibility::activate_original(root, &mut db, &original)? {
+        // A previous host committed the directory but never published the
+        // marker. The user could have used the older release in between.
+        return compatibility::reconcile(root, quiet, report);
+    }
+    crate::ulog_info!("[session-index] action=startup result=activated");
     Ok(())
 }
 
-fn quiet(root: &Path) -> Result<bool> {
-    let lock = root.join("app.lock");
-    if lock.try_exists()? {
-        let pid = fs::read_to_string(lock)?.trim().parse::<u32>()?;
+fn quiet(
+    root: &Path,
+    first_probe: bool,
+    writers_active: impl FnOnce(bool) -> bool,
+) -> Result<bool> {
+    let pid = match fs::read(root.join("app.lock")) {
+        Ok(bytes) => std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|pid| *pid > 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    if let Some(pid) = pid {
         if pid != std::process::id() && crate::process_cleanup::is_myagents_pid(pid) {
             return Ok(false);
         }
     }
-    let marker = crate::sidecar::SIDECAR_MARKER;
-    let processes = crate::process_cleanup::find_matching_processes_with_roots(
-        &[crate::process_cleanup::ProcessPattern::new(
-            "sidecar", marker,
-        )],
-        &[],
-    );
-    Ok(!processes
-        .iter()
-        .any(|p| p.cmd.split_whitespace().any(|arg| arg == marker)))
+    // A truncated lock is not proof that a process died. Still check the
+    // actual writers, just as for a missing lock. Windows uses Job Objects.
+    #[cfg(unix)]
+    let recover = first_probe
+        && pid.is_some_and(|pid| {
+            pid == std::process::id()
+                || i32::try_from(pid)
+                    .is_ok_and(|pid| crate::utils::file_lock::is_pid_alive(pid) == Some(false))
+        });
+    #[cfg(not(unix))]
+    let recover = {
+        let _ = first_probe;
+        false
+    };
+    Ok(!writers_active(recover))
 }
 
 // Every legacy Node writer of sessions.lock and *.jsonl.lock was started
@@ -408,18 +428,26 @@ fn legacy_transcript_locks(root: &Path) -> Vec<PathBuf> {
 
 fn activate(
     root: &Path,
-    quiet: impl Fn() -> Result<bool>,
+    probe: impl Fn(bool) -> Result<bool>,
     report: &mut dyn FnMut(u64),
 ) -> Result<()> {
     fs::create_dir_all(root)?;
     let activated = root.join(ARCHIVE).try_exists()?;
     let locks = legacy_transcript_locks(root);
+    let legacy = root.join("sessions.lock");
     if activated {
         let db = open(root)?;
         if db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok" {
             return Err("session database damaged".into());
         }
-        if locks.is_empty() {
+        if locks.is_empty()
+            && !legacy.try_exists()?
+            && !root.join("app.lock").try_exists()?
+            && compatibility::unchanged(root, &db)?
+        {
+            crate::ulog_info!(
+                "[session-index] action=startup result=unchanged json_read=false imported=0"
+            );
             return Ok(());
         }
     }
@@ -430,10 +458,10 @@ fn activate(
     guard.busy_timeout(Duration::from_secs(5))?;
     let _reservation = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let start = Instant::now();
-    if activated && !matches!(quiet(), Ok(true)) {
-        return Ok(());
-    }
-    while !activated && !quiet()? {
+    let quiet = || probe(false);
+    let mut first = true;
+    while !probe(first)? {
+        first = false;
         report(0);
         if start.elapsed() >= Duration::from_secs(5) {
             return Err("session writer active".into());
@@ -443,10 +471,6 @@ fn activate(
     for path in locks {
         crate::utils::file_lock::retire_legacy_node_lock(&path, unrelated_to_sidecar);
     }
-    if activated {
-        return Ok(());
-    }
-    let legacy = root.join("sessions.lock");
     crate::utils::file_lock::retire_legacy_node_lock(&legacy, unrelated_to_sidecar);
     crate::utils::file_lock::with_file_lock_blocking(&legacy, Default::default(), || {
         Ok(migrate(root, quiet, report))
@@ -455,7 +479,7 @@ fn activate(
 
 #[cfg(test)]
 fn initialize(root: &Path, quiet: impl Fn() -> Result<bool>) -> Result<()> {
-    activate(root, quiet, &mut |_| {})
+    activate(root, |_| quiet(), &mut |_| {})
 }
 
 fn reason(error: &Error) -> &'static str {
@@ -488,7 +512,34 @@ fn reason(error: &Error) -> &'static str {
     }
 }
 
-pub(crate) fn startup(app: &tauri::App) -> Option<tauri::Window> {
+pub(crate) fn publish_compatibility_snapshot() -> std::result::Result<(), String> {
+    let root = crate::app_dirs::myagents_data_dir().ok_or("home unavailable")?;
+    publish(&root).map_err(|error| reason(&error).to_owned())
+}
+
+/// Only the setup work independent of session identity may overlap activation.
+/// The progress window and retry dialog must remain on the main thread.
+pub(crate) struct Startup {
+    progress: std::sync::mpsc::Receiver<u64>,
+    worker: std::thread::JoinHandle<Result<()>>,
+}
+
+pub(crate) fn begin_startup() -> Startup {
+    let (tx, progress) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let root = crate::app_dirs::myagents_data_dir().ok_or("home unavailable")?;
+        activate(
+            &root,
+            |first| quiet(&root, first, crate::process_cleanup::legacy_writers_active),
+            &mut |percent| {
+                let _ = tx.send(percent);
+            },
+        )
+    });
+    Startup { progress, worker }
+}
+
+pub(crate) fn startup(app: &tauri::App, mut pending: Startup) -> Option<tauri::Window> {
     use tauri::window::{ProgressBarState, ProgressBarStatus, WindowBuilder};
     let mut progress: Option<tauri::Window> = None;
     loop {
@@ -535,9 +586,19 @@ pub(crate) fn startup(app: &tauri::App) -> Option<tauri::Window> {
                 });
             }
         };
-        let result = crate::app_dirs::myagents_data_dir()
-            .ok_or_else(|| Error::from("home unavailable"))
-            .and_then(|root| activate(&root, || quiet(&root), &mut report));
+        let mut current = 0;
+        loop {
+            match pending.progress.recv_timeout(Duration::from_millis(750)) {
+                Ok(percent) => current = percent,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            report(current);
+        }
+        let result = pending
+            .worker
+            .join()
+            .unwrap_or_else(|_| Err("session startup interrupted".into()));
         if let Some(window) = &progress {
             let _ = window.set_progress_bar(ProgressBarState {
                 status: Some(ProgressBarStatus::None),
@@ -548,6 +609,7 @@ pub(crate) fn startup(app: &tauri::App) -> Option<tauri::Window> {
         let Err(error) = result else { return progress };
         let locale = crate::i18n::current_locale();
         let reason = reason(&error);
+        crate::ulog_warn!("[session-index] action=startup result=failed reason={reason}");
         let retry = crate::i18n::t("sessions.retry", locale);
         let response = rfd::MessageDialog::new()
             .set_title("MyAgents")
@@ -562,6 +624,7 @@ pub(crate) fn startup(app: &tauri::App) -> Option<tauri::Window> {
         {
             std::process::exit(1);
         }
+        pending = begin_startup();
     }
 }
 
@@ -865,6 +928,46 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_host_lock_does_not_prevent_upgrade_or_authorize_cleanup() {
+        for invalid in ["", "truncated", "0"] {
+            let dir = legacy();
+            let root = dir.path();
+            fs::write(root.join("app.lock"), invalid).unwrap();
+            assert!(!quiet(root, true, |recover| {
+                assert!(!recover);
+                true
+            })
+            .unwrap());
+            initialize(root, || quiet(root, false, |_| false)).unwrap();
+            assert!(root.join(ARCHIVE).exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_upgrade_waits_for_orphan_exit_and_rechecks_before_publication() {
+        let dir = legacy();
+        let root = dir.path();
+        fs::write(root.join("app.lock"), std::process::id().to_string()).unwrap();
+        let scans = std::cell::Cell::new(0);
+        activate(
+            root,
+            |first| {
+                quiet(root, first, |recover| {
+                    let count = scans.get();
+                    assert_eq!(recover, count == 0);
+                    scans.set(count + 1);
+                    count == 0
+                })
+            },
+            &mut |_| {},
+        )
+        .unwrap();
+        assert!(scans.get() >= 3);
+        assert!(root.join(ARCHIVE).exists());
+    }
+
+    #[test]
     fn legacy_process_check_requires_positive_evidence() {
         assert!(!known_non_sidecar(None, "some command"));
         assert!(!known_non_sidecar(Some("node.exe"), ""));
@@ -909,9 +1012,17 @@ mod tests {
         let lock = root.join("session-locks/old.jsonl.lock");
         fs::create_dir_all(&lock).unwrap();
         fs::write(lock.join("owner"), format!("node:{}", std::process::id())).unwrap();
-        initialize(root, || Ok(false)).unwrap();
-        assert!(lock.exists());
-        initialize(root, || Ok(true)).unwrap();
+        activate(
+            root,
+            |first| {
+                if first {
+                    assert!(lock.exists());
+                }
+                Ok(!first)
+            },
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(!lock.exists());
         assert_eq!(list(root, None, None).unwrap().len(), 2);
     }
@@ -1054,7 +1165,7 @@ mod tests {
             fs::read(root.join(DIRECTORY).join("identity")).unwrap(),
             identity
         );
-        assert!(!root.join(LEGACY).exists());
+        assert_eq!(fs::read(root.join(LEGACY)).unwrap(), ORIGINAL.as_bytes());
         assert_eq!(list(root, None, None).unwrap().len(), 2);
     }
 
@@ -1109,8 +1220,11 @@ mod tests {
             .starts_with("myagents-index-check."));
         let root = base.join("ui/.myagents");
         assert_eq!(root.canonicalize().unwrap(), root);
-        assert!(root.join(LEGACY).is_file());
         assert!(!root.join("app.lock").exists());
-        initialize(&root, || Ok(true)).unwrap();
+        if std::env::var("MYAGENTS_UPGRADE_ACTION").as_deref() == Ok("publish") {
+            publish(&root).unwrap();
+        } else {
+            initialize(&root, || Ok(true)).unwrap();
+        }
     }
 }
