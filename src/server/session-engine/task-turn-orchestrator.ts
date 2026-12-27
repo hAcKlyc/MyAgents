@@ -218,7 +218,13 @@ async function initializeTaskSession(
 }
 
 export function createTaskTurnOrchestrator() {
+  // withScheduledTurnDispatchLock admits one request at a time. Stop may own
+  // Rust Task control while the admission callback is waiting on that lock.
+  let current: { taskId: string; queueId: string; admitted: boolean } | undefined;
   return {
+    admissionFor(taskId: string, queueId: string): Readonly<{ admitted: boolean }> | undefined {
+      return current?.taskId === taskId && current.queueId === queueId ? current : undefined;
+    },
     async runScheduledTurn(
       engine: SessionEngine,
       payload: TaskExecutePayload,
@@ -335,7 +341,8 @@ export function createTaskTurnOrchestrator() {
 
           setCronTaskContext(payload.taskId, payload.aiCanExit ?? false, effectiveSessionId);
           let admissionAttempted = false;
-          let admitted = false;
+          const turn = { taskId: payload.taskId, queueId: payload.queueId, admitted: false };
+          current = turn;
           try {
             const wrappedPrompt = buildCronTaskReminder({
               prompt: payload.prompt,
@@ -374,7 +381,7 @@ export function createTaskTurnOrchestrator() {
               beforeDispatch: prepared.beforeDispatch ?? dispatchGuard,
               requiredSystemSkill: prepared.requiredSystemSkill,
               onDispatched: async (acceptedQueueId, acceptedSessionId) => {
-                admitted = acceptedQueueId === payload.queueId && acceptedSessionId === effectiveSessionId;
+                turn.admitted = acceptedQueueId === payload.queueId && acceptedSessionId === effectiveSessionId;
                 const receipt = await managementApi('/api/task/turn/admitted', 'POST', {
                   taskId: payload.taskId,
                   queueId: acceptedQueueId,
@@ -388,10 +395,10 @@ export function createTaskTurnOrchestrator() {
             if (!turnResult.success) {
               return {
                 success: false,
-                turnDispatched: admitted || (!turnResult.terminationUnconfirmed && turnResult.enqueued === true),
+                turnDispatched: turn.admitted || (!turnResult.terminationUnconfirmed && turnResult.enqueued === true),
                 error: turnResult.error ?? 'Execution failed',
                 ...(turnResult.code ? { code: turnResult.code } : {}),
-                ...(!admitted && turnResult.enqueued === false && !turnResult.terminationUnconfirmed && turnResult.startupFailure
+                ...(!turn.admitted && turnResult.enqueued === false && !turnResult.terminationUnconfirmed && turnResult.startupFailure
                   ? { startupFailure: turnResult.startupFailure } : {}),
                 ...(turnResult.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
                 status: turnResult.status ?? 503,
@@ -410,12 +417,13 @@ export function createTaskTurnOrchestrator() {
           } catch (error) {
             return {
               success: false,
-              turnDispatched: admitted,
+              turnDispatched: turn.admitted,
               ...(admissionAttempted ? { terminationUnconfirmed: true } : {}),
               error: error instanceof Error ? error.message : 'Unknown error',
               status: 500,
             };
           } finally {
+            current = undefined;
             clearCronTaskContext(effectiveSessionId);
             await prepared.release?.();
           }

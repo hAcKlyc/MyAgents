@@ -206,6 +206,8 @@ describe('Task CLI intent and host plan', () => {
         eligibleAt: new Date(6000).toISOString(),
       },
     });
+    expect(taskPlanSummary({ ...row, status: 'running', nextExecutionAt: 6000, nextExecutionKind: 'ai' }))
+      .toMatchObject({ next: { kind: 'ai', eligibleAt: new Date(6000).toISOString() } });
     expect(taskPlanSummary({ ...row, status: 'running', executionState: 'running' }).budget).toMatchObject({
       used: 1,
       inFlight: 1,

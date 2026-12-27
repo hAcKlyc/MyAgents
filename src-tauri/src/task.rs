@@ -161,6 +161,9 @@ pub struct TaskLastExecution {
     pub at: i64,
     pub trigger: TaskExecutionTrigger,
     pub success: bool,
+    /// An admitted turn was interrupted without a terminal result or measured duration.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupted: bool,
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -177,6 +180,7 @@ pub(crate) struct TaskExecutionSettlement {
     /// None when a separate status transition already owns the notification.
     pub result: Option<String>,
     pub success: bool,
+    pub interrupted: bool,
     pub duration_ms: u64,
     pub session_id: Option<String>,
     pub error: Option<String>,
@@ -565,6 +569,8 @@ pub struct TaskExternalSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Task {
+    #[serde(skip)]
+    pub(crate) trigger_timing: Option<crate::task_scheduler::TriggerTiming>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<automation::Automation>,
     /// Frozen by the creation owner. A notification target cannot widen it.
@@ -1184,20 +1190,11 @@ pub fn build_task_docs(task_id: &str) -> Result<TaskDocs, String> {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskWithDocs {
-    pub notification_destination: serde_json::Value,
     #[serde(flatten)]
-    pub task: Task,
+    pub projection: TaskProjection,
     pub docs: TaskDocs,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_state: Option<crate::task_scheduler::TaskExecutionState>,
-    pub admission: Option<&'static str>,
-    pub target_at: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub execution_error: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_state: Option<crate::task_trigger::TaskTriggerRuntimeState>,
-    /// Computed by the scheduler authority; never persisted on the Task row.
-    pub next_execution_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1214,27 +1211,13 @@ pub struct TaskProjection {
     pub execution_error: Option<String>,
     /// Computed by the scheduler authority; never persisted on the Task row.
     pub next_execution_at: Option<i64>,
-}
-
-pub(crate) fn projected_times(
-    task: &Task,
-    busy: bool,
-    backoff: Option<i64>,
-) -> (Option<i64>, Option<i64>) {
-    let planned = crate::task_scheduler::next_execution_at(task)
-        .ok()
-        .flatten()
-        .map(|t| t.timestamp_millis());
-    let target = task.dispatch_at.or(planned);
-    let eligible = planned
-        .map(|at| backoff.unwrap_or(at).max(at))
-        .filter(|at| !busy && task.limit_reason(*at).is_none());
-    (target, eligible)
+    pub next_execution_kind: Option<&'static str>,
 }
 
 impl TaskProjection {
     fn new(task: Task, execution: Option<crate::task_scheduler::TaskExecutionProjection>) -> Self {
-        let (target_at, next_execution_at) = projected_times(&task, execution.is_some(), None);
+        let (target_at, next_execution_at, kind) =
+            crate::task_scheduler::projected_times(&task, execution.is_some());
         Self {
             target_at,
             admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
@@ -1243,6 +1226,7 @@ impl TaskProjection {
             execution_state: execution.as_ref().map(|value| value.state),
             execution_error: execution.and_then(|value| value.error),
             next_execution_at,
+            next_execution_kind: next_execution_at.map(|_| kind),
         }
     }
 }
@@ -1251,28 +1235,7 @@ pub(crate) async fn project_task(task: Task) -> TaskProjection {
     let execution = crate::task_scheduler::get_task_scheduler()
         .execution_projection(&task.id)
         .await;
-    project_with_backoff(task, execution).await
-}
-
-async fn project_with_backoff(
-    task: Task,
-    execution: Option<crate::task_scheduler::TaskExecutionProjection>,
-) -> TaskProjection {
-    let mut row = TaskProjection::new(task, execution);
-    if row.task.effective_trigger().is_command() && row.next_execution_at.is_some() {
-        if let Some(store) = get_task_store() {
-            match store.read_trigger_state(&row.task.id).await {
-                Ok(state) => {
-                    row.next_execution_at = projected_times(&row.task, false, state.backoff_until).1
-                }
-                Err(e) => {
-                    row.next_execution_at = None;
-                    row.execution_error = Some(e);
-                }
-            }
-        }
-    }
-    row
+    TaskProjection::new(task, execution)
 }
 
 /// Lightweight list projection. Trigger runtime diagnostics intentionally stay
@@ -1285,7 +1248,7 @@ pub(crate) async fn project_task_list(tasks: Vec<Task>) -> Vec<TaskProjection> {
     let mut result = Vec::with_capacity(tasks.len());
     for task in tasks {
         let execution = executions.get(&task.id).cloned();
-        result.push(project_with_backoff(task, execution).await);
+        result.push(TaskProjection::new(task, execution));
     }
     result
 }
@@ -1999,6 +1962,35 @@ impl TaskStore {
         }
     }
 
+    /// Hydrate the same lightweight projection on startup and after each
+    /// durable trigger write. Detail reads never write back stale state.
+    pub(crate) async fn restore_trigger_state(
+        &self,
+        id: &str,
+    ) -> Result<crate::task_trigger::TaskTriggerRuntimeState, String> {
+        let mut inner = self.inner.write().await;
+        let state = self.read_trigger_state(id).await?;
+        if let Some(task) = inner.get_mut(id) {
+            task.trigger_timing = crate::task_scheduler::TriggerTiming::from_state(&state);
+        }
+        Ok(state)
+    }
+
+    pub(crate) async fn write_trigger_state(
+        &self,
+        id: &str,
+        state: &crate::task_trigger::TaskTriggerRuntimeState,
+    ) -> Result<(), String> {
+        let json = serde_json::to_string_pretty(state)
+            .map_err(|error| format!("serialize trigger state: {error}"))?;
+        let mut inner = self.inner.write().await;
+        write_atomic_text(&self.trigger_state_path(id)?, &json)?;
+        if let Some(task) = inner.get_mut(id) {
+            task.trigger_timing = crate::task_scheduler::TriggerTiming::from_state(state);
+        }
+        Ok(())
+    }
+
     pub(crate) fn trigger_state_path(&self, task_id: &str) -> Result<PathBuf, String> {
         validate_safe_id(task_id, "taskId")?;
         let resolved = self
@@ -2388,15 +2380,14 @@ impl TaskStore {
         Ok(updated)
     }
 
-    pub async fn claim_pending_comments(
+    fn claim_comments_locked(
         &self,
-        task_id: &str,
+        id: &str,
         session_id: &str,
-    ) -> Result<Vec<TaskComment>, String> {
-        let guard = self.inner.write().await;
-        ordinary_task_for_comment(&guard, task_id)?;
-        let path = self.comments_path(task_id)?;
-        let mut comments = self.load_task_comments(task_id, &path)?;
+    ) -> Result<(Vec<TaskComment>, Vec<TaskComment>), String> {
+        let path = self.comments_path(id)?;
+        let original_comments = self.load_task_comments(id, &path)?;
+        let mut comments = original_comments.clone();
         let mut claimed = Vec::new();
         for comment in &mut comments {
             let Some(admission) = comment.admission.as_mut() else {
@@ -2414,9 +2405,28 @@ impl TaskStore {
             admission.error = None;
             claimed.push(comment.clone());
         }
+        #[cfg(test)]
+        if !claimed.is_empty()
+            && self
+                .fail_next_acceptance_comment_persist
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("injected acceptance comment persist failure".to_string());
+        }
         if !claimed.is_empty() {
             Self::persist_comments_file(&path, &comments)?;
         }
+        Ok((original_comments, claimed))
+    }
+
+    pub async fn claim_pending_comments(
+        &self,
+        task_id: &str,
+        session_id: &str,
+    ) -> Result<Vec<TaskComment>, String> {
+        let guard = self.inner.write().await;
+        ordinary_task_for_comment(&guard, task_id)?;
+        let (_, claimed) = self.claim_comments_locked(task_id, session_id)?;
         drop(guard);
         if !claimed.is_empty() {
             emit_task_event(
@@ -2872,6 +2882,7 @@ impl TaskStore {
             start_at: input.start_at,
             recurring_window: input.recurring_window,
             dispatch_at: input.dispatch_at,
+            trigger_timing: None,
             trigger: input.trigger,
             model: input.model,
             provider_id: input.provider_id,
@@ -3107,6 +3118,7 @@ impl TaskStore {
             start_at: input.start_at,
             recurring_window: input.recurring_window,
             dispatch_at: input.dispatch_at,
+            trigger_timing: None,
             trigger: input.trigger,
             model: input.model,
             provider_id: input.provider_id,
@@ -3290,6 +3302,7 @@ impl TaskStore {
             start_at: None,
             recurring_window: None,
             dispatch_at: None,
+            trigger_timing: None,
             trigger: None,
             model: None,
             provider_id: None,
@@ -4116,6 +4129,9 @@ impl TaskStore {
             existing.effective_trigger().is_command() && !updated.effective_trigger().is_command();
         let enters_command_mode =
             !existing.effective_trigger().is_command() && updated.effective_trigger().is_command();
+        if enters_command_mode || leaves_command_mode {
+            updated.trigger_timing = None;
+        }
         if enters_command_mode {
             // A non-command row is itself the durable proof that any existing
             // Trigger state is stale. Delete it before enabling command mode;
@@ -4435,42 +4451,11 @@ impl TaskStore {
             })
             .await?;
 
-        let path = self.comments_path(id)?;
-        let managed = inner.get(id).is_some_and(is_managed_task);
-        let original_comments = if managed {
-            Vec::new()
+        let claim = if inner.get(id).is_some_and(is_managed_task) {
+            Ok((Vec::new(), Vec::new()))
         } else {
-            self.load_task_comments(id, &path)?
+            self.claim_comments_locked(id, session_id)
         };
-        let mut comments = original_comments.clone();
-        let mut claimed = Vec::new();
-        for comment in &mut comments {
-            let Some(admission) = comment.admission.as_mut() else {
-                continue;
-            };
-            if admission.state != TaskCommentAdmissionState::PendingSession
-                || comment.conversation_session_id.is_some()
-            {
-                continue;
-            }
-            comment.conversation_session_id = Some(session_id.to_string());
-            admission.state = TaskCommentAdmissionState::Sending;
-            admission.target_session_id = Some(session_id.to_string());
-            admission.attempt_id = Some(Uuid::new_v4().to_string());
-            admission.error = None;
-            claimed.push(comment.clone());
-        }
-        #[cfg(test)]
-        if !claimed.is_empty()
-            && self
-                .fail_next_acceptance_comment_persist
-                .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            return Err("injected acceptance comment persist failure".to_string());
-        }
-        if !claimed.is_empty() {
-            Self::persist_comments_file(&path, &comments)?;
-        }
         // Publish the relation only after the pending-comment claim is
         // durable. Otherwise a comments write failure exposes a Session that
         // later comments can target while the older backlog is still pending.
@@ -4479,7 +4464,9 @@ impl TaskStore {
             .ok_or_else(|| String::from(TaskOpError::not_found(id)))?
             .clone();
         let mut updated = existing;
-        let changed = !updated.session_ids.iter().any(|value| value == session_id);
+        // Admission has already happened even if a comment file is unreadable.
+        // Persist its debit independently of publishing the session relation.
+        let changed = claim.is_ok() && !updated.session_ids.iter().any(|value| value == session_id);
         if changed {
             updated.session_ids.push(session_id.to_string());
         }
@@ -4490,9 +4477,14 @@ impl TaskStore {
             let mut next = inner.clone();
             next.insert(updated.id.clone(), updated.clone());
             if let Err(error) = Self::persist_locked(&self.jsonl_path, &next) {
-                if !claimed.is_empty() {
-                    if let Err(rollback_error) =
-                        Self::persist_comments_file(&path, &original_comments)
+                if let Some((original_comments, _)) = claim
+                    .as_ref()
+                    .ok()
+                    .filter(|(_, claimed)| !claimed.is_empty())
+                {
+                    if let Err(rollback_error) = self
+                        .comments_path(id)
+                        .and_then(|path| Self::persist_comments_file(&path, original_comments))
                     {
                         ulog_warn!(
                             "[task-comment] acceptance rollback failed task={} persist_error={} rollback_error={}",
@@ -4509,6 +4501,7 @@ impl TaskStore {
         drop(inner);
         drop(session_lifecycle);
 
+        let (_, claimed) = claim?;
         if changed {
             Self::emit_session_appended(&updated, session_id);
         }
@@ -4659,6 +4652,7 @@ impl TaskStore {
             at: executed_at,
             trigger,
             success: settlement.success,
+            interrupted: settlement.interrupted,
             duration_ms: settlement.duration_ms,
             session_id: settlement.session_id,
             error: settlement.error,
@@ -5528,31 +5522,25 @@ pub async fn cmd_task_get(
         Err(error) if error == String::from(TaskOpError::not_found(&id)) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let docs = build_task_docs(&task.id)?;
-    let execution = crate::task_scheduler::get_task_scheduler()
-        .execution_projection(&task.id)
-        .await;
-    let trigger_state = if task.effective_trigger().is_command() {
-        Some(state.read_trigger_state(&task.id).await?)
-    } else {
-        None
-    };
-    let (target_at, next_execution_at) = projected_times(
-        &task,
-        execution.is_some(),
-        trigger_state.as_ref().and_then(|s| s.backoff_until),
-    );
-    Ok(Some(TaskWithDocs {
-        target_at,
-        admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
-        notification_destination: crate::im::task_notification::describe_task_policy(&task),
-        task,
-        docs,
-        execution_state: execution.as_ref().map(|value| value.state),
-        execution_error: execution.and_then(|value| value.error),
-        trigger_state,
-        next_execution_at,
-    }))
+    state.task_with_docs(task).await.map(Some)
+}
+
+impl TaskStore {
+    pub(crate) async fn task_with_docs(&self, mut task: Task) -> Result<TaskWithDocs, String> {
+        let docs = build_task_docs(&task.id)?;
+        let trigger_state = if task.effective_trigger().is_command() {
+            let state = self.read_trigger_state(&task.id).await?;
+            task.trigger_timing = crate::task_scheduler::TriggerTiming::from_state(&state);
+            Some(state)
+        } else {
+            None
+        };
+        Ok(TaskWithDocs {
+            projection: project_task(task).await,
+            docs,
+            trigger_state,
+        })
+    }
 }
 
 #[tauri::command]
@@ -6219,10 +6207,13 @@ pub async fn cmd_task_get_run_stats(
         last_duration_ms: None,
         scheduler_status: Some(task.status.as_str().to_string()),
         session_count: task.session_ids.len(),
-        next_execution_at: crate::task_scheduler::next_execution_at(&task)
-            .ok()
-            .flatten()
-            .map(|value| value.timestamp_millis()),
+        next_execution_at: crate::task_scheduler::projected_times(
+            &task,
+            crate::task_scheduler::get_task_scheduler()
+                .is_executing(&id)
+                .await,
+        )
+        .1,
     };
 
     if let Some(last) = task.last_execution.as_ref() {
@@ -6878,6 +6869,7 @@ mod tests {
             admitted: true,
             result: Some(String::new()),
             success: true,
+            interrupted: false,
             duration_ms: 12,
             session_id: Some("test-session".to_string()),
             error: None,
@@ -7574,6 +7566,7 @@ mod tests {
                         admitted: true,
                         result: Some(String::new()),
                         success: false,
+                        interrupted: false,
                         duration_ms: attempt,
                         session_id: Some(format!("failed-{attempt}")),
                         error: Some("temporary failure".to_string()),
@@ -7588,6 +7581,9 @@ mod tests {
         assert_eq!(current.execution_count, 4);
         assert_eq!(current.last_execution.as_ref().unwrap().duration_ms, 4);
         assert!(!current.last_execution.as_ref().unwrap().success);
+        let legacy = serde_json::to_value(&current.last_execution).unwrap();
+        assert!(legacy.get("interrupted").is_none());
+        assert!(!serde_json::from_value::<TaskLastExecution>(legacy).unwrap().interrupted);
 
         let recovered = store
             .settle_execution_if_status(
@@ -10052,7 +10048,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.contains("injected acceptance comment persist failure"));
-        assert!(store.get(&task.id).await.unwrap().session_ids.is_empty());
+        let admitted = store.get(&task.id).await.unwrap();
+        assert!(admitted.session_ids.is_empty());
+        assert_eq!(
+            admitted.automation.unwrap().admitted_trigger,
+            Some(TaskExecutionTrigger::Scheduled)
+        );
         let page = store.list_comments(&task.id, None, 50).await.unwrap();
         let unchanged = page
             .items

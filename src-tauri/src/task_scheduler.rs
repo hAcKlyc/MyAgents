@@ -132,6 +132,21 @@ pub enum TaskExecutionState {
 }
 
 impl ActiveTaskExecution {
+    fn trigger(&self) -> TaskExecutionTrigger {
+        if self.scheduled {
+            TaskExecutionTrigger::Scheduled
+        } else {
+            TaskExecutionTrigger::Manual
+        }
+    }
+
+    fn stop_admission(&mut self, dispatched: bool) -> Option<(u32, TaskExecutionTrigger)> {
+        self.admitted |= dispatched;
+        self.usage_at_admission
+            .filter(|_| self.admitted)
+            .map(|used| (used, self.trigger()))
+    }
+
     fn admission(&self) -> Option<&'static str> {
         if self.state == TaskExecutionState::Checking {
             None
@@ -229,6 +244,66 @@ enum StartupPendingRecoveryPlan {
     None,
 }
 
+/// Only the facts needed to project the next wake. The checkpoint and
+/// activation payload stay in trigger-state.json, never on list rows.
+#[derive(Debug, Clone)]
+pub(crate) enum TriggerTiming {
+    Backoff(i64),
+    Pending {
+        id: String,
+        detected_at: i64,
+        trigger: TaskExecutionTrigger,
+    },
+}
+
+impl TriggerTiming {
+    pub(crate) fn from_state(state: &crate::task_trigger::TaskTriggerRuntimeState) -> Option<Self> {
+        if let Some(pending) = &state.pending_activation {
+            return Some(Self::Pending {
+                id: pending.event.id.clone(),
+                detected_at: pending.detected_at,
+                trigger: pending_execution_trigger(pending).ok()?,
+            });
+        }
+        state.backoff_until.map(Self::Backoff)
+    }
+}
+
+pub(crate) fn projected_times(task: &Task, busy: bool) -> (Option<i64>, Option<i64>, &'static str) {
+    let planned = next_execution_at(task)
+        .ok()
+        .flatten()
+        .map(|t| t.timestamp_millis());
+    let command = task.effective_trigger().is_command();
+    let (target, next, kind) = match &task.trigger_timing {
+        Some(TriggerTiming::Pending {
+            id,
+            detected_at,
+            trigger,
+        }) if command
+            && task.status == TaskStatus::Running
+            && !task.deleted
+            && task.last_activation_event_id.as_ref() != Some(id) =>
+        {
+            let now = Utc::now();
+            let retry = pending_retry_at(task, *detected_at, *trigger, now).unwrap_or(now);
+            (Some(*detected_at), Some(retry.timestamp_millis()), "ai")
+        }
+        Some(TriggerTiming::Backoff(until)) if command => (
+            task.dispatch_at.or(planned),
+            planned.map(|at| at.max(*until)),
+            "check",
+        ),
+        _ => (
+            task.dispatch_at.or(planned),
+            planned,
+            if command { "check" } else { "ai" },
+        ),
+    };
+    let eligible = next.filter(|at| !busy && task.limit_reason(*at).is_none());
+    (target, eligible, kind)
+}
+
 fn pending_execution_trigger(
     pending: &PendingTaskActivation,
 ) -> Result<TaskExecutionTrigger, String> {
@@ -246,12 +321,12 @@ fn pending_execution_trigger(
 // Anchor the delay to the persisted failure so wakeups/restarts cannot reset it.
 fn pending_retry_at(
     task: &Task,
-    pending: &PendingTaskActivation,
+    detected_at: i64,
     trigger: TaskExecutionTrigger,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     let last = task.last_execution.as_ref()?;
-    if last.success || last.trigger != trigger || last.at < pending.detected_at {
+    if last.success || last.trigger != trigger || last.at < detected_at {
         return None;
     }
     let failed_at = DateTime::from_timestamp_millis(last.at)?;
@@ -361,7 +436,7 @@ impl TaskSchedulerController {
             {
                 // A crash after acceptance must never replay a once-only action.
                 let _control = acquire_task_control(&task.id).await;
-                if let Err(error) = settle_interrupted_turn(store, &task, None).await {
+                if let Err(error) = settle_interrupted_turn(store, &task, None, None).await {
                     ulog_error!(
                         "[task-scheduler] admission recovery failed task={}: {}",
                         task.id,
@@ -377,7 +452,7 @@ impl TaskSchedulerController {
             // startup cannot re-admit the same event.
             let mut pending_activation = None;
             if task.effective_trigger().is_command() {
-                match store.read_trigger_state(&task.id).await {
+                match store.restore_trigger_state(&task.id).await {
                     Ok(state) => {
                         if let Some(pending) = state.pending_activation.as_ref() {
                             if task.last_activation_event_id.as_deref()
@@ -683,6 +758,7 @@ impl TaskSchedulerController {
             Some(detector) => detector.wait_finished().await,
             None => true,
         };
+        let mut admission = None;
         let stop_result = if !detector_stopped {
             Err("Detector process tree did not confirm termination within 8 seconds".to_string())
         } else {
@@ -695,6 +771,15 @@ impl TaskSchedulerController {
                         queue_id,
                     )
                     .await;
+                    let stopped = match stopped {
+                        Ok(receipt) => {
+                            admission = self.executions.write().await.get_mut(task_id)
+                                .filter(|turn| turn.queue_id == *queue_id)
+                                .and_then(|turn| turn.stop_admission(receipt.admitted));
+                            receipt.result
+                        }
+                        Err(error) => Err(error),
+                    };
                     if stopped.is_ok() {
                         crate::task_execution::release_task_sessions(
                             handle,
@@ -726,7 +811,7 @@ impl TaskSchedulerController {
             crate::task::get_task_store(),
         ) {
             (Ok(()), Some((_, session, _)), Some(task), Some(store)) => {
-                settle_interrupted_turn(store, task, session.clone()).await
+                settle_interrupted_turn(store, task, session.clone(), admission).await
             }
             (result, _, _, _) => result,
         };
@@ -1346,36 +1431,23 @@ impl TaskSchedulerController {
         session_id: &str,
     ) -> Result<bool, String> {
         let _control = acquire_task_control(task_id).await;
-        let exact = self
-            .executions
-            .read()
-            .await
-            .get(task_id)
-            .is_some_and(|execution| {
-                execution.queue_id == queue_id
-                    && !execution.canceled
-                    && execution.session_id.as_deref() == Some(session_id)
-            });
-        if !exact {
-            return Ok(false);
-        }
-        let store = crate::task::get_task_store()
-            .ok_or_else(|| "task store not initialized".to_string())?;
         let trigger = {
             let mut executions = self.executions.write().await;
-            let Some(turn) = executions
-                .get_mut(task_id)
-                .filter(|t| t.queue_id == queue_id)
-            else {
+            let Some(turn) = executions.get_mut(task_id).filter(|turn| {
+                turn.queue_id == queue_id && turn.session_id.as_deref() == Some(session_id)
+            }) else {
                 return Ok(false);
             };
+            // A failed stop retains the exact turn. Remember a late receipt
+            // for its next stop without publishing a canceled Session.
             turn.admitted = true;
-            if turn.scheduled {
-                TaskExecutionTrigger::Scheduled
-            } else {
-                TaskExecutionTrigger::Manual
+            if turn.canceled {
+                return Ok(false);
             }
+            turn.trigger()
         };
+        let store = crate::task::get_task_store()
+            .ok_or_else(|| "task store not initialized".to_string())?;
         // The exact Runtime admission confirms in-memory SessionStore birth.
         // Release before TaskStore/Inbox acquire this same lifecycle. Active
         // execution ownership continues to protect the Session from deletion.
@@ -2129,9 +2201,11 @@ async fn run_scheduler_loop(
         if task.deleted || task.status != TaskStatus::Running {
             return;
         }
+        let mut backoff = None;
         if task.effective_trigger().is_command() {
             match store.read_trigger_state(&task.id).await {
                 Ok(state) => {
+                    backoff = state.backoff_until;
                     if let Some(pending) = state.pending_activation {
                         match dispatch_pending_activation(
                             &task,
@@ -2248,15 +2322,8 @@ async fn run_scheduler_loop(
                 return;
             }
         };
-        if task.effective_trigger().is_command() {
-            if let Ok(state) = store.read_trigger_state(&task.id).await {
-                if let Some(backoff_until) = state
-                    .backoff_until
-                    .and_then(|value| Utc.timestamp_millis_opt(value).single())
-                {
-                    target = target.max(backoff_until);
-                }
-            }
+        if let Some(until) = backoff.and_then(DateTime::from_timestamp_millis) {
+            target = target.max(until);
         }
         // A deadline may fall before the next cron tick or detector retry.
         let wake_at = schedule_wakeup_at(&task, target);
@@ -2906,7 +2973,7 @@ async fn dispatch_pending_activation(
     }
     if let Some(wakeup) = schedule_wakeup {
         if let Some(retry_at) =
-            pending_retry_at(&current_task, &current_pending, execution_trigger, now)
+            pending_retry_at(&current_task, current_pending.detected_at, execution_trigger, now)
         {
             drop(control);
             let target = schedule_wakeup_at(&current_task, retry_at);
@@ -3348,6 +3415,7 @@ async fn run_one_claimed(
                     Some(outcome.as_ref().and_then(|o| o.output_text.clone()).unwrap_or_default())
                 },
                 success: record.ok,
+                interrupted: false,
                 duration_ms: record.duration_ms,
                 session_id: outcome.as_ref().and_then(|value| value.session_id.clone()),
                 error: record.error.clone(),
@@ -3424,26 +3492,6 @@ async fn run_one_claimed(
         );
     }
 
-    emit_cron_ui_event(
-        app_handle,
-        "cron:execution-complete",
-        serde_json::json!({
-            "taskId": task_id,
-            "success": record.ok,
-            "executionCount": updated.execution_count,
-        }),
-    )
-    .await;
-    if let Some(error) = record.error.as_deref() {
-        emit_cron_ui_event(
-            app_handle,
-            "cron:execution-error",
-            serde_json::json!({ "taskId": task_id, "error": error }),
-        )
-        .await;
-    }
-
-
     // Task settlement is now authoritative. Session/Browser retirement is a
     // post-commit lifecycle effect and cannot rewrite the outcome above.
     if let Ok(handle) = handle.as_ref() {
@@ -3461,6 +3509,31 @@ async fn run_one_claimed(
             termination_unconfirmed,
             outcome.as_ref().is_some_and(|value| value.turn_dispatched),
             session_was_continuation,
+        )
+        .await;
+    }
+
+    // The chat completion handler immediately reloads the countdown. Retire
+    // the confirmed queue under Task control before notifying it. The guard
+    // still handles early exits and publishes the execution-state change.
+    if !termination_unconfirmed {
+        release_execution(executions, task_id, queue_id).await;
+    }
+    emit_cron_ui_event(
+        app_handle,
+        "cron:execution-complete",
+        serde_json::json!({
+            "taskId": task_id,
+            "success": record.ok,
+            "executionCount": updated.execution_count,
+        }),
+    )
+    .await;
+    if let Some(error) = record.error.as_deref() {
+        emit_cron_ui_event(
+            app_handle,
+            "cron:execution-error",
+            serde_json::json!({ "taskId": task_id, "error": error }),
         )
         .await;
     }
@@ -3573,8 +3646,20 @@ async fn settle_interrupted_turn(
     store: &crate::task::TaskStore,
     task: &Task,
     session_id: Option<String>,
+    live_admission: Option<(u32, TaskExecutionTrigger)>,
 ) -> Result<(), String> {
-    let Some(trigger) = task.automation.as_ref().and_then(|a| a.admitted_trigger) else {
+    // If the admission write itself failed, the exact live turn still owns
+    // the debit until a terminal write has advanced the execution count.
+    let trigger = task
+        .automation
+        .as_ref()
+        .and_then(|a| a.admitted_trigger)
+        .or_else(|| {
+            live_admission
+                .filter(|(used, _)| *used == task.execution_count)
+                .map(|(_, trigger)| trigger)
+        });
+    let Some(trigger) = trigger else {
         return Ok(());
     };
     let error = "Execution interrupted after Runtime admission".to_owned();
@@ -3602,6 +3687,7 @@ async fn settle_interrupted_turn(
                 explicit_sends: Vec::new(),
                 admitted: true,
                 success: false,
+                interrupted: true,
                 duration_ms: 0,
                 session_id,
                 result: None,
@@ -3974,6 +4060,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_stop_accepts_only_a_late_receipt_from_its_exact_turn() {
+        let scheduler = TaskSchedulerController::new();
+        let queue = scheduler.claim_execution_for_test("late").await.unwrap();
+        {
+            let mut active = scheduler.executions.write().await;
+            let turn = active.get_mut("late").unwrap();
+            turn.session_id = Some("session".into());
+            turn.scheduled = true;
+            turn.usage_at_admission = Some(2);
+            turn.canceled = true;
+            turn.state = TaskExecutionState::StopFailed;
+        }
+        for (queue_id, session) in [("old", "session"), (queue.as_str(), "other")] {
+            assert!(!scheduler
+                .confirm_turn_admitted("late", queue_id, session)
+                .await
+                .unwrap());
+            assert!(!scheduler.executions.read().await["late"].admitted);
+        }
+        assert!(!scheduler
+            .confirm_turn_admitted("late", &queue, "session")
+            .await
+            .unwrap());
+        let mut active = scheduler.executions.write().await;
+        assert_eq!(
+            active.get_mut("late").unwrap().stop_admission(false),
+            Some((2, TaskExecutionTrigger::Scheduled))
+        );
+    }
+
+    #[tokio::test]
     async fn recovery_blocks_spent_targets_and_settles_interrupted_reschedules_once() {
         if !crate::session_index::run_in_empty_profile() {
             return;
@@ -3986,16 +4103,60 @@ mod tests {
         assert_eq!(store.get(&task.id).await.unwrap().status, TaskStatus::Blocked);
 
         task.dispatch_at = Some(2_000);
+        // A stop can also arrive after the Runtime admitted the turn but
+        // the admission write failed. A subsequent stop cannot charge twice.
+        task.status = TaskStatus::Stopped;
+        let (live_dir, live_store) = store_with_task(&task);
+        let scheduler = TaskSchedulerController::new();
+        let queue = scheduler.claim_execution_for_test(&task.id).await.unwrap();
+        let live = {
+            let mut active = scheduler.executions.write().await;
+            let turn = active.get_mut(&task.id).unwrap();
+            turn.scheduled = true;
+            turn.usage_at_admission = Some(1);
+            turn.session_id = Some("stopping".into());
+            turn.canceled = true;
+            assert_eq!(turn.stop_admission(false), None);
+            // First Stop failed despite confirming admission. A later idle
+            // response cannot erase the evidence.
+            turn.stop_admission(true);
+            turn.state = TaskExecutionState::StopFailed;
+            turn.stop_admission(false)
+        };
+        assert_eq!(live, Some((1, TaskExecutionTrigger::Scheduled)));
+        assert!(!scheduler.confirm_turn_admitted(&task.id, &queue, "stopping").await.unwrap());
+        settle_interrupted_turn(&live_store, &task, None, live)
+            .await
+            .unwrap();
+        let stopped = live_store.get(&task.id).await.unwrap();
+        assert_eq!(stopped.status, TaskStatus::Stopped);
+        assert_eq!(stopped.execution_count, 2);
+        let last = stopped.last_execution.as_ref().unwrap();
+        assert!(last.interrupted && !last.success);
+        settle_interrupted_turn(&live_store, &stopped, None, live)
+            .await
+            .unwrap();
+        let reloaded = crate::task::TaskStore::new(live_dir.path().join("data"));
+        let persisted = reloaded.get(&task.id).await.unwrap();
+        assert_eq!(persisted.execution_count, 2);
+        assert!(persisted.last_execution.unwrap().interrupted);
+
+        task.status = TaskStatus::Running;
         task.automation.get_or_insert_with(Default::default).admitted_trigger =
             Some(TaskExecutionTrigger::Scheduled);
         let (_dir, store) = store_with_task(&task);
         let interrupted = store.get(&task.id).await.unwrap();
         assert_eq!(interrupted.status, TaskStatus::Running);
-        settle_interrupted_turn(&store, &interrupted, None).await.unwrap();
+        settle_interrupted_turn(&store, &interrupted, None, None)
+            .await
+            .unwrap();
         let settled = store.get(&task.id).await.unwrap();
         assert_eq!(settled.status, TaskStatus::Blocked);
         assert_eq!(settled.execution_count, 2);
-        settle_interrupted_turn(&store, &settled, None).await.unwrap();
+        assert!(settled.last_execution.as_ref().unwrap().interrupted);
+        settle_interrupted_turn(&store, &settled, None, None)
+            .await
+            .unwrap();
         assert_eq!(store.get(&task.id).await.unwrap().execution_count, 2);
     }
 
@@ -4036,6 +4197,9 @@ mod tests {
         }
         drop(reservation);
         assert!(matches!(terminal.await.unwrap(), RunDisposition::Continue));
+        // Completion readers must see the next scheduled time before the
+        // worker drops its outer claim guard.
+        assert!(!scheduler.is_executing(&task.id).await);
         assert!(try_acquire_task_control(&task.id).await.is_some());
     }
 
@@ -5591,6 +5755,7 @@ mod tests {
                 explicit_sends: Vec::new(),
                 admitted: false,
                 success: false,
+                interrupted: false,
                 duration_ms: 1,
                 session_id: None,
                 result: None,
@@ -5598,9 +5763,34 @@ mod tests {
             },
             None,
         ).await.unwrap().unwrap();
+        let row = store.get(&task.id).await.unwrap();
+        let retry_at = row.last_execution.as_ref().unwrap().at + 300_000;
+        assert_eq!(
+            projected_times(&row, false),
+            (Some(pending.detected_at), Some(retry_at), "ai")
+        );
+        assert!(projected_times(&row, true).1.is_none());
+        let mut expired = row.clone();
+        expired.end_conditions = Some(crate::task::TaskEndConditions {
+            deadline: Some(retry_at - 1),
+            ..Default::default()
+        });
+        assert_eq!(projected_times(&expired, false).1, None);
+        let mut consumed = row;
+        consumed.last_activation_event_id = Some(pending.event.id.clone());
+        assert_eq!(projected_times(&consumed, false).2, "check");
         drop(store);
 
         let store = Arc::new(crate::task::TaskStore::new(dir.path().join("data")));
+        store.restore_trigger_state(&task.id).await.unwrap();
+        let restored = store.get(&task.id).await.unwrap();
+        let projected = crate::task::project_task_list(vec![restored]).await;
+        assert_eq!(projected[0].next_execution_at, Some(retry_at));
+        assert_eq!(projected[0].next_execution_kind, Some("ai"));
+        assert!(serde_json::to_value(&projected[0])
+            .unwrap()
+            .get("triggerTiming")
+            .is_none());
         crate::task::set_task_store(store.clone());
         let scheduler = TaskSchedulerController::new();
         let wake = Arc::new(tokio::sync::Notify::new());
@@ -5745,6 +5935,7 @@ mod tests {
                     explicit_sends: Vec::new(),
                     admitted: outcome.turn_dispatched,
                     success: outcome.success,
+                    interrupted: false,
                     duration_ms: outcome.duration_ms,
                     session_id: outcome.session_id,
                     result: None,
@@ -6062,6 +6253,7 @@ mod tests {
                     admitted: false,
                     result: Some(String::new()),
                     success: false,
+                    interrupted: false,
                     duration_ms: 1,
                     session_id: rejected.session_id.clone(),
                     error: rejected.error.clone(),
@@ -6076,7 +6268,13 @@ mod tests {
         assert_eq!(updated.consecutive_execution_failures, 1);
         assert_eq!(updated.last_activation_event_id, None);
         let now = Utc::now();
-        assert!(pending_retry_at(&updated, &activation, TaskExecutionTrigger::Scheduled, now).is_some());
+        assert!(pending_retry_at(
+            &updated,
+            activation.detected_at,
+            TaskExecutionTrigger::Scheduled,
+            now
+        )
+        .is_some());
     }
 
     #[test]
@@ -6085,20 +6283,27 @@ mod tests {
         let pending = matrix_pending(DetectorInvocationCause::CheckNow);
         let trigger = TaskExecutionTrigger::Manual;
         let mut now = DateTime::from_timestamp_millis(pending.detected_at).unwrap();
-        assert_eq!(pending_retry_at(&task, &pending, trigger, now), None);
+        assert_eq!(
+            pending_retry_at(&task, pending.detected_at, trigger, now),
+            None
+        );
         for _ in 0..6 {
             task.last_execution = Some(crate::task::TaskLastExecution {
                 at: now.timestamp_millis(),
                 trigger,
                 success: false,
+                interrupted: false,
                 duration_ms: 1,
                 session_id: None,
                 error: None,
                 notification: None,
             });
-            let retry = pending_retry_at(&task, &pending, trigger, now).unwrap();
+            let retry = pending_retry_at(&task, pending.detected_at, trigger, now).unwrap();
             assert_eq!(retry, now + chrono::Duration::minutes(5));
-            assert_eq!(pending_retry_at(&task, &pending, trigger, retry), None);
+            assert_eq!(
+                pending_retry_at(&task, pending.detected_at, trigger, retry),
+                None
+            );
             now = retry;
         }
         let deadline = now - chrono::Duration::seconds(1);
@@ -6109,11 +6314,17 @@ mod tests {
         assert_eq!(schedule_wakeup_at(&task, now), deadline);
         let before_deadline = deadline - chrono::Duration::seconds(1);
         task.last_execution.as_mut().unwrap().success = true;
-        assert_eq!(pending_retry_at(&task, &pending, trigger, before_deadline), None);
+        assert_eq!(
+            pending_retry_at(&task, pending.detected_at, trigger, before_deadline),
+            None
+        );
         task.last_execution.as_mut().unwrap().success = false;
         let mut next_event = pending;
         next_event.detected_at = before_deadline.timestamp_millis();
-        assert_eq!(pending_retry_at(&task, &next_event, trigger, before_deadline), None);
+        assert_eq!(
+            pending_retry_at(&task, next_event.detected_at, trigger, before_deadline),
+            None
+        );
     }
 
     #[test]

@@ -199,6 +199,30 @@ describe('Task turn orchestrator', () => {
     expect(await createTaskTurnOrchestrator().runScheduledTurn(engine,payload(),'/workspace')).toMatchObject({success:true});
     expect(mocks.metadata.get('session-1')?.historyScope).toBe(same ? peer : 'deny');
   });
+  it('exposes only the exact Runtime admission to Stop while the Rust receipt is waiting', async () => {
+    mocks.metadata.set('session-1', { id: 'session-1', origin: { kind: 'desktop' } });
+    const orchestrator = createTaskTurnOrchestrator();
+    const control = Promise.withResolvers<void>();
+    const reporting = Promise.withResolvers<void>();
+    mocks.authorize.mockImplementation(async path => {
+      if (path === '/api/task/turn/admitted') {
+        reporting.resolve();
+        await control.promise;
+      }
+      return { ok: true };
+    });
+    const run = orchestrator.runScheduledTurn(fakeEngine().engine, payload(), '/workspace');
+    await reporting.promise;
+    const stopping = orchestrator.admissionFor('task-1', 'queue-1');
+    expect(stopping?.admitted).toBe(true);
+    expect(orchestrator.admissionFor('task-2', 'queue-1')).toBeUndefined();
+    expect(orchestrator.admissionFor('task-1', 'queue-2')).toBeUndefined();
+    control.resolve();
+    await run;
+    expect(orchestrator.admissionFor('task-1', 'queue-1')).toBeUndefined();
+    expect(stopping?.admitted).toBe(true);
+  });
+
   it('runs an existing Session through preparation and the exact Task guard', async () => {
     mocks.metadata.set('session-1', { id: 'session-1', origin: { kind: 'desktop', surface: 'unknown' } });
     const { engine, prepareScheduledTurn, runInjectedTurn } = fakeEngine({

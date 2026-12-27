@@ -734,7 +734,7 @@ import {
 import { goalOrchestrator } from './session-engine';
 import { authorizeBrowserOperation, currentBrowserSelection } from './session-engine/browser-execution';
 import type { BrowserAction } from '../shared/browserSession';
-import { createTaskDispatchGuard } from './session-engine/task-turn-orchestrator';
+import { createTaskDispatchGuard, taskTurnOrchestrator } from './session-engine/task-turn-orchestrator';
 import { handleSessionEngineQueueRoute } from './routes/session-engine-queue';
 import { handleSessionEngineRuntimeRoute } from './routes/session-engine-runtime';
 import { sessionHibernation } from './session-engine/hibernation';
@@ -3378,11 +3378,12 @@ async function main() {
               400,
             );
           }
+          const turn = taskTurnOrchestrator.admissionFor(taskId, queueId);
           const result = await stopOwnedTurnByQueueId(
             { kind: 'task', id: taskId },
             queueId,
           );
-          return jsonResponse(result, result.success ? 200 : 500);
+          return jsonResponse({ ...result, turnDispatched: turn?.admitted === true }, result.success ? 200 : 500);
         } catch (error) {
           return jsonResponse(
             {

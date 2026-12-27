@@ -94,7 +94,8 @@ pub async fn cmd_create_and_start_cron_task(
         "cron:task-started"
     };
     let _ = app_handle.emit(event, serde_json::json!({"taskId": task.id}));
-    Ok(serde_json::json!({"task": task_to_cron(&task), "error": error}))
+    let busy = get_cron_task_manager().is_task_executing(&task.id).await;
+    Ok(serde_json::json!({"task": task_to_cron(&task, busy), "error": error}))
 }
 
 /// Start a scheduled Task and arm its scheduler as one backend use case.
@@ -170,14 +171,16 @@ pub async fn cmd_get_cron_tasks(image_request_id: Option<String>) -> Result<Vec<
     if let Some(id) = image_request_id {
         let store = crate::task::get_task_store().ok_or("Task store not initialized")?;
         store.ensure_writable()?;
-        return Ok(store
+        let Some(task) = store
             .find_creation(&image_creation_key(&id)?, Some("personal"))
             .await
             .filter(|task| !task.deleted)
-            .map(|task| task_to_cron(&task))
-            .filter(|task| !is_managed_cron_task(task))
-            .into_iter()
-            .collect());
+        else {
+            return Ok(Vec::new());
+        };
+        let busy = get_cron_task_manager().is_task_executing(&task.id).await;
+        let cron = task_to_cron(&task, busy);
+        return Ok(if is_managed_cron_task(&cron) { Vec::new() } else { vec![cron] });
     }
     let manager = get_cron_task_manager();
     Ok(manager

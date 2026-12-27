@@ -1855,16 +1855,13 @@ async fn create_cron_handler(headers: HeaderMap, Json(req): Json<CreateCronReque
     }
 }
 
-async fn visible_cron_tasks(query: ListCronQuery) -> Result<Vec<CronTask>, Json<serde_json::Value>> {
-    let manager = cron_task::get_cron_task_manager();
-
-    let mut tasks = if let Some(bot_id) = &query.source_bot_id {
-        manager.get_tasks_for_bot(bot_id).await
-    } else if let Some(workspace) = &query.workspace_path {
-        manager.get_tasks_for_workspace(workspace).await
-    } else {
-        manager.get_all_tasks().await
-    }.map_err(|error| Json(serde_json::json!({"ok":false,"error":error})))?;
+async fn visible_cron_tasks(
+    query: ListCronQuery,
+) -> Result<(Vec<CronTask>, std::collections::HashSet<String>), Json<serde_json::Value>> {
+    let (mut tasks, executing) = cron_task::get_cron_task_manager()
+        .list_snapshot(query.source_bot_id.as_deref(), query.workspace_path.as_deref())
+        .await
+        .map_err(|error| Json(serde_json::json!({"ok":false,"error":error})))?;
     tasks.retain(|t| !is_managed_cron_task(t));
     if let Some(scope) = query.visibility_scope {
         let Some(store) = task::get_task_store() else {
@@ -1879,18 +1876,14 @@ async fn visible_cron_tasks(query: ListCronQuery) -> Result<Vec<CronTask>, Json<
             .collect();
         tasks.retain(|t| visible.contains(&t.id));
     }
-    Ok(tasks)
+    Ok((tasks, executing))
 }
 
 async fn list_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
-    let tasks = match visible_cron_tasks(query).await {
+    let (tasks, executing) = match visible_cron_tasks(query).await {
         Ok(tasks) => tasks,
         Err(response) => return response,
     };
-    // PRD 0.2.5 R9 — single snapshot of "currently executing" set, applied
-    // to all summaries. Avoids N separate lock acquisitions; correct for
-    // a moment-in-time read (the field is transient by design).
-    let executing = cron_task::get_cron_task_manager().executing_snapshot().await;
     let summaries: Vec<CronTaskSummary> = tasks
         .into_iter()
         .map(|t| {
@@ -2062,7 +2055,7 @@ async fn runs_cron_handler(Query(params): Query<RunsQuery>) -> Json<serde_json::
 }
 
 async fn status_cron_handler(Query(query): Query<ListCronQuery>) -> Json<serde_json::Value> {
-    let tasks = match visible_cron_tasks(query).await {
+    let (tasks, _) = match visible_cron_tasks(query).await {
         Ok(tasks) => tasks,
         Err(response) => return response,
     };
@@ -3718,47 +3711,10 @@ async fn task_get_handler(Query(mut q): Query<TaskGetQuery>) -> Json<serde_json:
             // task.md is the single editable contract. Optional legacy paths
             // remain visible for diagnostics only; verify.md has already been
             // merged above before any CLI consumer can observe the Task.
-            let docs = match task::build_task_docs(&t.id) {
-                Ok(d) => d,
-                Err(e) => {
-                    return Json(serde_json::json!({
-                        "ok": false,
-                        "error": format!("failed to build docs paths: {}", e)
-                    }));
-                }
-            };
-            let execution = crate::task_scheduler::get_task_scheduler()
-                .execution_projection(&t.id)
-                .await;
-            let trigger_state = if t.effective_trigger().is_command() {
-                match store.read_trigger_state(&t.id).await {
-                    Ok(state) => Some(state),
-                    Err(error) => {
-                        return Json(serde_json::json!({ "ok": false, "error": error }));
-                    }
-                }
-            } else {
-                None
-            };
-            let (target_at, next_execution_at) = task::projected_times(
-                &t,
-                execution.is_some(),
-                trigger_state.as_ref().and_then(|s| s.backoff_until),
-            );
-            Json(serde_json::json!({
-                "ok": true,
-                "task": task::TaskWithDocs {
-                    target_at,
-                    admission: execution.as_ref().and_then(|e| e.admission_for(&t)),
-                    notification_destination: im::task_notification::describe_task_policy(&t),
-                    task: t,
-                    docs,
-                    execution_state: execution.as_ref().map(|value| value.state),
-                    execution_error: execution.and_then(|value| value.error),
-                    trigger_state,
-                    next_execution_at,
-                }
-            }))
+            match store.task_with_docs(t).await {
+                Ok(detail) => Json(serde_json::json!({ "ok": true, "task": detail })),
+                Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+            }
         }
         Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
     }
@@ -3943,54 +3899,14 @@ async fn task_update_handler(headers: HeaderMap, Json(request): Json<TaskUpdateA
     };
     match result {
         Ok(task) => {
-            let docs = match task::build_task_docs(&task.id) {
-                Ok(d) => d,
-                // Doc dir absence is non-fatal — surface the task without
-                // docs paths so the caller still sees the update result.
-                Err(_) => task::TaskDocs {
-                    dir: String::new(),
-                    task_md: String::new(),
-                    verify_md: None,
-                    progress_md: None,
-                    alignment_md: None,
-                },
-            };
-            let execution = crate::task_scheduler::get_task_scheduler()
-                .execution_projection(&task.id)
-                .await;
-            let trigger_state = if task.effective_trigger().is_command() {
-                match task::get_task_store()
-                    .expect("TaskStore initialized for management API")
-                    .read_trigger_state(&task.id)
-                    .await
-                {
-                    Ok(state) => Some(state),
-                    Err(error) => {
-                        return Json(serde_json::json!({ "ok": false, "error": error }));
-                    }
-                }
-            } else {
-                None
-            };
-            let (target_at, next_execution_at) = task::projected_times(
-                &task,
-                execution.is_some(),
-                trigger_state.as_ref().and_then(|s| s.backoff_until),
-            );
-            Json(serde_json::json!({
-                "ok": true,
-                "task": task::TaskWithDocs {
-                    target_at,
-                    admission: execution.as_ref().and_then(|e| e.admission_for(&task)),
-                    notification_destination: im::task_notification::describe_task_policy(&task),
-                    task,
-                    docs,
-                    execution_state: execution.as_ref().map(|value| value.state),
-                    execution_error: execution.and_then(|value| value.error),
-                    trigger_state,
-                    next_execution_at,
-                },
-            }))
+            match task::get_task_store()
+                .expect("TaskStore initialized for management API")
+                .task_with_docs(task)
+                .await
+            {
+                Ok(detail) => Json(serde_json::json!({ "ok": true, "task": detail })),
+                Err(error) => Json(serde_json::json!({ "ok": false, "error": error })),
+            }
         }
         Err(error) => task_application_error_response(error),
     }
@@ -6038,6 +5954,7 @@ mod tests {
                 execution_state: None,
                 execution_error: None,
                 next_execution_at: Some(1_780_000_000_000),
+                next_execution_kind: Some("ai"),
             },
             Some(3),
         );

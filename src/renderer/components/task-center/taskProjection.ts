@@ -1,8 +1,13 @@
 import { workspacePathsEqual } from '@/../shared/workspacePath';
-import type { Task } from '@/../shared/types/task';
+import type { Task, TaskLastExecution } from '@/../shared/types/task';
 
 export type TaskFilter = 'current' | 'done' | 'archived';
 export type TaskSort = 'priority' | 'next' | 'workspace';
+
+export function lastExecutionOutcome(last: TaskLastExecution) {
+  if (last.interrupted === true) return 'interrupted';
+  return last.success ? 'succeeded' : 'failed';
+}
 
 // Older callers stored the path itself as workspaceId. A stable ID must not
 // be rebound to a new workspace merely because it reused a directory.

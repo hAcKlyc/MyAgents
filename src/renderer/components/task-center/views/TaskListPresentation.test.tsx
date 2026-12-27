@@ -3,7 +3,11 @@ import { describe, expect, it, vi } from 'vitest';
 
 import type { Task } from '@/../shared/types/task';
 
+import { SummaryCard } from '../SummaryCard';
 import { TaskListRow } from './TaskListRow';
+
+vi.mock('@/hooks/useConfig', () => ({ useConfig: () => ({ projects: [], config: {} }) }));
+vi.mock('@/hooks/useAgentStatuses', () => ({ useAgentStatuses: () => ({ statuses: {} }) }));
 
 function task(overrides: Partial<Task> = {}): Task {
   return {
@@ -61,6 +65,16 @@ describe('Task list presentation', () => {
     expect(onOpen).toHaveBeenCalledTimes(2);
   });
 
+  it('shows a pending AI retry as the next run even on a command schedule', () => {
+    render(<TaskListRow task={task({
+      trigger: { source: { type: 'time' }, detector: { type: 'command', command: { executable: 'node', args: ['check.js'] } } },
+      nextExecutionAt: Date.now() + 60000,
+      nextExecutionKind: 'ai',
+    })} scoped onOpen={vi.fn()} />);
+    expect(screen.getByText('下次')).toBeVisible();
+    expect(screen.queryByText('下次检查')).toBeNull();
+  });
+
   it('separates workspace navigation, command checks and settled failures', () => {
     const onOpen = vi.fn();
     const onWorkspace = vi.fn();
@@ -78,12 +92,50 @@ describe('Task list presentation', () => {
     expect(screen.getByText('已启用')).toBeVisible();
   });
 
+  it('shows an interrupted run neutrally in both views and keeps diagnostics in the details only', async () => {
+    const stopped = task({
+      status: 'stopped', executionMode: 'once', executionCount: 1,
+      lastExecution: { at: Date.now(), durationMs: 0, trigger: 'manual', success: false, interrupted: true, error: 'private reason' },
+    });
+    const { rerender } = render(<TaskListRow task={stopped} onOpen={vi.fn()} />);
+    expect(screen.getByText('已停止')).toBeVisible();
+    expect(screen.getByText('已中断')).not.toHaveClass('text-[var(--error)]');
+    expect(screen.getByText('已中断').querySelector('svg')).toBeNull();
+    expect(screen.queryByText('private reason')).toBeNull();
+
+    rerender(<SummaryCard task={stopped} stats={null} />);
+    expect(await screen.findByText('一次性')).toBeVisible();
+    expect(screen.getByText('已中断')).not.toHaveClass('text-[var(--error)]');
+    expect(screen.queryByText('失败')).toBeNull();
+    expect(screen.queryByText('0.0s')).toBeNull();
+    expect(screen.getByText('private reason')).not.toBeVisible();
+    fireEvent.click(screen.getByText('中断详情'));
+    expect(screen.getByText('private reason')).toBeVisible();
+  });
+
+  it('keeps a previous failure when stopped without an interrupted run', async () => {
+    const stopped = task({
+      status: 'stopped', executionMode: 'once',
+      lastExecution: { at: Date.now(), durationMs: 2300, trigger: 'manual', success: false, error: 'provider error' },
+    });
+    const { rerender } = render(<TaskListRow task={stopped} onOpen={vi.fn()} />);
+    expect(screen.getByText('失败')).toHaveClass('text-[var(--error)]');
+    rerender(<SummaryCard task={stopped} stats={null} />);
+    expect(await screen.findByText('一次性')).toBeVisible();
+    expect(screen.getByText('失败')).toHaveClass('text-[var(--error)]');
+    expect(screen.getByText('2.3s')).toBeVisible();
+    expect(screen.getByText('错误详情')).toBeVisible();
+  });
+
   it('shows safe recovery hints and keeps the previous result independent of stop failure', () => {
-    const blocked = task({ status: 'blocked', statusHistory: [{
+    const blocked = task({ status: 'blocked', lastExecution: {
+      at: Date.now(), durationMs: 0, trigger: 'scheduled', success: false, interrupted: true,
+    }, statusHistory: [{
       from: 'running', to: 'blocked', at: 12, actor: 'system', source: 'crash', message: 'private crash log',
     }] });
     const { rerender } = render(<TaskListRow task={blocked} scoped onOpen={vi.fn()} />);
     expect(screen.getByText('上次运行因应用重启中断')).toBeVisible();
+    expect(screen.getByText('已中断')).toBeVisible();
     expect(screen.queryByText('mino')).toBeNull();
     expect(screen.queryByText(/private/)).toBeNull();
     rerender(<TaskListRow task={task({

@@ -1316,7 +1316,7 @@ impl crate::task::TaskStore {
         state.checkpoint = None;
         state.checkpoint_revision = state.checkpoint_revision.saturating_add(1);
         state.checkpoint_updated_at = Some(Utc::now().timestamp_millis());
-        self.write_trigger_state(task_id, &state)?;
+        self.write_trigger_state(task_id, &state).await?;
         Ok(state)
     }
 
@@ -1408,7 +1408,7 @@ impl crate::task::TaskStore {
                 }
             }
         };
-        self.write_trigger_state(&task.id, &state)?;
+        self.write_trigger_state(&task.id, &state).await?;
         Ok(TriggerCommitResult {
             state,
             disposition,
@@ -1433,7 +1433,7 @@ impl crate::task::TaskStore {
         let exponent = state.consecutive_failures.saturating_sub(1).min(4);
         let backoff_minutes = (5_i64 * (1_i64 << exponent)).min(60);
         state.backoff_until = Some(now.saturating_add(backoff_minutes * 60_000));
-        self.write_trigger_state(task_id, &state)?;
+        self.write_trigger_state(task_id, &state).await?;
         Ok(state)
     }
 
@@ -1460,7 +1460,7 @@ impl crate::task::TaskStore {
         pending.queue_id = Some(queue_id.to_string());
         pending.delivery_state = TaskActivationDeliveryState::Dispatching;
         let pending = pending.clone();
-        self.write_trigger_state(task_id, &state)?;
+        self.write_trigger_state(task_id, &state).await?;
         Ok(pending)
     }
 
@@ -1489,7 +1489,7 @@ impl crate::task::TaskStore {
             let overflow = state.recent_event_ids.len() - RECENT_EVENT_LIMIT;
             state.recent_event_ids.drain(0..overflow);
         }
-        self.write_trigger_state(task_id, &state)?;
+        self.write_trigger_state(task_id, &state).await?;
         Ok(state)
     }
 
@@ -1510,18 +1510,8 @@ impl crate::task::TaskStore {
             return self.settle_pending_activation(task_id, &pending.event.id).await;
         }
         state.pending_activation = None;
-        self.write_trigger_state(task_id, &state)?;
+        self.write_trigger_state(task_id, &state).await?;
         Ok(state)
-    }
-
-    fn write_trigger_state(
-        &self,
-        task_id: &str,
-        state: &TaskTriggerRuntimeState,
-    ) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(state)
-            .map_err(|error| format!("serialize trigger state: {error}"))?;
-        crate::task::write_atomic_text(&self.trigger_state_path(task_id)?, &json)
     }
 }
 

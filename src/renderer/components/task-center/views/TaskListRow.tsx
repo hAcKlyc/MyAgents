@@ -5,7 +5,7 @@ import type { Task, TaskExecutionMode } from '@/../shared/types/task';
 import { useTranslation } from 'react-i18next';
 import { relativeTime, humanizeCron, formatTaskTriggerTime } from '@/utils/taskCenterUtils';
 import { TaskItemActions, deriveTaskRowStatus } from './TaskItemActions';
-import { needsRecovery } from '../taskProjection';
+import { lastExecutionOutcome, needsRecovery } from '../taskProjection';
 import { ActivityIcon, ClockIcon, MessageCircleIcon, StopCircleIcon, XCircleIcon } from '@/components/icons';
 import { CUSTOM_EVENTS } from '@/../shared/constants';
 import type { LegacyCronRow } from './types';
@@ -46,6 +46,7 @@ export function TaskListRow(props: TaskListRowProps) {
     : task?.intervalMinutes ? formatInterval(task.intervalMinutes, locale)
     : category === 'scheduled' && task?.dispatchAt ? format(task.dispatchAt) : t(`tasks.plan.${category}`);
   const last = task?.lastExecution;
+  const outcome = last && lastExecutionOutcome(last);
   const recovery = task && needsRecovery(task);
   // Status messages and executionError are free text and may contain local paths or logs.
   const transition = task?.statusHistory.at(-1);
@@ -99,14 +100,14 @@ export function TaskListRow(props: TaskListRowProps) {
           : task?.automation?.pending ? <span>{t('tasks.pending')}</span>
           : task?.admission ? <span>{t(`tasks.${task.admission}`)}</span>
           : next != null && <span className="flex items-baseline gap-2" title={format(next)}>
-            <span className="shrink-0">{t(command ? 'tasks.checkAt' : 'tasks.next')}</span>
+            <span className="shrink-0">{t(command && task?.nextExecutionKind !== 'ai' ? 'tasks.checkAt' : 'tasks.next')}</span>
             <span className="text-sm text-[var(--ink-secondary)]">{formatTaskTriggerTime(next, locale)}</span>
           </span>}
         {last ? <span className="flex items-center gap-2" title={format(last.at)}>
           {t('tasks.lastRun')}
-          <span className={'flex shrink-0 items-center gap-1 ' + (!last.success ? 'text-[var(--error)]' : '')}>
-            {!last.success && <XCircleIcon className="size-3.5" />}
-            {t(last.success ? 'tasks.passed' : 'tasks.failedRun')}
+          <span className={'flex shrink-0 items-center gap-1 ' + (outcome === 'failed' ? 'text-[var(--error)]' : '')}>
+            {outcome === 'failed' && <XCircleIcon className="size-3.5" />}
+            {t(outcome === 'interrupted' ? 'tasks.interruptedRun' : outcome === 'succeeded' ? 'tasks.passed' : 'tasks.failedRun')}
           </span>
           <span className="truncate">{relativeTime(last.at, locale)}</span>
         </span> : <span>{t('tasks.noRun')}</span>}

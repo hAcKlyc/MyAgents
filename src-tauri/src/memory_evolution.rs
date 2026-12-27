@@ -1148,6 +1148,7 @@ mod tests {
             at,
             trigger: crate::task::TaskExecutionTrigger::Scheduled,
             success,
+            interrupted: false,
             duration_ms: 1,
             session_id: None,
             error: (!success).then(|| "failed".to_string()),

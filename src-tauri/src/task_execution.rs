@@ -402,14 +402,28 @@ pub async fn release_task_sessions(
     }
 }
 
+/// Admission and successful cancellation are independent facts. Keep both
+/// even when the Sidecar reports a failed stop with an HTTP error status.
+#[derive(Debug)]
+pub struct TaskStopReceipt {
+    pub admitted: bool,
+    pub result: Result<(), String>,
+}
+
+impl TaskStopReceipt {
+    pub fn idle() -> Self {
+        Self { admitted: false, result: Ok(()) }
+    }
+}
+
 pub async fn stop_task_turn(
     handle: &AppHandle,
     task: &Task,
     active_session_id: Option<&str>,
     queue_id: &str,
-) -> Result<(), String> {
+) -> Result<TaskStopReceipt, String> {
     let Some(session_id) = active_session_id else {
-        return Ok(());
+        return Ok(TaskStopReceipt::idle());
     };
     let Some(sidecar) = handle.try_state::<ManagedSidecarManager>() else {
         return Err("SidecarManager state not available".to_string());
@@ -423,7 +437,7 @@ pub async fn stop_task_turn(
         .map_err(|error| format!("Sidecar lock poisoned: {error}"))?
         .get_session_port(session_id);
     let Some(port) = port else {
-        return Ok(());
+        return Ok(TaskStopReceipt::idle());
     };
     let response = client
         .post(format!("http://127.0.0.1:{port}/task/stop"))
@@ -436,22 +450,26 @@ pub async fn stop_task_turn(
         .text()
         .await
         .map_err(|error| format!("read /task/stop response: {error}"))?;
-    validate_task_stop_confirmation(status, &body)
+    parse_task_stop_receipt(status, &body)
 }
 
-fn validate_task_stop_confirmation(status: reqwest::StatusCode, body: &str) -> Result<(), String> {
+fn parse_task_stop_receipt(
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<TaskStopReceipt, String> {
     let payload: serde_json::Value = serde_json::from_str(body)
         .map_err(|error| format!("parse /task/stop response: {error}"))?;
-    if status.is_success()
-        && payload.get("success").and_then(serde_json::Value::as_bool) == Some(true)
-    {
-        return Ok(());
-    }
-    Err(payload
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("SessionEngine did not confirm the Task-scoped stop")
-        .to_string())
+    let admitted = payload.get("turnDispatched").and_then(|v| v.as_bool()) == Some(true);
+    let result = if status.is_success() && payload.get("success").and_then(|v| v.as_bool()) == Some(true) {
+        Ok(())
+    } else {
+        Err(payload
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("SessionEngine did not confirm the Task-scoped stop")
+            .to_string())
+    };
+    Ok(TaskStopReceipt { admitted, result })
 }
 
 #[cfg(test)]
@@ -614,18 +632,20 @@ mod tests {
 
     #[test]
     fn task_stop_requires_session_engine_confirmation() {
-        assert!(validate_task_stop_confirmation(
-            reqwest::StatusCode::OK,
-            r#"{"success":true,"alreadyStopped":true}"#,
-        )
-        .is_ok());
-        assert_eq!(
-            validate_task_stop_confirmation(
-                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
-                r#"{"success":false,"error":"runtime refused to stop"}"#,
-            )
-            .unwrap_err(),
-            "runtime refused to stop"
-        );
+        for (payload, admitted) in [
+            (r#"{"success":true,"alreadyStopped":true}"#, false),
+            (r#"{"success":true,"turnDispatched":false}"#, false),
+            (r#"{"success":true,"turnDispatched":true}"#, true),
+        ] {
+            let receipt = parse_task_stop_receipt(reqwest::StatusCode::OK, payload).unwrap();
+            assert_eq!(receipt.admitted, admitted);
+            assert!(receipt.result.is_ok());
+        }
+        let failed = parse_task_stop_receipt(
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"success":false,"turnDispatched":true,"error":"runtime refused to stop"}"#,
+        ).unwrap();
+        assert!(failed.admitted);
+        assert_eq!(failed.result.unwrap_err(), "runtime refused to stop");
     }
 }

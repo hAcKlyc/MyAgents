@@ -155,7 +155,7 @@ export function taskPlanSummary(task: Row, current?: string) {
     return null;
   }
   const reason = rescheduleReason();
-  const kind = !active ? 'none' : at == null ? 'unknown' : trigger === 'always' ? 'ai' : 'check';
+  const kind = !active ? 'none' : at == null ? 'unknown' : trigger === 'always' || task.nextExecutionKind === 'ai' ? 'ai' : 'check';
   return {
     next: {
       kind,

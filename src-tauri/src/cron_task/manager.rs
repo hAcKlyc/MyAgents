@@ -76,37 +76,46 @@ impl CronTaskManager {
                 .await
                 .map_err(|error| error.to_string())?
         };
-        Ok(task_to_cron(&task))
+        Ok(task_to_cron(&task, self.is_task_executing(&task.id).await))
     }
 
     pub async fn get_task(&self, id: &str) -> Option<CronTask> {
         let task = crate::task::get_task_store()?.get(id).await?;
-        (!task.deleted).then(|| task_to_cron(&task))
+        let busy = self.is_task_executing(id).await;
+        (!task.deleted).then(|| task_to_cron(&task, busy))
     }
 
     pub async fn get_all_tasks(&self) -> Result<Vec<CronTask>, String> {
-        Ok(task_store()?
+        self.list_snapshot(None, None).await.map(|(tasks, _)| tasks)
+    }
+
+    pub async fn get_tasks_for_workspace(&self, workspace_path: &str) -> Result<Vec<CronTask>, String> {
+        self.list_snapshot(None, Some(workspace_path)).await.map(|(tasks, _)| tasks)
+    }
+
+    /// Use one execution snapshot for both currentlyExecuting and nextExecutionAt.
+    pub(crate) async fn list_snapshot(
+        &self,
+        bot_id: Option<&str>,
+        workspace_path: Option<&str>,
+    ) -> Result<(Vec<CronTask>, HashSet<String>), String> {
+        let rows = task_store()?
             .list_for_display(crate::task::TaskListFilter {
                 include_managed: Some(true),
                 ..Default::default()
             })
-            .await?
-            .iter()
-            .map(task_to_cron)
-            .collect())
-    }
-
-    pub async fn get_tasks_for_workspace(&self, workspace_path: &str) -> Result<Vec<CronTask>, String> {
-        let target = normalize_path(workspace_path);
-        let mut tasks = self.get_all_tasks().await?;
-        tasks.retain(|task| normalize_path(&task.workspace_path) == target);
-        Ok(tasks)
-    }
-
-    pub async fn get_tasks_for_bot(&self, bot_id: &str) -> Result<Vec<CronTask>, String> {
-        let mut tasks = self.get_all_tasks().await?;
-        tasks.retain(|task| task.source_bot_id.as_deref() == Some(bot_id));
-        Ok(tasks)
+            .await?;
+        let busy = crate::task_scheduler::get_task_scheduler().executing_snapshot().await;
+        let mut tasks: Vec<_> = rows.iter()
+            .map(|task| task_to_cron(task, busy.contains(&task.id)))
+            .collect();
+        if let Some(id) = bot_id {
+            tasks.retain(|task| task.source_bot_id.as_deref() == Some(id));
+        } else if let Some(path) = workspace_path {
+            let target = normalize_path(path);
+            tasks.retain(|task| normalize_path(&task.workspace_path) == target);
+        }
+        Ok((tasks, busy))
     }
 
     pub async fn get_active_task_for_session(&self, session_id: &str) -> Result<Option<CronTask>, String> {
@@ -137,7 +146,7 @@ impl CronTaskManager {
             .start_scheduled_task_with_origin(id, actor, source)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(task_to_cron(&task))
+        Ok(task_to_cron(&task, self.is_task_executing(&task.id).await))
     }
 
     pub async fn stop_task(&self, id: &str, reason: Option<String>) -> Result<CronTask, String> {
@@ -175,7 +184,8 @@ impl CronTaskManager {
             if task.effective_trigger().is_command() {
                 store.cancel_pending_activation(id).await?;
             }
-            return Ok(task_to_cron(&task));
+            // A retried stop may just have settled a previously admitted turn.
+            return self.get_task(id).await.ok_or_else(|| format!("Task not found: {id}"));
         }
         let task = store
             .update_status_with_task_control_held(
@@ -190,7 +200,7 @@ impl CronTaskManager {
             )
             .await?
             .0;
-        Ok(task_to_cron(&task))
+        Ok(task_to_cron(&task, self.is_task_executing(&task.id).await))
     }
 
     pub async fn delete_task(&self, id: &str) -> Result<(), String> {
@@ -230,7 +240,7 @@ impl CronTaskManager {
                 crate::task::session_metadata_matches_workspace,
             )
             .await?;
-        Ok(task_to_cron(&task))
+        Ok(task_to_cron(&task, self.is_task_executing(&task.id).await))
     }
 
     pub async fn trigger_now(&self, id: &str) -> Result<TriggerNowInfo, String> {
@@ -247,12 +257,6 @@ impl CronTaskManager {
     pub async fn is_task_executing(&self, id: &str) -> bool {
         crate::task_scheduler::get_task_scheduler()
             .is_executing(id)
-            .await
-    }
-
-    pub async fn executing_snapshot(&self) -> HashSet<String> {
-        crate::task_scheduler::get_task_scheduler()
-            .executing_snapshot()
             .await
     }
 }
@@ -557,7 +561,7 @@ pub(crate) fn task_update_from_cron_patch(
         .map_err(|error| format!("invalid Task update: {error}"))
 }
 
-pub(crate) fn task_to_cron(task: &crate::task::Task) -> CronTask {
+pub(crate) fn task_to_cron(task: &crate::task::Task, busy: bool) -> CronTask {
     let timestamp = |value: i64| {
         Utc.timestamp_millis_opt(value)
             .single()
@@ -664,9 +668,9 @@ pub(crate) fn task_to_cron(task: &crate::task::Task) -> CronTask {
         }),
         schedule,
         name: Some(task.name.clone()),
-        next_execution_at: crate::task_scheduler::next_execution_at(task)
-            .ok()
-            .flatten()
+        next_execution_at: crate::task_scheduler::projected_times(task, busy)
+            .1
+            .and_then(chrono::DateTime::from_timestamp_millis)
             .map(|value| value.to_rfc3339()),
         internal_session_id: (!session_id.is_empty()).then_some(session_id),
         updated_at: timestamp(task.updated_at),
@@ -985,10 +989,34 @@ mod tests {
             message: Some("migrated".to_string()),
             source: Some(crate::task::TransitionSource::Migration),
         });
-        let legacy = task_to_cron(&migrated);
+        let legacy = task_to_cron(&migrated, false);
         let tasks = HashMap::from([(migrated.id.clone(), migrated)]);
 
         assert!(legacy_row_has_task_authority(&legacy, &tasks));
+    }
+
+    #[test]
+    fn busy_compatibility_rows_do_not_project_an_immediate_activation_retry() {
+        let mut source = task();
+        source.status = crate::task::TaskStatus::Running;
+        source.trigger = Some(crate::task_trigger::TaskTrigger {
+            source: crate::task_trigger::TaskTriggerSource::Time,
+            detector: crate::task_trigger::TaskTriggerDetector::Command {
+                command: crate::task_trigger::TaskTriggerCommand {
+                    executable: "node".into(),
+                    args: vec!["check.js".into()],
+                    cwd: None,
+                },
+                timeout_ms: None,
+            },
+        });
+        source.trigger_timing = Some(crate::task_scheduler::TriggerTiming::Pending {
+            id: "event".into(),
+            detected_at: 1,
+            trigger: crate::task::TaskExecutionTrigger::Scheduled,
+        });
+        assert!(task_to_cron(&source, false).next_execution_at.is_some());
+        assert!(task_to_cron(&source, true).next_execution_at.is_none());
     }
 
     #[test]
@@ -998,13 +1026,14 @@ mod tests {
             at: 100,
             trigger: crate::task::TaskExecutionTrigger::Scheduled,
             success: false,
+            interrupted: false,
             duration_ms: 321,
             session_id: Some("session-1".to_string()),
             error: Some("provider configuration failed".to_string()),
             notification: None,
         });
 
-        let projected = task_to_cron(&source);
+        let projected = task_to_cron(&source, false);
         assert_eq!(projected.last_run_ok, Some(false));
         assert_eq!(projected.last_run_duration_ms, Some(321));
         assert_eq!(

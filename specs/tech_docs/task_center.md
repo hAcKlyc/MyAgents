@@ -7,6 +7,7 @@
 - `features/task-center/tabModule.tsx` 注册两个单实例列表 `records` 与 `taskcenter`。旧任务中心恢复为任务列表。音频详情仍为按 recordId 去重的 `record`。定位意图按代次消费，不持久化临时输入或来源会话。
 - `TaskListPanel` 在全局和 Agent 设置复用。设置传入工作区身份，跨页跳转由页面层组合。两处共用 `taskProjection.ts` 与居中详情面板。侧栏计数采用相同的待恢复判断，不读取页面筛选。软删除持久化成功后也发送 `task:status-changed`，各入口重新读取权威快照。
 - 列表只读任务快照与调度投影，不逐行读取文档、执行统计或会话。历史结果取 lastExecution，下次时间取 nextExecutionAt。详情单独读取统计与会话元数据，禁止用会话数量推断执行次数。
+- 已接纳轮次因中止或启动恢复而补结算时，`lastExecution.interrupted` 为 `true`，保留 `success: false` 兼容语义。列表和详情显示「已中断」，无有效耗时时不显示时长。缺少该字段的旧记录沿用原成功或失败结果，不能从任务当前状态推断历史轮次。
 - 侧栏 `projectTaskAttention` 从任务列表排除已删除与系统托管任务。只有启用中的周期任务或具有 `dispatchAt` 的定时单次任务显示时钟。`single-session` 优先取预选 ID，旧记录回退到首个关联会话。`new-session` 取最近关联会话，缺失时回退到预选 ID。后者只是展示位置，下次仍新建会话。实时状态见[侧栏会话活动](session_architecture.md#侧栏会话活动)。
 
 ## 1. 数据归属
@@ -40,7 +41,7 @@ any allowed state -> Deleted (产品级不可逆墓碑)
 ```
 
 - `Archived` 可恢复；`Deleted` 不可逆地从普通列表移除，立即解除定时器、待处理触发事件与 Trigger 状态（保留行级墓碑用于审计和阻止旧 Cron 重迁移；不删除工作区 Detector 脚本及脚本自持数据）。普通 Task 删除后仍可通过 `TaskStore` 审计读取记录、评论与运行历史，拒绝新增评论。
-- 对定时 Task，`Running` 表示调度已启用，不代表当前正在跑 AI 轮次。检查阶段没有 AI 接纳状态。派发后另区分排队（`queued`）、接纳未明（`unknown`）和已接纳（`admitted`）。具体轮次的瞬时状态（`checking | running | stopping | stop_failed`）仅存于 `TaskSchedulerController.executions` 内存表，列表/详情接口附加 `executionState / executionError` 但不落盘 `tasks.jsonl`；列表不读 `trigger-state.json`，避免单个损坏或超大状态文件影响整张列表。
+- 对定时 Task，`Running` 表示调度已启用，不代表当前正在跑 AI 轮次。检查阶段没有 AI 接纳状态。派发后另区分排队（`queued`）、接纳未明（`unknown`）和已接纳（`admitted`）。具体轮次的瞬时状态（`checking | running | stopping | stop_failed`）仅存于 `TaskSchedulerController.executions` 内存表，列表/详情接口附加 `executionState / executionError` 但不落盘 `tasks.jsonl`；列表不读 `trigger-state.json`，避免单个损坏或超大状态文件影响整张列表。TaskStore 在启动恢复和触发状态写入后，仅在内存行保留退避时间或待投递事件的 ID、来源和检测时间。调度器据此计算 `nextExecutionAt` 和 `nextExecutionKind`。检测已命中且等待 AI 重试时，下一步是执行而非再次检测。
 
 `TaskSchedulerController` 仅维护可重建的内存资源：
 
