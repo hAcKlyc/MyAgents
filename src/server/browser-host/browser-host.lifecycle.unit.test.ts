@@ -489,18 +489,28 @@ it('retains a durable record on apparent success without the actual native tool 
   expect(h.send).toHaveBeenCalledTimes(2);
   expect(h.host.browser.status().unknown).not.toBe(true);
 });
-it('cancels a suspended modal after the prompt POST has ended', async () => {
+it.each(['browser_run_code', 'browser_snapshot'])('cancels a suspended modal after the %s POST has ended', async (tool) => {
   const h = setup();
   const sid = await h.init();
   await h.call(sid, 'browser_navigate');
   h.send.mockResolvedValueOnce({ ...success, pageState: 'modal' });
-  await h.call(sid, 'browser_run_code', {}, 'modal');
+  await h.call(sid, tool, {}, 'modal');
+  await h.post(cancel('other-request'), sid);
+  expect(h.release).not.toHaveBeenCalled();
   await h.post(cancel('modal'), sid);
   expect(h.host.browser.status()).toMatchObject({
     page: 'lost',
     unknown: true,
   });
   expect(h.release).toHaveBeenCalledOnce();
+  h.next();
+  h.send.mockResolvedValueOnce({ ...success, pageState: 'modal' });
+  await h.call(sid, 'browser_navigate', {}, 'second');
+  expect(h.host.browser.status().page).toBe('modal');
+  await h.post(cancel('modal'), sid);
+  expect(h.release).toHaveBeenCalledOnce();
+  await h.post(cancel('second'), sid);
+  expect(h.release).toHaveBeenCalledTimes(2);
 });
 
 it('returns cancellation while the marker is still pending and never dispatches on late completion', async () => {

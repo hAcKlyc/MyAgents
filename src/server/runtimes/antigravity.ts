@@ -1987,7 +1987,7 @@ export class AntigravityRuntime implements AgentRuntime {
       // ACP reports no per-server terminal status. Opening the Session is
       // not proof of a handshake; rely on process close or Rust lease expiry.
       if (playwright) void s.connection.closed.then(() => playwright.settle());
-      const inventorySignal = candidates.some(isBrowserPreset)
+      const inventorySignal = candidates.length && candidates.every(isBrowserPreset)
         ? AbortSignal.any([s.connection.signal, AbortSignal.timeout(BROWSER_DISCOVERY_BUDGET_MS)])
         : s.connection.signal;
       const nativeNames = candidates.length

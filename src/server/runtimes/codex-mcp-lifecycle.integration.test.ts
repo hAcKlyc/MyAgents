@@ -268,6 +268,8 @@ describe('Codex process MCP lifecycle', () => {
       }, event => { events.push(event); });
       await reached.promise;
       try {
+        // A shared inventory may outlive the browser-only discovery deadline.
+        if (runtimeSource === 'system-cli') await new Promise(resolve => setTimeout(resolve, 450));
         await writeFile(config, JSON.stringify({ mcpEnabledServers: ['fixture'] }));
       } finally { release.resolve(); }
       const proc = await starting;

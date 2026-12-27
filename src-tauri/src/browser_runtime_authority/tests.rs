@@ -165,6 +165,25 @@ fn pending_owner_rejects_competing_products_but_not_a_new_birth() {
 }
 
 #[test]
+fn shutdown_timeout_retires_old_groups_without_disabling_future_reservations() {
+    let pool = Pool::new(|_| true);
+    let mut launch = fixture_launch(PathBuf::new(), String::new());
+    launch.resource.revision = "current".into();
+    insert_group(&mut pool.lock(), "old", true);
+    assert_eq!(
+        pool.shutdown_until(Instant::now() - Duration::from_secs(1)),
+        Err(BUSY)
+    );
+    assert!(pool.lock().choose(true, "current").is_none());
+    pool.group_done("old", false);
+    insert_group(&mut pool.lock(), "next", true);
+    let a = pool
+        .reserve(owner(2), &launch, Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    assert_eq!(a.worker_id, "next");
+}
+
+#[test]
 fn cancellation_before_reservation_cannot_launch_later() {
     let pool = Pool::new(|_| true);
     let owner = owner(1);

@@ -101,7 +101,6 @@ struct State {
     // Failure history follows the resource, not the new process id.
     failures: HashMap<(bool, String), Vec<Instant>>,
     projected: HashMap<Source, (String, Instant)>,
-    stopping: bool,
 }
 
 struct Pool {
@@ -259,8 +258,7 @@ impl Pool {
             state
                 .cancelled
                 .retain(|_, when| when.elapsed() < CANCEL_TTL);
-            if state.stopping
-                || crate::sidecar::is_update_shutdown_in_progress()
+            if crate::sidecar::is_update_shutdown_in_progress()
                 || state.cancelled.contains_key(&owner.usage)
             {
                 return Err(REVOKED);
@@ -553,7 +551,7 @@ impl Pool {
         if let Some(group) = &removed {
             // A failed /retire can put the group into Stopping just before
             // the supervisor observes the exit. This still counts as a fault.
-            if (failed || !old.is_empty()) && !state.stopping {
+            if (failed || !old.is_empty()) && !crate::sidecar::is_update_shutdown_in_progress() {
                 state
                     .failures
                     .entry((group.headless, group.revision.clone()))
@@ -567,18 +565,21 @@ impl Pool {
     }
 
     fn shutdown(&self) -> Result<()> {
+        self.shutdown_until(Instant::now() + Duration::from_secs(16))
+    }
+
+    fn shutdown_until(&self, end: Instant) -> Result<()> {
+        // All production callers hold the Sidecar creation gate. On timeout
+        // only the old groups stay retired when that gate reopens.
         let mut state = self.lock();
-        state.stopping = true;
         for group in state.groups.values_mut() {
             group.phase = Phase::Stopping;
         }
         self.changed.notify_all();
-        let end = Instant::now() + Duration::from_secs(16);
         while !state.groups.is_empty() {
             self.wait(state, end)?;
             state = self.lock();
         }
-        state.stopping = false;
         Ok(())
     }
 

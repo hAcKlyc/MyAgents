@@ -3895,7 +3895,7 @@ export class CodexRuntime implements AgentRuntime {
     // ordinary MCPs are being prepared. Only Rust owns startup capacity.
     const playwright = beginNativePlaywrightAdmission(runtimeSource, options.sessionId, selectedMcpServers);
     const nativeMcp = runtimeSource === 'system-cli' && runtimeMcpServers?.length
-      ? await readSystemCodexMcpInventory(context, options.workspacePath, browserIds.size ? BROWSER_DISCOVERY_BUDGET_MS : undefined)
+      ? await readSystemCodexMcpInventory(context, options.workspacePath, runtimeMcpServers.every(isBrowserPreset) ? BROWSER_DISCOVERY_BUDGET_MS : undefined)
         .catch(() => undefined)
       : undefined;
     let usesManagedBrowserHost = (runtimeSource === 'managed-provider'

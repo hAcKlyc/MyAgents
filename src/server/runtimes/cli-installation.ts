@@ -49,7 +49,7 @@ export async function cliStatus(
   signal: AbortSignal,
 ): Promise<boolean> {
   signal.throwIfAborted();
-  const child = spawn(argv, { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore' });
+  const child = spawn(argv, { env, stdin: 'ignore', stdout: 'ignore', stderr: 'ignore', windowsHide: true });
   const stop = () => child.kill('SIGKILL');
   signal.addEventListener('abort', stop, { once: true });
   try {

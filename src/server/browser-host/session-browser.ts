@@ -30,6 +30,7 @@ export interface BrowserExecutionDependencies {
 }
 type Call = {
   connection: string;
+  requestSignal: AbortSignal;
   args: Record<string, unknown>;
   name: string;
   owner: BrowserExecution;
@@ -611,6 +612,7 @@ export class SessionBrowser {
       timer.unref();
       const item: Call = {
         connection,
+        requestSignal: signal,
         binding,
         owner,
         name,
@@ -1054,14 +1056,13 @@ export class SessionBrowser {
       await this.release('lost');
     }
   }
-  cancelModal(connection: string, signal: AbortSignal) {
+  ownsModal(connection: string, signal: AbortSignal) {
     const item = this.modalWait?.call;
-    if (
-      item?.connection !== connection ||
-      !this.delivered.has(signal) ||
-      this.delivered.get(signal) !== item.owner
-    )
-      return;
+    // A read can suspend on a dialog too, without an effect delivery receipt.
+    return item?.connection === connection && item.requestSignal === signal;
+  }
+  cancelModal(connection: string, signal: AbortSignal) {
+    if (!this.ownsModal(connection, signal)) return;
     this.set({ unknown: true });
     void this.release('lost');
   }

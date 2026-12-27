@@ -1507,6 +1507,8 @@ it.each(['session/new', 'session/resume'])('rechecks the browser grant before AC
   }, receive);
   await reached.promise;
   try {
+    // A shared inventory may outlive the browser-only discovery deadline.
+    if (method === 'session/new') await new Promise(resolve => setTimeout(resolve, 450));
     await writeFile(config, JSON.stringify({ mcpEnabledServers:['fixture'] }));
   } finally { release.resolve(0); }
   processHandle = await starting;

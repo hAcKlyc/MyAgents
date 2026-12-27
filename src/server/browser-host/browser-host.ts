@@ -223,7 +223,7 @@ export class PlaywrightBrowserHost {
             params.arguments ?? {},
             controller.signal,
           );
-          if (this.browser.status().page === 'modal' && !c.suspended)
+          if (this.browser.ownsModal(c.id, controller.signal))
             c.suspended = { id: extra.requestId, signal: controller.signal };
           if (this.browser.status().page !== 'modal') c.suspended = undefined;
           return result;
