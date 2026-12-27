@@ -348,8 +348,10 @@ describe('App Shell chrome contract', () => {
     expect(settings.slice(stickyTabsIndex - 180, stickyTabsIndex)).toContain(
       'sticky top-0',
     );
-    expect(settings).toContain(
-      'className="h-full flex-1 overflow-y-auto overscroll-contain"',
+    // Width constraints on the scroll container are independent of sticky tabs.
+    const container = settings.slice(0, pageHeaderIndex).split('<div className="').at(-1);
+    expect(container?.split('"')[0].split(/\s+/)).toEqual(
+      expect.arrayContaining(['h-full', 'flex-1', 'overflow-y-auto', 'overscroll-contain']),
     );
   });
 
