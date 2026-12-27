@@ -219,8 +219,9 @@ export function ToolboxSection({
             ].includes(browserResourceStatus?.state ?? '');
           const disableToggle =
             isEnabling || (isManagedBrowser && !isEnabled && !browserReady);
+          const unsupported = isManagedBrowser && browserResourceStatus?.state === 'unsupported';
           const showResourceAction =
-            isManagedBrowser && !browserReady && !browserResourceBusy;
+            isManagedBrowser && !!browserResourceStatus && !unsupported && !browserReady && !browserResourceBusy;
           const artifacts = browserManifest.officialArtifacts;
           const artifact = artifacts[browserResourceStatus?.platform as keyof typeof artifacts];
           const browserResourceSize =
@@ -314,6 +315,11 @@ export function ToolboxSection({
               {mcpNeedsConfig[server.id] && (
                 <p className="mt-1 text-xs text-[var(--warning)]">
                   {t('toolbox.tools.needsApiKey')}
+                </p>
+              )}
+              {unsupported && (
+                <p className="mt-2 text-xs text-[var(--ink-muted)]">
+                  {t('toolbox.browserResource.states.unsupported')}
                 </p>
               )}
               {isManagedBrowser &&

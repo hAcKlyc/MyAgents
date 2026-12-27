@@ -1923,6 +1923,7 @@
         "BROWSER_RESOURCE_VERIFY_FAILED": "资源校验失败，未安装任何不完整内容。请等待资源修复后重试。",
         "BROWSER_RESOURCE_DISK_FULL": "磁盘空间不足，请释放空间后重试。",
         "BROWSER_RESOURCE_INSTALL_FAILED": "资源安装失败，原有完整版本未受影响。",
+        "BROWSER_RESOURCE_MISSING": "浏览器文件缺失或不可用，请重试更新以修复。",
         "BROWSER_RESOURCE_UPDATE_FAILED": "资源更新失败，请手动重试；当前完整版本未被半安装内容替换。",
         "BROWSER_RESOURCE_UNSUPPORTED": "当前系统不支持此浏览器资源。"
       },

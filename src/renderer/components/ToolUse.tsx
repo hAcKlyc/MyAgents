@@ -88,7 +88,8 @@ export default function ToolUse({ tool: rawTool }: ToolUseProps) {
       BROWSER_MANUAL: 'manual', BROWSER_PAGE_LOST: 'lost', BROWSER_CHECKPOINT_FAILED: 'saveFailed',
       BROWSER_DISABLED: 'unavailable', BROWSER_MODE_CONFLICT: 'reopen', BROWSER_STALE_TARGET: 'changed',
       BROWSER_STALE_REFERENCE: 'changed', BROWSER_CANCELLED: 'cancelled', BROWSER_FILE_ACCESS_DENIED: 'fileDenied',
-      BROWSER_RESOURCE_NOT_READY: 'install',
+      BROWSER_RESOURCE_NOT_READY: 'install', BROWSER_RESOURCE_NOT_INSTALLED: 'install',
+      BROWSER_RESOURCE_UNSUPPORTED: 'unavailable', BROWSER_PAGE_NOT_OPEN: 'notOpen',
     };
     const fallback = rawTool.isStopped ? 'cancelled' : rawTool.isError || rawTool.isFailed ? 'failed' : 'completed';
     const result = t(`managedBrowser.${messages[detail] ?? fallback}`);

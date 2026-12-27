@@ -1923,6 +1923,7 @@
         "BROWSER_RESOURCE_VERIFY_FAILED": "Resource verification failed and no incomplete content was installed. Try again after the resource is corrected.",
         "BROWSER_RESOURCE_DISK_FULL": "There is not enough disk space. Free some space and try again.",
         "BROWSER_RESOURCE_INSTALL_FAILED": "Installation failed. The previous complete version was not changed.",
+        "BROWSER_RESOURCE_MISSING": "Browser files are missing or unusable. Retry the update to repair them.",
         "BROWSER_RESOURCE_UPDATE_FAILED": "The update failed. Retry it manually; incomplete content did not replace the current complete version.",
         "BROWSER_RESOURCE_UNSUPPORTED": "Browser resources are not supported on this system."
       },

@@ -19,7 +19,7 @@ export function BrowserCheck({ serverId }: { serverId: string }) {
           ? result.code === 'BROWSER_CONFIGURATION_ONLY'
             ? 'partial'
             : 'ok'
-          : result.code === 'BROWSER_RESOURCE_NOT_READY'
+          : result.code === 'BROWSER_RESOURCE_NOT_READY' || result.code === 'BROWSER_RESOURCE_NOT_INSTALLED'
             ? 'missing'
             : result.code === 'BROWSER_INVALID_CONFIG'
               ? 'invalid'

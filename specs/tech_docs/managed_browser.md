@@ -5,11 +5,11 @@
 ## 职责分工与生命周期
 
 1. 全局可以同时启用两个工具。具体会话、Agent 默认或任务只选择一个。对历史双选先暂停两项，再与全局可用范围相交，保留存量选择供修正。任务缺省跟随、显式空集合和显式列表分别处理。
-2. Rust `browser_resource.rs` 按 `managed-browser-runtime.json` 管理官方 Chromium。用户从工具卡主动安装，完成后手动开启。检查浏览器是独立操作，托管自检经 Rust 创建无登录的临时分配，标准自检使用独立临时环境。自检通过需读回本地页内容并关闭。持久配置或外部浏览器仅检查配置。
+2. Rust `browser_resource.rs` 按 `managed-browser-runtime.json` 管理官方 Chromium。用户从工具卡主动安装，完成后手动开启。检查浏览器是独立操作，托管自检经 Rust 创建无登录的临时分配，标准自检使用独立临时环境。自检通过需读回本地页内容并关闭。持久配置或外部浏览器仅检查配置。读取状态或申请新分配时，以同一份安装记录复核授权、版本和可执行文件，缺件后提供修复入口。读取不会启动下载，迟到的检查不能覆盖安装进度。文件的轻量检查无法代替真正启动浏览器。
 3. Runtime 将 `myagents-browser` 的产品标记 `__browser_host__` 换成本 Session 既有端口上的 `/mcp/playwright`。凭据只用于该代 Runtime 的本地发现和调用。入口核验 Host、Origin、Bearer 与 MCP ID。列目录、GET 和初始化不分配浏览器。Global 不运行 MCP 执行入口。
 4. `session-engine/browser-execution.ts` 根据当前轮次、产品会话和配置核对授权。`browser-host/session-browser.ts` 管理同一会话的操作顺序、截止时间、人工接管与最后业务连接断开后的 15 秒宽限。首次真正用页由 Rust 验证实际 Sidecar 出生代次、owner、产品会话及工作区，返回精确的分配 ID 和访问凭据。控制操作由 Tab API 经 Rust 转发，绑定产品会话和本次页面实例。接管时保留页面，交回前重新识别标签。
 5. Rust `browser_runtime_authority.rs` 按资源版本和有头模式管理 Worker，启动时预留槽位。每组一个 Node 进程，一套 Chromium，最多五个会话。十路同模式从空池启动，在预算允许时使用两组。每份分配按需创建一条 Node 执行线程，在单独的 Playwright 连接中持有一个 Context。同步脚本阻塞限于所在执行线程。浏览器主进程或 Worker 退出会使同组旧页面失效。
-6. `worker.ts` 只接受本机内层调用。`worker-allocation.ts` 监督线程和重操作并发，`worker-execution.ts` 对接真实 MCP，核对目录、页面引用、弹窗与保存结果。Rust 独立监督 Worker 及其子进程、冷却、容量和空组回收。恢复由新需求触发，保留本次窗口模式，旧句柄和提交不能重放。Rust 在来源结束时收回分配，关闭前端 Tab 不等于结束所有 owner。
+6. `worker.ts` 只接受本机内层调用。`worker-allocation.ts` 监督线程和重操作并发，`worker-execution.ts` 对接真实 MCP，核对目录、页面引用、弹窗与保存结果。Rust 独立监督 Worker 及其子进程、冷却、容量和空组回收。恢复由新需求触发，保留本次窗口模式，旧句柄和提交不能重放。无头首开失败后，快照等操作不会启动可见窗口。下一次导航省略模式时仍使用无头，首次分配成功前允许显式更改，关闭后重新取默认值。Rust 在来源结束时收回分配，关闭前端 Tab 不等于结束所有 owner。
 
 ## Runtime 接入与侧栏边界
 
@@ -19,6 +19,8 @@
 - Integrated DSH 通过 `projectDshManagedBrowser` 在启动、恢复和扩展替换时核准 Product Session。凭据只存于当代反向绑定，不能写入公开快照或启动参数。参见 [DSH 集成指南](./myagents_dsh_integrated_runtime.md#6-prompt-与扩展)。本地开发的上游改动只有经过正式依赖交接后才进入发行产物。
 - 标准 `playwright` 经 `utils/mcp-command.ts` 启动随包 CLI。仅缺省参数添加 `--isolated`，显式空列表保留持久语义。浏览器二进制按 CLI 参数解析，缺失时不切换到托管。持久目录由原生浏览器加锁，应用不清锁。
 - 同一会话开文件和标准浏览器时，Claude SDK、Codex 和 ACP 分别申请普通工具和浏览器的启动名额。文件就绪不能代替浏览器就绪。没有逐服务报告的 ACP 按连接释放或原租约到期结算。原生同名服务沿用原生身份。
+- 内置 Claude 已预热并注册的标准 Playwright 可在首轮使用。冷启动时 SDK 的 `setMcpServers` 与工具权限 Hook 共用控制流，握手挂起会拖住文件工具。等前台轮次、后台工作和待派发输入均结束后再接入。冷启动的单轮任务因此可能用不到标准工具。下次有新输入而握手未完成时，只在交给 SDK 前短暂等待，超时则换掉空闲实例，保留尚未交付的输入。
+- Codex 调用出现原生传输故障后，定向查询可能返回旧工具清单。旧计数不能恢复就绪。普通网页操作失败和传输故障分别处理。
 - 两种预设的连接状态以原生观察为准。未报告、故障、停用中与实际打开页面分开呈现。对话仍可继续使用其他已就绪工具。
 
 ### 侧栏 `BrowserPanel` 边界

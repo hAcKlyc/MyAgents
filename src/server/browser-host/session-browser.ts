@@ -63,6 +63,8 @@ const guidance: Record<string, string> = {
     'Browser selection or authorization changed. Continue independent work.',
   BROWSER_PAGE_LOST:
     'The original page is gone. Do not apply old actions to a new page.',
+  BROWSER_PAGE_NOT_OPEN:
+    'The browser did not open. Navigate to the intended page before using other page tools.',
   BROWSER_BUSY: 'Browser is busy. Continue independent work.',
   BROWSER_CLEANUP_PENDING:
     'The previous browser is still closing. Continue independent work.',
@@ -82,6 +84,10 @@ const guidance: Record<string, string> = {
   BROWSER_FILE_ACCESS_DENIED: 'File outside the authorized workspace.',
   BROWSER_RESOURCE_NOT_READY:
     'Check browser installation in Skills and tools. Continue independent work.',
+  BROWSER_RESOURCE_NOT_INSTALLED:
+    'Browser resources are not installed. Continue independent work. Installation is available in Tools.',
+  BROWSER_RESOURCE_UNSUPPORTED:
+    'This platform does not support the managed browser. Continue independent work.',
   BROWSER_CHECKPOINT_FAILED:
     'The page closed, but not all login changes could be saved.',
   BROWSER_STALE_TARGET: 'The page changed. Read it again before acting.',
@@ -786,6 +792,7 @@ export class SessionBrowser {
     }
     if (name === 'browser_close' && !this.assignment) {
       if (this.state.page === 'lost') await this.release('idle');
+      else if (this.state.headless) this.set({ headless: false, reason: undefined });
       return { content: [{ type: 'text', text: 'Browser closed.' }] };
     }
     const args = { ...item.args };
@@ -820,8 +827,12 @@ export class SessionBrowser {
     if (!this.assignment) {
       if (this.state.page === 'lost' && name !== 'browser_navigate')
         return toolFailure('BROWSER_PAGE_LOST');
-      const headless =
-        previous === 'lost' ? this.state.headless : mode === true;
+      // A failed first allocation has no page to inspect. An implicit
+      // snapshot must not turn a requested background run into a visible one.
+      // Before the first successful allocation an explicit mode may still change.
+      if (this.state.headless && name !== 'browser_navigate')
+        return toolFailure('BROWSER_PAGE_NOT_OPEN');
+      const headless = mode === undefined ? this.state.headless : mode === true;
       this.set({ page: 'opening', headless, reason: undefined });
       try {
         const acquired = await this.deps.client.acquire(
@@ -866,7 +877,6 @@ export class SessionBrowser {
       this.set({
         page: previous,
         instance: undefined,
-        headless: previous === 'lost' && this.state.headless,
       });
       void this.retire(() => this.deps.client.release(target));
     };

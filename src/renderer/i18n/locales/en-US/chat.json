@@ -1,5 +1,6 @@
 {
   "managedBrowser": {
+    "notOpen": "The page did not open. Navigate to the page again.",
     "changed": "The page changed. Read it again before acting.",
     "cancelled": "Browser action cancelled",
     "fileDenied": "Choose an accessible file in this workspace.",

@@ -140,6 +140,39 @@ it('keeps the current owner across discovery and long SSE, reconnects inside 15s
   expect(h.release).toHaveBeenCalledOnce();
 });
 
+it.each(['capacity', 'marker'])(
+  'never launches a visible browser after a failed headless open (%s)',
+  async failure => {
+    const h = setup();
+    const id = await h.init();
+    if (failure === 'capacity') {
+      h.acquire.mockRejectedValueOnce(Object.assign(new Error(), { name: 'BROWSER_CAPACITY_BUSY' }));
+    } else {
+      h.marker.mockRejectedValueOnce(new Error('disk full'));
+    }
+    expect((await h.call(id, 'browser_navigate', { headless: true })).isError).toBe(true);
+    expect(h.host.browser.status().page).toBe('idle');
+    expect((await h.call(id, 'browser_snapshot')).isError).toBe(true);
+    expect(h.acquire).toHaveBeenCalledOnce();
+    expect(h.send).not.toHaveBeenCalled();
+    expect((await h.call(id, 'browser_navigate')).isError).not.toBe(true);
+    expect(h.acquire.mock.calls.map(call => call[1])).toEqual([true, true]);
+    await h.call(id, 'browser_close');
+    await h.call(id, 'browser_navigate');
+    expect(h.acquire.mock.calls.map(call => call[1])).toEqual([true, true, false]);
+  },
+);
+
+it.each(['close', 'explicit'])('allows a new mode after a failed first allocation via %s', async reset => {
+  const h = setup();
+  const id = await h.init();
+  h.acquire.mockRejectedValueOnce(Object.assign(new Error(), { name: 'BROWSER_CAPACITY_BUSY' }));
+  await h.call(id, 'browser_navigate', { headless: true });
+  if (reset === 'close') await h.call(id, 'browser_close');
+  await h.call(id, 'browser_navigate', reset === 'close' ? {} : { headless: false });
+  expect(h.acquire.mock.calls.map(call => call[1])).toEqual([true, false]);
+});
+
 it('closes idempotently and reopens on the same outer connection', async () => {
   const h = setup();
   const id = await h.init();
@@ -154,6 +187,21 @@ it('closes idempotently and reopens on the same outer connection', async () => {
   }
   expect(h.acquire).toHaveBeenCalledTimes(2);
   expect(h.release).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['BROWSER_RESOURCE_NOT_INSTALLED', 'Installation is available in Tools'],
+  ['BROWSER_RESOURCE_UNSUPPORTED', 'platform does not support'],
+])('reports %s before dispatch and allows independent work', async (code, advice) => {
+  const h = setup();
+  const id = await h.init();
+  h.acquire.mockRejectedValueOnce(Object.assign(new Error('private path'), { name: code }));
+  const result = JSON.stringify(await h.call(id, 'browser_navigate'));
+  expect(result).toContain(code);
+  expect(result).toContain(advice);
+  expect(result).toContain('Continue independent work');
+  expect(result).not.toContain('private path');
+  expect(h.send).not.toHaveBeenCalled();
 });
 
 it('does not dispatch on a failed durable write, nor keep a dormant allocation', async () => {

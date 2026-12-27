@@ -1,5 +1,6 @@
 {
   "managedBrowser": {
+    "notOpen": "网页尚未打开，请先重新导航。",
     "changed": "页面已变化，请重新读取后再操作。",
     "cancelled": "已取消本次操作",
     "fileDenied": "无法访问该文件，请选择当前工作区内的文件。",
