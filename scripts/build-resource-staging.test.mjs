@@ -427,10 +427,12 @@ for (const failure of ['npm-ci', 'wrapper', 'typecheck', 'native-sdk']) {
     put('host/bin/node', script(`case "$1" in *verify-claude-sdk-wrapper.mjs) ${failAt('wrapper')} ;; esac`));
     put('host/bin/npm', script(`case "$1" in ci) [ "$SHARP_IGNORE_GLOBAL_LIBVIPS" = 1 ] || exit 77; ${failAt('npm-ci')} ;; run) ${failAt('typecheck')} ;; *) exit 77 ;; esac`));
 
+    // Allow for subprocess startup under parallel builds. The assertion is about output retention.
     const result = spawnSync('/bin/bash', [join(root, 'build_macos.sh')], {
-      cwd: tmpdir(), input: '2\n', encoding: 'utf8', timeout: 10_000,
+      cwd: tmpdir(), input: '2\n', encoding: 'utf8', timeout: 30_000,
       env: { FIXTURE_ROOT: root, FAILURE: failure, HOME: root, PATH: `${join(root, 'tools')}:/usr/bin:/bin` },
     });
+    assert.ifError(result.error);
     assert.equal(result.status, failure === 'typecheck' ? 1 : 42, result.stdout + result.stderr);
     assert.equal(existsSync(join(root, 'process-would-stop')), false);
     assert.equal(readFileSync(join(root, 'dist/old-output'), 'utf8'), 'old');

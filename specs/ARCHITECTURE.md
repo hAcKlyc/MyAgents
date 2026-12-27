@@ -167,7 +167,7 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 
 ### 对话与断线恢复
 
-1. **确定目标**。新 Tab 可以先持有临时标识，首条消息受理时或显式创建时再绑定正式 Product Session。已有会话复用自己的 ID。Agent 助理的[主对话协调器](../src-tauri/src/im/primary_session.rs)先发布正式会话，再提交主对话指针与相关绑定。
+1. **确定目标**。新 Tab 可以先持有临时标识，首条消息受理时或显式创建时再绑定正式 Product Session。已有会话复用自己的 ID。Agent 助理与 Team AI 共用[主对话协调器](../src-tauri/src/im/primary_session.rs)，先发布正式会话，再一起提交主对话指针与角色。只有 Agent 助理同步私聊绑定。
 2. **受理与执行**。Chat 经 Tab API 和 Rust 代理进入目标 Session Sidecar，由 `SessionEngine` 协调排队和执行。本地气泡或排队条接管输入、Runtime 受理、轮次完成和历史落盘是不同阶段，分别处理失败。
 3. **同步视图**。V2 历史通过分页 REST 建立基线。SSE 经 Rust 转发状态、实时行和增量操作，`TabProvider` 按会话身份和版本应用。建连时的快照版本用于对账，连接建立与历史读取可重叠。
 4. **断线恢复**。同一会话、同一代次的基线与重连快照一致时继续接收增量。基线缺失、版本断档或进程换代时重新对账，必要时用 REST 补齐历史。旧订阅的迟到结果不能覆盖新会话。
@@ -207,7 +207,7 @@ Sidecar 的 Admin API 按 [进程角色](../src/server/sidecar-composition.ts)�
 
 **后台保活**。前台 Tab 关闭后，`BackgroundCompletion` 可保留未完成的工作。IM 的每个 `ReplySlot` 持有独立租约，避免空闲回收打断生成。进程空闲不代表业务状态已提交或通知已送达。
 
-**任务通知**。启用的桌面通知在提交后即时发出，不持久重放。符合策略的 IM 和主对话投递记录随任务结果持久化，由[通知处理器](../src-tauri/src/task/notification_worker.rs)分别按渠道聊天绑定和工作区主对话指针解析。仅投主对话不自动镜像到 IM。[目标会话接纳](../src/server/session-engine/task-notification.ts)与平台送达分开判断，重试通知不重跑任务。见[投递记录](./tech_docs/task_center.md#7-task-通知策略与投递记录)。
+**任务通知**。启用的桌面通知在提交后即时发出，不持久重放。符合策略的 IM 和主对话投递记录随任务结果持久化。[通知处理器](../src-tauri/src/task/notification_worker.rs)按渠道聊天绑定解析 IM 目标，按 Agent 身份、主对话角色和当前指针解析主对话目标。角色切换后不把旧回报转投新角色。仅投主对话不自动镜像到 IM。[目标会话接纳](../src/server/session-engine/task-notification.ts)与平台送达分开判断，重试通知不重跑任务。见[投递记录](./tech_docs/task_center.md#7-task-通知策略与投递记录)。
 
 ### 工作区、附件与本地计算
 

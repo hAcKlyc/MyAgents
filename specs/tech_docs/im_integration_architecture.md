@@ -117,7 +117,7 @@ channel.enabled
 IM 与桌面共享「Session 拥有自身快照」策略：`configSnapshotAt` 之后，模型、Runtime/source、推理强度、权限、MCP、插件与官方工具均以该 Session 快照为准，恢复、普通消息与 Heartbeat 不再读取最新 Agent 模板覆盖它；`SidecarManager` 拒绝与持久化执行身份冲突的覆盖请求。
 
 - **默认变更与「全部同步」**：修改 Agent 默认配置仅更新未来新建会话的模板，不自动向普通或 Team AI 渠道推送变更。桌面端「全部同步」为显式本地操作：仅按本次变更字段生成目标值，提交前由 Rust 核对当前路由与 Team AI 专属配置（在线渠道走 Router 与 `per-peer fence`，停用渠道在生命周期锁内读 `state.json`）；兼容更新写入 SessionStore 并应用至活跃 `SessionEngine`，不兼容项经用户确认后新建并持久换绑（主对话走主指针入口）。
-- **跨文件锁序**：在线加入主对话、普通路由修改与 SessionStore 持久写统一按 `projects.json.lock → config.json.lock → 渠道 state.json.lock → Session 索引锁` 执行短时 CAS 落盘（Rust Health 写入遵守同序），确保请求超时释放前置锁后仍能拦截过期写入。配置保存与 Runtime 应用结果分开反馈。
+- **跨文件锁序**。在线加入主对话、普通路由修改与 Rust Health 写入按 `projects.json.lock → config.json.lock → 渠道 state.json.lock` 的顺序取得所需锁。涉及会话配置同步时，SessionStore 在这些锁内开启 [SQLite 索引写事务](./session_architecture.md#session-index)，重新核对绑定后提交，拦截过期写入。配置保存与 Runtime 应用结果分开反馈。
 - **旧数据兼容**：已有完整快照原样使用；活跃旧版会话由对应 Sidecar 冻结有效配置；离线数据无法证明完整配置时拒绝恢复并提示 `/new`，绝不拿当前默认模板伪造旧快照。
 
 ### 4.4 私聊模型命令
@@ -309,7 +309,7 @@ Team AI 复用既有 Project、Agent、Channel 与 Session，不另建执行器�
 | `src-tauri/src/im/channel_handoff.rs` | 跨会话发送目标解析、协议身份核对与 Inbox 交接 |
 | `src-tauri/src/im/task_notification.rs` | Task 通知稳定地址解析、绑定版本校验与交接 |
 | `src-tauri/src/im/team_ai.rs`、`team_ai/sync_defaults.rs` | Team AI 会话名单、专属配置读写与默认设置显式同步 |
-| `src-tauri/src/im/primary_session.rs` | Agent 助理主对话发布、绑定配置与路由同步 |
+| `src-tauri/src/im/primary_session.rs` | Agent 助理与 Team AI 主对话发布、角色核对，以及 Agent 助理的私聊绑定与路由同步 |
 | `src-tauri/src/im/model_commands.rs` | 私聊 `/model` 菜单缓存、选择与会话切换 |
 | `src-tauri/src/im/{telegram,feishu,dingtalk}.rs` | 原生平台适配器 |
 | `src-tauri/src/im/bridge.rs` | OpenClaw Plugin Bridge 进程与 HTTP 传输管理 |
