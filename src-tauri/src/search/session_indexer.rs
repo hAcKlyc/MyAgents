@@ -184,11 +184,11 @@ impl SessionIndex {
     #[cfg(test)]
     fn read_session_offset(&self, session_id: &str) -> u64 {
         let state = self.state.read().unwrap();
-        let metas = state.as_ref().unwrap().index.load_metas().unwrap();
-        metas
-            .payload
-            .as_deref()
-            .and_then(source::decode)
+        state
+            .as_ref()
+            .unwrap()
+            .committed_manifest()
+            .unwrap()
             .and_then(|manifest| manifest.get(session_id).map(|stamp| stamp.bytes))
             .unwrap_or(0)
     }
@@ -290,12 +290,12 @@ impl SessionIndexState {
             &mut writer,
             &mut cursors,
         );
-        if result.as_ref().is_ok_and(|stats| stats.errors == 0) {
+        if result.is_ok() {
+            // Skipping a bad source is a completed change. Its next file
+            // event or SQLite revision will select it again, not every tick.
             *version = Some(changes.version);
         } else {
             *version = None;
-        }
-        if result.is_err() {
             // No subsequent batch may commit a partially applied change or
             // extend an in-memory projection that never made it to disk.
             cursors.clear();
@@ -304,6 +304,20 @@ impl SessionIndexState {
                 .map_err(|e| tantivy_error("rollback session index", e))?;
         }
         result
+    }
+
+    /// A fresh index has no commit payload until the first document is
+    /// written. None means an existing baseline cannot be trusted.
+    fn committed_manifest(&self) -> Result<Option<source::Manifest>, String> {
+        let metas = self
+            .index
+            .load_metas()
+            .map_err(|e| tantivy_error("read session commit", e))?;
+        Ok(match metas.payload.as_deref() {
+            Some(payload) => source::decode(payload),
+            None if metas.segments.is_empty() => Some(source::Manifest::new()),
+            None => None,
+        })
     }
 
     fn apply_batch<'a>(
@@ -316,14 +330,10 @@ impl SessionIndexState {
         cursors: &mut VecDeque<(String, Transcript)>,
     ) -> Result<IndexStats, String> {
         let sessions_dir = data.join("sessions");
-        let metas = self
-            .index
-            .load_metas()
-            .map_err(|e| tantivy_error("read session commit", e))?;
-        let saved = metas.payload.as_deref().and_then(source::decode);
+        let saved = self.committed_manifest()?;
         // Pre-upgrade indices and broken commit payloads cannot prove any
         // binding. Reset documents in the same commit as their replacement.
-        let reset = saved.is_none() && (!metas.segments.is_empty() || metas.payload.is_some());
+        let reset = saved.is_none();
         // An incremental selection cannot replace a damaged baseline. Take
         // a full snapshot before touching the writer. Advancing only to the
         // earlier sequence is safe, concurrent changes will be observed again.

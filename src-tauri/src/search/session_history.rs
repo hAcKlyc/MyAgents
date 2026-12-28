@@ -510,17 +510,9 @@ impl SessionIndexState {
         // Bind the reader and fingerprints under the same commit lock.
         let (searcher, mut stamps) = {
             let _writer = self.writer.lock().map_err(|_| UNAVAILABLE)?;
-            let loaded = self
-                .index
-                .load_metas()
-                .map_err(|e| tantivy_error("read history commit", e))?;
             (
                 self.reader.searcher(),
-                loaded
-                    .payload
-                    .as_deref()
-                    .and_then(source::decode)
-                    .unwrap_or_default(),
+                self.committed_manifest()?.unwrap_or_default(),
             )
         };
         stamps.retain(|id, _| metadata.contains_key(id));
