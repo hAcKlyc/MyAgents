@@ -103,6 +103,24 @@ describe('usage stats provider-qualified model aggregation', () => {
 describe('aggregateGlobalUsageStats', () => {
   const cutoff = Date.parse('2026-07-10T00:00:00.000Z');
 
+  it('keeps valid usage when another row has malformed content, model entries or counts', () => {
+    const time = new Date(cutoff).toISOString();
+    const bad = JSON.parse('{"modelUsage":{"broken":null},"inputTokens":"9"}');
+    const stats = aggregateGlobalUsageStats([
+      session('damaged', [
+        { ...message('u1', 'user', '', time), content: null } as unknown as SessionMessage,
+        message('a1', 'assistant', 'answer', time, { usage: bad }),
+      ]),
+      session('healthy', [
+        message('u2', 'user', 'ok', time),
+        message('a2', 'assistant', 'ok', time, { usage: { inputTokens: 4, outputTokens: 3, model: 'valid' } }),
+      ]),
+    ], cutoff);
+    expect(stats.summary).toMatchObject({ humanQueryCount: 1, totalInputTokens: 4, totalOutputTokens: 3 });
+    expect(stats.daily[0]).toMatchObject({ inputTokens: 4, outputTokens: 3 });
+    expect(Object.keys(stats.byModel)).toEqual(['valid']);
+  });
+
   it('uses exact message timestamps instead of session lastActiveAt', () => {
     const stats = aggregateGlobalUsageStats([
       session('stale-meta', [

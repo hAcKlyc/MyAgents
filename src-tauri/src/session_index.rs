@@ -11,6 +11,7 @@ use std::{
 };
 
 mod compatibility;
+mod recovery;
 pub(crate) use compatibility::needs_first_snapshot;
 use compatibility::publish;
 #[cfg(test)]
@@ -210,37 +211,44 @@ fn projection(raw: &str) -> Result<Value> {
 const INVALID_ROW: &str =
     "SELECT EXISTS (SELECT 1 FROM json_tree(?1) GROUP BY parent,key HAVING count(*)>1)
               OR EXISTS (SELECT 1 FROM json_tree(?1) WHERE type='integer'
-                         AND atom NOT BETWEEN -9007199254740991 AND 9007199254740991)";
+                         AND atom NOT BETWEEN -9007199254740991 AND 9007199254740991),
+            json_extract(?1,'$.agentDir'), json_extract(?1,'$.projectId')";
 
-fn validate_row(root: &Path, raw: &str, invalid: &mut rusqlite::Statement<'_>) -> Result<Value> {
-    check_numbers(raw)?;
-    let row = projection(raw)?;
-    let key = row["id"]
+// SQLite can return invalid UTF-8 for a lone surrogate. Display text may
+// use a replacement character, but never use a repaired execution identity.
+// The import and binding queries both select agentDir and projectId at 1,2.
+fn workspace_dir<'a>(row: &'a rusqlite::Row<'_>) -> rusqlite::Result<Option<&'a str>> {
+    if row.get_ref(2)?.as_str_or_null().is_err() {
+        return Ok(None);
+    }
+    Ok(row
+        .get_ref(1)?
         .as_str()
-        .filter(|s| crate::session_transcript::is_valid_session_id(s))
-        .ok_or("invalid session identity")?;
-    if row
-        .get("agentDir")
-        .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
-    {
-        return Err("session workspace missing".into());
-    }
-    let v2 = match row.get("transcriptFormat") {
-        None => false,
-        Some(x) if x.as_f64() == Some(2.0) => true,
-        _ => return Err("unsupported session format".into()),
+        .ok()
+        .filter(|path| !path.trim().is_empty() && !path.contains('\0')))
+}
+
+// Only metadata determines whether the row can be imported. An unreadable
+// or conflicting transcript is a per-session concern at the point of use.
+fn validate_row(raw: &str, invalid: &mut rusqlite::Statement<'_>) -> Result<Option<Value>> {
+    let Ok(row) = projection(raw) else {
+        return Ok(None);
     };
-    let conflict = root
-        .join(if v2 { "sessions" } else { "sessions-v2" })
-        .join(format!("{key}.jsonl"));
-    if conflict.try_exists()?
-        || (v2 && conflict.with_extension("json").try_exists()?)
-        || invalid.query_row([raw], |r| r.get::<_, bool>(0))?
+    if !row["id"]
+        .as_str()
+        .is_some_and(crate::session_transcript::is_valid_session_id)
+        || !row["agentDir"].is_string()
+        || row
+            .get("transcriptFormat")
+            .is_some_and(|v| v.as_f64() != Some(2.0))
+        || check_numbers(raw).is_err()
+        || invalid.query_row([raw], |r| {
+            Ok(r.get::<_, bool>(0)? || workspace_dir(r)?.is_none())
+        })?
     {
-        return Err("conflicting session metadata".into());
+        return Ok(None);
     }
-    Ok(row)
+    Ok(Some(row))
 }
 
 fn build(root: &Path, dir: &Path, input: Option<&[u8]>, report: &mut dyn FnMut(u64)) -> Result<()> {
@@ -249,8 +257,6 @@ fn build(root: &Path, dir: &Path, input: Option<&[u8]>, report: &mut dyn FnMut(u
     if fs::read(dir.join("original.json"))? != bytes {
         return Err("session backup mismatch".into());
     }
-    let text = crate::utils::bom::strip_bom(std::str::from_utf8(bytes)?);
-    let rows: Vec<&serde_json::value::RawValue> = serde_json::from_str(text)?;
     let id = uuid::Uuid::new_v4().to_string();
     durable(&dir.join("identity"), id.as_bytes())?;
     let mut db = Connection::open(dir.join("index.db"))?;
@@ -258,43 +264,12 @@ fn build(root: &Path, dir: &Path, input: Option<&[u8]>, report: &mut dyn FnMut(u
     configure(&db)?;
     let tx = db.transaction()?;
     tx.execute_batch(SCHEMA)?;
-    tx.execute(
-        "INSERT INTO catalog VALUES(1,?1,?2,0)",
-        params![id, !rows.is_empty()],
-    )?;
-    {
-        let mut insert = tx.prepare("INSERT INTO sessions VALUES(?1,?2,1)")?;
-        let mut invalid = tx.prepare(INVALID_ROW)?;
-        for (offset, raw) in rows.iter().enumerate() {
-            if offset % 256 == 0 {
-                report(1 + offset as u64 * 89 / rows.len() as u64);
-            }
-            let row = validate_row(root, raw.get(), &mut invalid)?;
-            let key = row["id"].as_str().unwrap();
-            insert.execute(params![key, raw.get()])?;
-        }
-    }
+    tx.execute_batch(recovery::SCHEMA)?;
+    tx.execute("INSERT INTO catalog VALUES(1,?1,0,0)", [id])?;
+    recovery::import(root, dir, &tx, bytes, report)?;
     tx.commit()?;
     report(90);
     check(&db)?;
-    {
-        let mut statement = db.prepare("SELECT body FROM sessions ORDER BY rowid")?;
-        let mut stored = statement.query([])?;
-        for expected in rows {
-            if stored
-                .next()?
-                .ok_or("missing session")?
-                .get_ref(0)?
-                .as_str()?
-                != expected.get()
-            {
-                return Err("session verification failed".into());
-            }
-        }
-        if stored.next()?.is_some() {
-            return Err("extra session".into());
-        }
-    }
     if db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         r.get::<_, i64>(0)
     })? != 0
@@ -337,6 +312,7 @@ fn migrate(
     }
     let mut db = verify_connection(root)?;
     check(&db)?;
+    ensure_recovery_schema(&db)?;
     if !quiet()? {
         return Err("session writer active".into());
     }
@@ -426,6 +402,17 @@ fn legacy_transcript_locks(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
+fn ensure_recovery_schema(db: &Connection) -> Result<()> {
+    if !db.table_exists(None, "removal_evidence")?
+        || !db.table_exists(None, "unresolved_sessions")?
+    {
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(recovery::SCHEMA)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
 fn activate(
     root: &Path,
     probe: impl Fn(bool) -> Result<bool>,
@@ -440,6 +427,7 @@ fn activate(
         if db.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))? != "ok" {
             return Err("session database damaged".into());
         }
+        ensure_recovery_schema(&db)?;
         if locks.is_empty()
             && !legacy.try_exists()?
             && !root.join("app.lock").try_exists()?
@@ -470,8 +458,17 @@ fn activate(
     }
     for path in locks {
         crate::utils::file_lock::retire_legacy_node_lock(&path, unrelated_to_sidecar);
+        crate::utils::file_lock::retire_ownerless_transcript_lock(&path);
     }
     crate::utils::file_lock::retire_legacy_node_lock(&legacy, unrelated_to_sidecar);
+    // A stale compatibility lock cannot invalidate an unchanged, verified
+    // primary. We still fence real writers and never write the legacy file here.
+    if activated && compatibility::unchanged(root, &open(root)?)? {
+        crate::ulog_info!(
+            "[session-index] action=startup result=unchanged json_read=false imported=0"
+        );
+        return Ok(());
+    }
     crate::utils::file_lock::with_file_lock_blocking(&legacy, Default::default(), || {
         Ok(migrate(root, quiet, report))
     })?
@@ -485,6 +482,12 @@ fn initialize(root: &Path, quiet: impl Fn() -> Result<bool>) -> Result<()> {
 fn reason(error: &Error) -> &'static str {
     use rusqlite::ErrorCode;
     use std::io::ErrorKind;
+    if matches!(
+        error.downcast_ref::<crate::utils::file_lock::FileLockError>(),
+        Some(crate::utils::file_lock::FileLockError::Busy { .. })
+    ) {
+        return "sessions.busy";
+    }
     if let Some(e) = error.downcast_ref::<std::io::Error>() {
         match e.kind() {
             ErrorKind::StorageFull => return "sessions.space",
@@ -505,6 +508,7 @@ fn reason(error: &Error) -> &'static str {
     }
     match error.to_string().as_str() {
         "session writer active" => "sessions.busy",
+        "invalid session index" | "no recoverable session metadata" => "sessions.invalid",
         "active database missing"
         | "legacy index missing"
         | "legacy index missing at activation" => "sessions.missing",
@@ -609,7 +613,24 @@ pub(crate) fn startup(app: &tauri::App, mut pending: Startup) -> Option<tauri::W
         let Err(error) = result else { return progress };
         let locale = crate::i18n::current_locale();
         let reason = reason(&error);
-        crate::ulog_warn!("[session-index] action=startup result=failed reason={reason}");
+        let category = if let Some(sql) = error.downcast_ref::<rusqlite::Error>() {
+            format!("sqlite_{:?}", sql.sqlite_error_code())
+        } else if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            format!("io_{:?}", io.kind())
+        } else {
+            match error.to_string().as_str() {
+                "session database damaged" | "session storage integrity check failed" => {
+                    "integrity"
+                }
+                "session storage identity mismatch" => "identity",
+                "session backup mismatch" => "backup",
+                "legacy index changed during handoff" => "legacy_changed",
+                "session storage durability check failed" => "durability",
+                _ => "activation",
+            }
+            .to_owned()
+        };
+        crate::ulog_warn!("[session-index] action=startup result=failed reason={reason} category={category} progress={current}");
         let retry = crate::i18n::t("sessions.retry", locale);
         let response = rfd::MessageDialog::new()
             .set_title("MyAgents")
@@ -646,14 +667,25 @@ fn read_rows(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<
 /// confirmed row can release authority for an unpublished Session birth.
 pub(crate) fn exists(id: &str) -> std::result::Result<bool, String> {
     let root = crate::app_dirs::myagents_data_dir().ok_or("Home directory unavailable")?;
-    open(&root)
-        .map_err(unavailable)?
+    indexed(&open(&root).map_err(unavailable)?, id)
+}
+
+fn indexed(db: &Connection, id: &str) -> std::result::Result<bool, String> {
+    let resolved = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",
+            "SELECT id,json_extract(body,'$.agentDir'),json_extract(body,'$.projectId')
+             FROM sessions WHERE id=?1
+             UNION ALL SELECT id,NULL,NULL FROM unresolved_sessions WHERE id=?1",
             [id],
-            |r| r.get(0),
+            |row| Ok(workspace_dir(row)?.is_some()),
         )
-        .map_err(unavailable)
+        .optional()
+        .map_err(unavailable)?;
+    match resolved {
+        Some(false) => Err("Session identity needs recovery".to_owned()),
+        Some(true) => Ok(true),
+        None => Ok(false),
+    }
 }
 
 pub(crate) fn one(root: &Path, id: &str) -> std::result::Result<Option<Value>, String> {
@@ -672,13 +704,25 @@ pub(crate) fn restore_paths(
     ids: &BTreeSet<String>,
 ) -> std::result::Result<Vec<Value>, String> {
     let db = open(root).map_err(unavailable)?;
-    read_rows(
-        &db,
-        "SELECT json_object('id',id,'agentDir',json_extract(body,'$.agentDir'))
-        FROM sessions WHERE id IN (SELECT value FROM json_each(?))",
-        [serde_json::to_string(ids).map_err(unavailable)?],
-    )
-    .map_err(unavailable)
+    let mut stmt = db
+        .prepare(
+            "SELECT id,json_extract(body,'$.agentDir'),json_extract(body,'$.projectId')
+         FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
+         UNION ALL SELECT value,NULL,NULL
+         FROM json_each(?1) WHERE value COLLATE NOCASE IN (SELECT id FROM unresolved_sessions)",
+        )
+        .map_err(unavailable)?;
+    let rows = stmt
+        .query_map([serde_json::to_string(ids).map_err(unavailable)?], |row| {
+            let id: String = row.get(0)?;
+            Ok(match workspace_dir(row)? {
+                Some(dir) => serde_json::json!({"id":id,"agentDir":dir}),
+                None => serde_json::json!({"id":id,"unresolved":1}),
+            })
+        })
+        .map_err(unavailable)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(unavailable)
 }
 
 pub(crate) fn list(
@@ -1096,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_input_and_orphaned_history_never_create_empty_stores() {
+    fn no_verified_rows_never_creates_an_empty_store() {
         for input in [
             "[",
             "[null]",
@@ -1117,6 +1161,10 @@ mod tests {
             assert!(!root.join(DIRECTORY).exists());
             assert_eq!(fs::read(root.join(LEGACY)).unwrap(), input.as_bytes());
         }
+    }
+
+    #[test]
+    fn conflicting_transcripts_do_not_prevent_metadata_import() {
         for file in [
             "sessions/new.json",
             "sessions/new.jsonl",
@@ -1126,11 +1174,23 @@ mod tests {
             let root = dir.path();
             let path = root.join(file);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "untouched").unwrap();
-            assert!(initialize(root, || Ok(true)).is_err());
+            fs::write(&path, "untouched").unwrap();
             fs::remove_file(root.join(LEGACY)).unwrap();
             assert!(initialize(root, || Ok(true)).is_err());
             assert!(!root.join(DIRECTORY).exists());
+            fs::write(root.join(LEGACY), ORIGINAL).unwrap();
+            let primary = root.join(if file.contains("new.") {
+                "sessions-v2/new.jsonl"
+            } else {
+                "sessions/old.jsonl"
+            });
+            fs::create_dir_all(primary.parent().unwrap()).unwrap();
+            fs::write(&primary, b"distinct").unwrap();
+            initialize(root, || Ok(true)).unwrap();
+            assert_eq!(list(root, None, None).unwrap().len(), 2);
+            assert_eq!(fs::read(&primary).unwrap(), b"distinct");
+            assert_eq!(fs::read(&path).unwrap(), b"untouched");
+            assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), ORIGINAL.as_bytes());
         }
     }
 

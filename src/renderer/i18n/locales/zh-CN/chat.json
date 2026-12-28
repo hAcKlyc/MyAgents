@@ -41,6 +41,8 @@
   },
   "retryOlderPage": "重新加载更早的消息",
   "transcriptSave": {
+    "incomplete": "只能显示部分历史消息，原文件已保留。",
+    "unavailable": "暂时无法读取这条对话的历史消息，原文件已保留。",
     "warning": "对话记录暂时无法保存，不影响继续使用；未保存内容可能在关闭后丢失。",
     "recovered": "对话记录保存已恢复。"
   },

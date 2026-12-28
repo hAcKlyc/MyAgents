@@ -1,5 +1,5 @@
 import { createTestIndex, failWrites, storedRows } from '../../test/session-index-fixture.mjs';
-import { mkdtemp, readFile, rm, access, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, access, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SessionTranscript } from './session';
@@ -343,6 +343,22 @@ describe('DSH execution journals with V2 product history', () => {
     expect(store.getSessionMetadata(session.metadata.id)).toBeNull();
     expect(store.getActiveSessionTranscript(session.metadata.id)).toBeUndefined();
     await expect(access(join(state.home, '.myagents/sessions-v2', `${session.metadata.id}.jsonl`))).rejects.toThrow();
+  });
+
+  it('does not start a native purge or delete either file when another format appears', async () => {
+    const session = await birth();
+    expect(await session.active.writer.flush()).toBe(true);
+    const id = session.metadata.id;
+    const legacy = join(state.home, '.myagents/sessions', id + '.jsonl');
+    const current = join(state.home, '.myagents/sessions-v2', id + '.jsonl');
+    const original = await readFile(current);
+    await mkdir(join(legacy, '..'), { recursive: true });
+    await writeFile(legacy, 'unique');
+    expect(await store.beginDshDeleteMutation({ sessionId: id, clientMutationId: 'delete' })).toMatchObject({ success: false });
+    expect(await store.deleteSession(id, { kind: 'user-delete' })).toMatchObject({ deleted: false });
+    expect(store.getSessionMetadata(id)?.pendingDshMutation).toBeUndefined();
+    expect(await readFile(current)).toEqual(original);
+    expect(await readFile(legacy, 'utf8')).toBe('unique');
   });
 
   it('continues native execution with a damaged V2 prefix without overwriting that file', async () => {

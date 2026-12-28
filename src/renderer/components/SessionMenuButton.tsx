@@ -39,6 +39,7 @@ import { useTranslation } from 'react-i18next';
 import { updateSession, type SessionMetadata } from '@/api/sessionClient';
 import { handoverSessionToChannel } from '@/api/sessionHandoverClient';
 import { useSessionDeletion } from '@/context/SessionDeletionContext';
+import { useTabApiOptional } from '@/context/TabContext';
 import { exportSessionAsMarkdown } from '@/utils/sessionExport';
 import { copyPlainText } from '@/utils/clipboard';
 import type { ChannelSurface } from '@/hooks/useSessionSurfaces';
@@ -132,6 +133,7 @@ export default function SessionMenuButton({
     const { t } = useTranslation('chat');
     const toast = useToast();
     const deleteSession = useSessionDeletion();
+    const apiGet = useTabApiOptional()?.apiGet;
     const triggerRef = useRef<HTMLButtonElement | null>(null);
     const botMenuItemRef = useRef<HTMLButtonElement | null>(null);
     const [open, setOpen] = useState(false);
@@ -213,14 +215,14 @@ export default function SessionMenuButton({
         if (exporting) return;
         setExporting(true);
         try {
-            const result = await exportSessionAsMarkdown(sessionId);
+            const result = await exportSessionAsMarkdown(sessionId, apiGet);
             if (result.ok) toast.success(result.message);
             else toast.error(result.message);
         } finally {
             setExporting(false);
             closeAll();
         }
-    }, [exporting, sessionId, toast, closeAll]);
+    }, [exporting, sessionId, apiGet, toast, closeAll]);
 
     const handleShowStats = useCallback(() => {
         setStatsTarget({ id: sessionId, title: sessionTitle || t('shell.currentChatFallback') });

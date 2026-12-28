@@ -113,6 +113,7 @@ export interface TabState {
     isSessionLoading: boolean;
     /** Target-scoped persisted-restore failure; never reused for turn errors. */
     sessionRestoreError: string | null;
+    transcriptRecovery?: 'incomplete' | 'unavailable';
     /** Initial restore blocks first reveal; live recovery preserves the trusted projection. */
     sessionRestoreMode: 'initial' | 'live-recovery';
     /** True while hibernation reserves the Tab, pauses transport, or awaits post-park SSE reconcile. */

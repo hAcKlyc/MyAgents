@@ -535,6 +535,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
     const [ready, setReady] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [sessionId, setSessionId] = useState<string | null>(null);
+    const [recovery, setRecovery] = useState<{ id: string; issue?: 'incomplete' | 'unavailable' }>();
     const [workspacePath, setWorkspacePath] = useState<string | null>(null);
     const [workspaceName, setWorkspaceName] = useState<string>('Mino');
     const [messages, setMessages] = useState<FbMsg[]>([]);
@@ -1279,6 +1280,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
             const json = await resp.json() as { success: boolean; session?: {
                 id: string; transcriptFormat?: 2; messages: unknown[]; liveStreamingMessage?: unknown;
                 snapshotRevision?: number; liveSessionState?: string; transcriptSaveStatus?: TranscriptSaveStatus;
+                transcriptRecovery?: 'incomplete' | 'unavailable';
                 runtimeBinding?: EffectiveRuntimeBinding; runtime?: string; runtimeSource?: RuntimeSource; providerId?: string; model?: string; permissionMode?: string;
                 pendingInteractiveRequests?: Array<{ type: string; data: unknown }>;
                 queuedMessages?: Array<{ id: string; messagePreview: string; asyncQuestionReply?: AsyncQuestionReply }>;
@@ -1298,6 +1300,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
             revisionFenceRef.current = completed.fence;
             transcriptFormatRef.current = snapshot.transcriptFormat;
             applySessionSnapshot(snapshot);
+            setRecovery({ id: sid, issue: snapshot.transcriptRecovery });
             if (snapshot.transcriptSaveStatus) showTranscriptSaveToast(snapshot.transcriptSaveStatus);
             const history = parseSessionHistory(json, snapshot.transcriptFormat === 2 ? Infinity : HISTORY_LIMIT);
             if (snapshot.transcriptFormat === 2) {
@@ -1978,6 +1981,7 @@ export function useFloatingSession(modeRef: React.MutableRefObject<'hidden' | 'p
         ready,
         error,
         clearError,
+        transcriptRecovery: recovery?.id === sessionId ? recovery.issue : undefined,
         sessionId,
         workspacePath,
         workspaceName,

@@ -1,11 +1,15 @@
 // Only the desktop host can activate a store. Never use SQLite's default
 // create-on-open behavior here, even for a previously empty user profile.
 import { readFileSync, statSync } from 'node:fs';
+import { lstat, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { isValidProductSessionId } from '../shared/transcriptFormat';
+import { getToolAttachmentRoot } from './utils/path-safety';
 import type { SessionMetadata } from './types/session';
 
 const directory = join(homedir(), '.myagents', 'sessions.sqlite');
@@ -48,6 +52,48 @@ export type RemovalScope = 'legacy' | 'v2' | 'fork' | 'all';
 export function pendingRemovals(id?: string): { id: string; scope: RemovalScope }[] {
     const sql = 'SELECT id,scope FROM pending_removals' + (id ? ' WHERE id=?' : '');
     return database().prepare(sql).all(...(id ? [id] : [])) as { id: string; scope: RemovalScope }[];
+}
+
+// The transcript lock covers both observations. Walk attachment trees
+// outside the SQLite transaction. An in-place edit need not touch the parent.
+async function fileIdentity(path: string): Promise<string | null> {
+    const info = await lstat(path, { bigint: true }).catch(error => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+    });
+    if (!info) return null;
+    const stamp = [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join('/');
+    if (!info.isDirectory()) return stamp;
+    const hash = createHash('sha256').update(stamp);
+    for (const name of (await readdir(path)).sort()) {
+        hash.update(JSON.stringify([name, await fileIdentity(join(path, name))]));
+    }
+    return hash.digest('hex');
+}
+
+export async function captureRemoval(id: string, scope: RemovalScope) {
+    if (!isValidProductSessionId(id)) throw new Error('Invalid session removal');
+    const root = join(directory, '..');
+    const paths = [join(root, 'sessions', id + '.jsonl'), join(root, 'sessions', id + '.json'),
+        join(root, 'sessions-v2', id + '.jsonl')];
+    if (scope === 'fork' || scope === 'all') paths.push(join(root, 'attachments', id), join(getToolAttachmentRoot(), id));
+    return { id, scope, files: await Promise.all(paths.map(fileIdentity)) };
+}
+
+type Removal = Awaited<ReturnType<typeof captureRemoval>>;
+
+export function removalUnchanged({ id, files }: Removal): boolean {
+    const row = database().prepare('SELECT files FROM removal_evidence WHERE id=?').get(id);
+    const expected: unknown = row ? JSON.parse(String(row.files)) : null;
+    // A partial cleanup can only make files disappear. Older installations
+    // did not record evidence, so never unlink their surviving files.
+    return files.every((value, i) => value === null || (Array.isArray(expected) && value === expected[i]));
+}
+
+export function assertSessionIdResolved(id: string): void {
+    if (database().prepare('SELECT 1 FROM unresolved_sessions WHERE id=?').get(id)) {
+        throw new Error('Session history needs recovery');
+    }
 }
 
 type Scope = readonly string[] | 'all' | 'legacy' | { projects: string[] } | { tagged: string | undefined };
@@ -128,11 +174,12 @@ export class MetadataTransaction {
         this.before = next;
     }
 
-    reserveRemoval(id: string, scope: RemovalScope): void {
+    reserveRemoval({ id, scope, files }: Removal): void {
         if (!Array.isArray(this.scope) || !this.scope.includes(id) || this.before.has(id)) {
             throw new Error('Unexpected session removal');
         }
         this.db.prepare('INSERT INTO pending_removals VALUES(?,?)').run(id, scope);
+        this.db.prepare('INSERT INTO removal_evidence VALUES(?,?)').run(id, JSON.stringify(files));
     }
 
     finishRemoval(id: string): void {

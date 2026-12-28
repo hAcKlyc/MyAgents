@@ -365,6 +365,7 @@ function metadataAfterRead(
 type PersistedRestoreLifecycle = {
   phase: 'inactive' | 'restoring' | 'ready' | 'failed';
   mode: PersistedRestoreMode;
+  transcriptRecovery?: 'incomplete' | 'unavailable';
   sessionId: string | null;
   restoreToken: number;
   connectionGeneration: number;
@@ -6838,6 +6839,7 @@ export default function TabProvider({
         liveRevisionFenceRef.current = restoreCompletion.fence;
         publishPersistedRestoreLifecycle({
           phase: 'ready',
+          transcriptRecovery: response.session.transcriptRecovery,
           mode: restoreMode,
           sessionId: targetSessionId,
           restoreToken,
@@ -7573,6 +7575,8 @@ export default function TabProvider({
       getQueryElapsedSeconds,
       isSessionLoading,
       sessionRestoreError,
+      transcriptRecovery: persistedRestoreLifecycle.sessionId === currentSessionId
+        ? persistedRestoreLifecycle.transcriptRecovery : undefined,
       sessionRestoreMode,
       transportPaused,
       parkingOwned,
@@ -7640,6 +7644,8 @@ export default function TabProvider({
       isLoading,
       isSessionLoading,
       sessionRestoreError,
+      persistedRestoreLifecycle.sessionId,
+      persistedRestoreLifecycle.transcriptRecovery,
       sessionRestoreMode,
       transportPaused,
       parkingOwned,

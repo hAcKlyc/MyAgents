@@ -6,7 +6,7 @@
 //   The router lock is only held briefly for data operations (ensure_sidecar, record_response).
 //   SSE streaming to Sidecars happens WITHOUT the router lock, enabling true per-peer parallelism.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -1193,24 +1193,30 @@ impl SessionRouter {
         // directory. Never rotate a peer or cache defaults on a read failure.
         let root = crate::app_dirs::myagents_data_dir().ok_or("Home directory unavailable")?;
         let ids = sessions.iter().map(|s| s.session_id.clone()).collect();
-        let workspaces = crate::session_index::restore_paths(&root, &ids)?
-            .into_iter()
-            .map(|row| {
-                let id = row["id"].as_str().ok_or("Session identity missing")?;
-                let dir = row["agentDir"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .ok_or("Session workspace missing")?;
-                Ok((id.to_owned(), PathBuf::from(dir)))
-            })
-            .collect::<Result<std::collections::HashMap<_, _>, String>>()?;
-        self.restore_sessions_with_metadata_lookup(&sessions, |sid| workspaces.get(sid).cloned());
+        let mut unresolved = HashSet::new();
+        let mut workspaces = HashMap::new();
+        for row in crate::session_index::restore_paths(&root, &ids)? {
+            let id = row["id"].as_str().ok_or("Session identity missing")?;
+            if row["unresolved"] == 1 {
+                unresolved.insert(id.to_owned());
+                continue;
+            }
+            let dir = row["agentDir"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Session workspace missing")?;
+            workspaces.insert(id.to_owned(), PathBuf::from(dir));
+        }
+        self.restore_sessions_with_metadata_lookup(&sessions, &unresolved, |sid| {
+            workspaces.get(sid).cloned()
+        });
         Ok(())
     }
 
     fn restore_sessions_with_metadata_lookup<F>(
         &mut self,
         sessions: &[super::types::ImActiveSession],
+        unresolved: &HashSet<String>,
         workspace: F,
     ) where
         F: Fn(&str) -> Option<PathBuf>,
@@ -1239,14 +1245,28 @@ impl SessionRouter {
             if session_key != s.session_key && self.peer_sessions.contains_key(&session_key) {
                 continue;
             }
-            let persisted = workspace(&s.session_id);
+            let uncertain = unresolved.contains(&s.session_id);
+            let persisted = if uncertain {
+                // Keep the original health snapshot until the index is readable.
+                Some(PathBuf::from(&s.workspace_path))
+            } else {
+                workspace(&s.session_id)
+            };
             let disposition = reconcile_peer_metadata(
                 s.metadata_birth_pending,
                 s.metadata_indexed,
                 persisted.is_some(),
             );
+            // Keep an uncertain binding exactly as it was. Before the next
+            // ingress, the single-ID lookup will refuse to use or rotate it.
             let (session_id, message_count, metadata_birth_pending, metadata_indexed) =
                 match disposition {
+                    _ if uncertain => (
+                        s.session_id.clone(),
+                        s.message_count,
+                        s.metadata_birth_pending,
+                        s.metadata_indexed,
+                    ),
                     PeerMetadataDisposition::Indexed => {
                         (s.session_id.clone(), s.message_count, false, true)
                     }
@@ -1513,6 +1533,7 @@ pub fn parse_session_key(session_key: &str) -> (ImSourceType, String) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -1594,7 +1615,7 @@ mod tests {
                 .all(|p| p.session_id == "private" || p.session_id == "group"));
             let mut restored =
                 SessionRouter::new_for_agent(PathBuf::from("/synthetic"), "a".into());
-            restored.restore_sessions_with_metadata_lookup(&active, |_| {
+            restored.restore_sessions_with_metadata_lookup(&active, &HashSet::new(), |_| {
                 Some(PathBuf::from("/tmp/workspace"))
             });
             assert_eq!(
@@ -2110,7 +2131,7 @@ mod tests {
 
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |_| None);
+        restored.restore_sessions_with_metadata_lookup(&active, &HashSet::new(), |_| None);
 
         assert!(restored.metadata_birth_pending(session_key));
     }
@@ -2139,7 +2160,7 @@ mod tests {
 
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&[restored_active], |_| None);
+        restored.restore_sessions_with_metadata_lookup(&[restored_active], &HashSet::new(), |_| None);
 
         let restored_peer = restored
             .peer_session_snapshot(session_key)
@@ -2175,6 +2196,26 @@ mod tests {
     }
 
     #[test]
+    fn restore_one_unresolved_peer_without_rotating_or_blocking_other_peers() {
+        let mut router = SessionRouter::new_for_agent(PathBuf::from("/w"), "a".into());
+        let key = |id: &str| format!("agent:a:feishu:private:{id}");
+        for id in ["uncertain", "deleted", "present"] {
+            router.upsert_peer_session(peer(&key(id), id));
+        }
+        let active = router.active_sessions();
+        let mut restored = SessionRouter::new_for_agent(PathBuf::from("/w"), "a".into());
+        restored.restore_sessions_with_metadata_lookup(&active, &HashSet::from(["uncertain".into()]), |id| {
+            (id == "present").then(|| PathBuf::from("/original"))
+        });
+        let uncertain = restored.peer_session_snapshot(&key("uncertain")).unwrap();
+        assert_eq!(uncertain.session_id, "uncertain");
+        assert_eq!(uncertain.workspace_path, PathBuf::from("/tmp/workspace"));
+        assert!(uncertain.metadata_indexed);
+        assert_ne!(restored.peer_session_snapshot(&key("deleted")).unwrap().session_id, "deleted");
+        assert_eq!(restored.peer_session_snapshot(&key("present")).unwrap().workspace_path, PathBuf::from("/original"));
+    }
+
+    #[test]
     fn restore_sessions_rotates_stale_indexed_peer_session() {
         let session_key = "agent:a:feishu:private:user";
         let mut router =
@@ -2184,7 +2225,7 @@ mod tests {
         let active = router.active_sessions();
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |_| None);
+        restored.restore_sessions_with_metadata_lookup(&active, &HashSet::new(), |_| None);
 
         let restored_peer = restored
             .peer_session_snapshot(session_key)
@@ -2335,7 +2376,7 @@ mod tests {
 
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |sid| {
+        restored.restore_sessions_with_metadata_lookup(&active, &HashSet::new(), |sid| {
             (sid == "legacy-present").then(|| PathBuf::from("/tmp/workspace"))
         });
 
@@ -2360,7 +2401,7 @@ mod tests {
         let active = router.active_sessions();
         let mut restored =
             SessionRouter::new_for_agent(PathBuf::from("/tmp/workspace"), "a".to_string());
-        restored.restore_sessions_with_metadata_lookup(&active, |sid| {
+        restored.restore_sessions_with_metadata_lookup(&active, &HashSet::new(), |sid| {
             (sid == "legacy-present").then(|| PathBuf::from("/tmp/workspace"))
         });
 
@@ -2380,7 +2421,7 @@ mod tests {
         let mut previous = router.active_sessions();
         previous[0].message_count = 1;
         previous[0].last_active = activity.to_rfc3339();
-        router.restore_sessions_with_metadata_lookup(&previous, |_| {
+        router.restore_sessions_with_metadata_lookup(&previous, &HashSet::new(), |_| {
             Some(PathBuf::from("/tmp/workspace"))
         });
 
@@ -2420,7 +2461,7 @@ mod tests {
                 "sourceId": "u", "workspacePath": "/tmp/workspace", "messageCount": 1,
                 "metadataIndexed": true, "lastActive": "2026-12-06T11:00:00Z",
             })).unwrap()).collect::<Vec<_>>();
-        router.restore_sessions_with_metadata_lookup(&active, |_| {
+        router.restore_sessions_with_metadata_lookup(&active, &HashSet::new(), |_| {
             Some(PathBuf::from("/tmp/workspace"))
         });
         let restored = router.peer_history();

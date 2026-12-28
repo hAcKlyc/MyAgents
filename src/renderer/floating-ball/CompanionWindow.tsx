@@ -1400,6 +1400,11 @@ export default function CompanionWindow() {
                 {session.error && !session.ready && (
                     <div className="fbw-error">{session.error}</div>
                 )}
+                {session.transcriptRecovery && (
+                    <div className="py-1 text-center text-xs text-[var(--ink-muted)]">
+                        {t(`transcriptSave.${session.transcriptRecovery}`)}
+                    </div>
+                )}
                 {session.messages.map((m: FbMsg) =>
                     m.role === 'user' ? (
                         <div className="fbw-msg user" key={m.id}>
