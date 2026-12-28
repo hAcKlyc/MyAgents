@@ -315,6 +315,8 @@
     "downloadStarted": "Download requested for {{fileName}}"
   },
   "sessionExport": {
+    "partial": "This export includes only the readable messages from an incomplete conversation.",
+    "unavailable": "The conversation could not be read. No file was exported.",
     "empty": "This chat has no exportable content",
     "failed": "Export failed. Try again."
   },

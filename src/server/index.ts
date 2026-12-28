@@ -12180,8 +12180,10 @@ async function main() {
               './SessionStore'
             );
             const agentResult = await migrateAgentRuntimePreferences();
-            await resumeSessionRemovals();
             const sessionResult = await migrateSessionRuntimeBindings();
+            // Committed deletions already reserve their IDs. Cleanup is local
+            // to those files and must not hold global readiness open.
+            void resumeSessionRemovals().catch(error => console.warn('[migration] Session cleanup deferred', error));
             console.log(
               `[migration] Runtime bindings: agents=${agentResult.migratedAgents} incompatibleAgents=${agentResult.incompatibleAgentIds.length} sessions=${sessionResult.migratedSessions} incompatibleSessions=${sessionResult.incompatibleSessions}`,
             );

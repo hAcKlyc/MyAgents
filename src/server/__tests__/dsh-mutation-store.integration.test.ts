@@ -1,7 +1,7 @@
 import { insertLegacyRow } from './fixtures/session-store';
 import { createTestIndex, storedRows } from '../../test/session-index-fixture.mjs';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -964,6 +964,30 @@ describe('DSH Product mutation journal', () => {
     expect(abortFork).toHaveBeenCalledWith('fork-abort-1', 'fork-abort-token');
     expect(store.getSessionMetadata(sourceId)?.pendingDshMutation).toBeUndefined();
     expect(store.getSessionMetadata(targetId)).toBeNull();
+  });
+
+  it('keeps pending DSH deletion uncommitted when a second history appears before restart', async () => {
+    const sessionId = 'dsh-delete-recovery-conflict';
+    await createDshSession(sessionId);
+    const identity = { sessionId, clientMutationId: 'delete-conflict' };
+    expect((await store.beginDshDeleteMutation(identity)).success).toBe(true);
+    expect((await store.recordPreparedDshDelete({ ...identity, token: 'before' })).success).toBe(true);
+    const dir = join(home, '.myagents/sessions-v2');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, sessionId + '.jsonl'), 'other writer');
+    const controller = {
+      deleteStatus: vi.fn(async () => ({ state: 'prepared', token: 'before' })),
+      commitDelete: vi.fn(), purgeDelete: vi.fn(),
+    };
+    await expect(recovery.recoverPendingDshMutation({
+      productSessionId: sessionId,
+      runtimeSessionId: `runtime-${sessionId}`,
+      binding: { state: 'recovery_required', unsettledMutations: ['delete'] },
+      controller: controller as never,
+    })).rejects.toThrow();
+    expect(controller.commitDelete).not.toHaveBeenCalled();
+    expect(controller.purgeDelete).not.toHaveBeenCalled();
+    expect(store.getSessionMetadata(sessionId)?.pendingDshMutation).toMatchObject({ kind: 'dsh-delete', token: 'before' });
   });
 
   it.each(['prepared', 'purged'] as const)('recovers delete from %s through physical purge and Product removal', async initialState => {

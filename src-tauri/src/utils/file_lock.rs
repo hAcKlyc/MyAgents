@@ -378,6 +378,17 @@ fn has_confirmed_dead_pid_owner(liveness: Option<bool>) -> bool {
     liveness == Some(false)
 }
 
+/// Called only after the host has fenced legacy writers. A crash between
+/// mkdir and writing owner is recoverable under the normal grace period.
+pub(crate) fn retire_ownerless_transcript_lock(path: &Path) {
+    if matches!(
+        path.join("owner").symlink_metadata(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        try_break_stale_lock(path, DEFAULT_STALE);
+    }
+}
+
 /// Only for a storage transition which has already excluded concurrent writers.
 /// A live PID can be disqualified by the storage owner's process contract,
 /// never by comparing the v1 wall-clock timestamp or the age of the lock.

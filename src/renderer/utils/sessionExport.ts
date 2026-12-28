@@ -6,7 +6,8 @@
  * can drive its own toast / spinner.
  */
 
-import { getSessionDetails } from '@/api/sessionClient';
+import type { TabApiContextValue } from '@/context/TabContext';
+import { getSessionDetails, type SessionData } from '@/api/sessionClient';
 import { i18n } from '@/i18n';
 import { localDateStr, sanitizeFileName, downloadMarkdown, exportHeader } from '@/utils/markdownExport';
 
@@ -43,10 +44,17 @@ function fmtTs(iso: string): string {
     return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
-export async function exportSessionAsMarkdown(sessionId: string): Promise<SessionExportResult> {
+export async function exportSessionAsMarkdown(
+    sessionId: string, apiGet?: TabApiContextValue['apiGet'],
+): Promise<SessionExportResult> {
     try {
-        const data = await getSessionDetails(sessionId);
-        if (!data || data.messages.length === 0) {
+        // Only the owning Tab's Sidecar can include unsaved live messages.
+        const data = apiGet
+            ? (await apiGet<{ session?: SessionData }>(`/sessions/${sessionId}`)).session
+            : await getSessionDetails(sessionId);
+        if (!data || data.id !== sessionId) return { ok: false, message: sessionExportText('failed') };
+        if (data.messages.length === 0) {
+            if (data.transcriptRecovery) return { ok: false, message: sessionExportText('unavailable') };
             return { ok: false, message: sessionExportText('empty'), empty: true };
         }
 
@@ -56,6 +64,8 @@ export async function exportSessionAsMarkdown(sessionId: string): Promise<Sessio
         lines.push(exportHeader(dateStr));
         lines.push(`<!-- Session: ${data.title} -->`);
         lines.push('');
+
+        if (data.transcriptRecovery) lines.push(`> ${sessionExportText('partial')}`, '');
 
         for (const msg of data.messages) {
             const roleLabel = msg.role === 'user' ? 'User' : 'Assistant';

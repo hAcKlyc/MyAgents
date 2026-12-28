@@ -16,7 +16,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
   };
 });
 
-vi.mock('../session-index', () => ({ readMetadata: () => [] }));
+vi.mock('../session-index', () => ({ readMetadata: () => [], assertSessionIdResolved: vi.fn() }));
 
 vi.mock('../SessionStore', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../SessionStore')>();

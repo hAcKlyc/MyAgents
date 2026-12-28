@@ -1,5 +1,6 @@
 import {
   abortDshForkProduct,
+  beginDshDeleteMutation,
   deleteCommittedDshProduct,
   commitDshForkProduct,
   commitDshRewindProduct,
@@ -205,7 +206,11 @@ async function recoverDelete(
   initialIntent: Extract<PendingDshMutation, { kind: 'dsh-delete' }>,
   controller: DshMutationController,
 ): Promise<void> {
-  let intent = initialIntent;
+  // A different client may have written another history while we were
+  // stopped. Revalidate the stored delete before any native side effects.
+  let intent = requireStoreSuccess(await beginDshDeleteMutation({
+    sessionId: productSessionId, clientMutationId: initialIntent.clientMutationId, recoverOnly: true,
+  }));
   let mutation: DshMutationResult;
   if (intent.token) {
     mutation = await controller.deleteStatus(intent.token);

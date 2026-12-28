@@ -29,7 +29,9 @@
 <a id="生命周期与显式操作"></a>
 ## 生命周期与显式操作
 
-Sidecar 退出时，`drainSessionTranscripts` 在同一截止时间内等待所有活跃 writer，包括等待期间新增的正文和仅有元数据的提交。全部追平后才一起撤销。已损坏但只读的冷历史没有新增保存义务。失败保留 writer 并向调用方报错。此保证限于进程内，不能据此推断宿主退出、自动更新或系统终止都可取消。
+Sidecar 退出时，`drainSessionTranscripts` 在同一截止时间内等待所有活跃 writer，包括等待期间新增的正文和仅有元数据的提交。全部追平后才一起撤销。已损坏但只读的冷历史没有新增保存义务，中断状态仅用于展示。受阻 writer 若收到新消息，在排空失败或切换绑定前用同一基线写入和回读校验逻辑保留独立副本 `sessions-v2/.<id>.<generation>.recovery`，不覆盖正文、不推进原保存游标、不自动合并。副本失败时不能主动退役并丢弃该 writer。失败保留 writer 并向调用方报错。此保证限于进程内，不能据此推断宿主退出、自动更新或系统终止都可取消。
+
+普通读取 V1 历史不触发迁移。缺失或异常消息数组不作为空历史删除。V1 与 V2 冲突时保留原件，格式核对先于回退绑定、追加、删除和原生清理。读取异常按单条返回 `transcriptRecovery`，仅在对应对话内标注。对话菜单通过当前 Tab 读取实时内容，历史列表通过 Global 读取已保存内容。导出仅包含可读部分时在 Markdown 标明，完全不可读时不生成空文件。
 
 排查积压时一起看 `pendingRevisions`、`oldestMs`、`writingThrough` 和 `unconfirmedBytes`。队列清空时可能仍有在途写入，元数据提交可以是零字节，重写基线时未知大小记作 `null`。
 
@@ -61,7 +63,7 @@ DSH 同样使用 V2 实时视图与后台 writer（含 `origin: 'collaboration'`
 
 - **内容裁剪与溢出引用**：历史 REST、重放与实时快照共用 256 KiB 预算，仅裁剪工具与思考预览，不裁剪用户或助手正文。单条 `chat:init` / `chat:message-replay` / `chat:transcript-operation` JSON 超过 256 KiB 时，由 SSE 队列串行写入 `/refs/:id`（1 小时 TTL，非持久历史）并发送 `sse-payload-ref` 包装事件，仅允许队首异步写入以保 revision 顺序；失败或队列超限直接断连重试，绝不跳过正文继续发增量。终态通知事件不走该包装，由 Rust 直接读取。
 - **客户端解析与建连基线**：`SseConnection` 在业务分发前自动拉取 ref 全文并阻塞同连接后续事件；断连或换代即取消旧拉取，异常按有上限退避持续重试（仅 surface 主动断开才停止）。SSE 建连以 `getStreamReplaySnapshot({ includeHistory: false })` 发送状态、实时行与 `snapshotRevision`：与前端基线一致则直接接增量，存在缺口（即使后端已空闲）则经 REST 分页恢复（`pending → real` 重连需在 App 接受新身份后触发恢复）。
-- **实时订阅与首条消息**：Runtime 获取 writer 时即订阅规范操作，保证冷会话首条输出有序入流；V2 用户正文以 `message-create` 为准，`live-user-echo` 仅同步受理状态并保留本地附件预览。Chat Tab 与桌宠共用 `transcriptDisplay`、`transcriptToolDisplay`、`liveRevisionFence` 与保存状态 toast（故障 5 秒、恢复 3 秒，按 Session/incident 去重，只有真实落盘且缺口消除才算恢复）。
+- **实时订阅与首条消息**：Runtime 获取 writer 时即订阅规范操作，保证冷会话首条输出有序入流；V2 用户正文以 `message-create` 为准，`live-user-echo` 仅同步受理状态并保留本地附件预览。Chat Tab 与桌宠共用 `transcriptDisplay`、`transcriptToolDisplay`、`liveRevisionFence` 与保存状态 toast（旧历史异常、短暂重试均静默。仅状态为 degraded 且有未保存的新版本时警告 5 秒，真实落盘且缺口消除后提示恢复 3 秒，按 Session/incident 去重）。
 
 ### 桌面乐观发送与草稿交接
 

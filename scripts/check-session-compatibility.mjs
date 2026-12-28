@@ -25,7 +25,18 @@ async function sessionWorker(actions) {
   assert.equal(realpathSync(join(home, '.myagents')), join(home, '.myagents'));
   const store = await import(pathToFileURL(resolve('src/server/SessionStore.ts')).href);
   const workspace = join(home, 'workspace');
-  for (const { create, append, rename, remove, expect } of actions) {
+  for (const { create, append, rename, remove, expect, interruptedRemoval, resume } of actions) {
+    if (interruptedRemoval) {
+      const index = await import(pathToFileURL(resolve('src/server/session-index.ts')).href);
+      // Simulate a process exit between the committed intent and its afterCommit cleanup.
+      const removal = await index.captureRemoval(interruptedRemoval, 'v2');
+      await index.writeMetadata(tx => {
+        tx.select([interruptedRemoval]);
+        tx.save([]);
+        tx.reserveRemoval(removal);
+      });
+    }
+    if (resume) await store.resumeSessionRemovals();
     if (expect) {
       const ids = store.getAllSessionMetadata().map(row => row.id).sort();
       assert.deepEqual(ids, Object.keys(expect).sort());
@@ -208,6 +219,17 @@ function exercise(base, binary) {
   publish();
   old({ expect: merged });
   console.log('PASS  Missing legacy content blocks only that import and remains retryable');
+
+  current({ interruptedRemoval: 'G' });
+  old({ append: ['G', 'new legacy message after deletion'] });
+  const advanced = readFileSync(body('G'));
+  host();
+  delete merged.G;
+  current({ resume: true, expect: merged });
+  publish();
+  old({ expect: merged });
+  assert.deepEqual(readFileSync(body('G')), advanced);
+  console.log('PASS  Retried deletion preserves subsequent legacy writes without resurrecting the ID');
 
   // A v0.6.3 delete removes the shared file. There is no transcript copy in
   // SQLite. Its row still exists and the missing history must be explicit.

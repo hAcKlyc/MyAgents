@@ -4,10 +4,19 @@ import { TranscriptSaveNotices } from './transcriptSaveNotices';
 
 const fault: TranscriptSaveStatus = {
     sessionId: 's1', instanceId: 'sidecar-1', generation: 'g1',
-    liveRevision: 20, durableRevision: 5, incidentId: 'failure-1', state: 'retrying', reason: 'io',
+    liveRevision: 20, durableRevision: 5, incidentId: 'failure-1', state: 'degraded', reason: 'io',
 };
 
 describe('product save notices', () => {
+    it('stays quiet on cold history and transient retries but reports newly unsaved messages', () => {
+        const notices = new TranscriptSaveNotices();
+        const cold = { ...fault, reason: 'invalid-history' as const, liveRevision: fault.durableRevision };
+        expect(notices.consume(cold)).toBeNull();
+        expect(notices.consume({ ...cold, state: 'healthy' })).toBeNull();
+        expect(notices.consume({ ...fault, state: 'retrying' })).toBeNull();
+        expect(notices.consume({ ...cold, liveRevision: 6 })).toBe('warning');
+    });
+
     it('deduplicates retries, replays and generation replacement within the incident', () => {
         const notices = new TranscriptSaveNotices();
         expect(notices.consume(fault)).toBe('warning');

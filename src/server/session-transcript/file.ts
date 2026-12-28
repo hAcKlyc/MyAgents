@@ -272,8 +272,20 @@ export class TranscriptFile implements TranscriptStorage {
 
   private async prepareBaselineReplacement(expected: TranscriptCommitTarget, snapshot: TranscriptProjection, revision: number, recoverEmptySource: boolean): Promise<TranscriptCommitTarget> {
     if (this.pendingReplacement) return this.publishReplacement();
+    const { generation, candidate } = await this.writeVerifiedBaseline(expected, snapshot, revision, 'tmp');
+    this.pendingReplacement = { expected, generation, revision, candidate, recoverEmptySource };
+    return this.publishReplacement();
+  }
+
+  /** A recovery file is never a live generation or a replacement candidate. */
+  async preserveRecovery(expected: TranscriptCommitTarget, snapshot: TranscriptProjection, revision: number): Promise<void> {
+    const { candidate } = await this.writeVerifiedBaseline(expected, snapshot, revision, 'recovery');
+    await syncTranscriptDirectory(dirname(candidate));
+  }
+
+  private async writeVerifiedBaseline(expected: TranscriptCommitTarget, snapshot: TranscriptProjection, revision: number, suffix: 'tmp' | 'recovery') {
     const generation = randomUUID();
-    const candidate = join(dirname(this.options.filePath), `.${this.options.sessionId}.${generation}.tmp`);
+    const candidate = join(dirname(this.options.filePath), `.${this.options.sessionId}.${generation}.${suffix}`);
     const header: TranscriptHeader = {
       kind: 'session-transcript', version: 2, sessionId: this.options.sessionId,
       generation, baseRevision: revision, baseline: true, sourceGeneration: expected.generation,
@@ -320,11 +332,10 @@ export class TranscriptFile implements TranscriptStorage {
         }
         await yieldToRuntime();
       }
-      this.pendingReplacement = { expected, generation, revision, candidate, recoverEmptySource };
+      return { generation, candidate };
     } catch (error) {
       await unlink(candidate);
       throw error;
     }
-    return this.publishReplacement();
   }
 }
