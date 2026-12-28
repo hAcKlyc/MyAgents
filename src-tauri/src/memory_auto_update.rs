@@ -118,8 +118,7 @@ struct SessionMeta {
     agent_dir: Option<String>,
     #[serde(default)]
     last_active_at: Option<String>,
-    // Preserve field absence versus null/unknown versions for the shared
-    // format decision. Option<u64> would erase that distinction.
+    // Project ownership distinguishes an absent ID from an explicit null.
     #[serde(flatten)]
     other: serde_json::Map<String, Value>,
 }
@@ -949,6 +948,15 @@ fn collect_disk_memory_auto_update_agents(
 }
 
 impl SessionMeta {
+    // Select the format before decoding optional fields. One legacy or
+    // unreadable entry must not block maintenance of unrelated sessions.
+    fn from_index(row: Value) -> Option<Self> {
+        if !crate::session_transcript::is_indexed_v2(&row) {
+            return None;
+        }
+        serde_json::from_value(row).ok()
+    }
+
     fn belongs_to(&self, workspace: &MemoryUpdateWorkspace) -> bool {
         if !self
             .agent_dir
@@ -1044,7 +1052,9 @@ async fn current_memory_update_owner(
     else {
         return Ok(None);
     };
-    let session: SessionMeta = serde_json::from_value(row).map_err(|_| "Invalid session index")?;
+    let Some(session) = SessionMeta::from_index(row) else {
+        return Ok(None);
+    };
     let Some((current, _)) = load_memory_update_workspace(agent_id, task_path) else {
         return Ok(None);
     };
@@ -1106,16 +1116,6 @@ pub(crate) async fn can_dispatch_memory_update(
         )
 }
 
-fn read_session_index(dir: &Path) -> Result<Option<Vec<SessionMeta>>, &'static str> {
-    let rows =
-        crate::session_index::list(dir, None, None).map_err(|_| "Cannot read session index")?;
-    rows.into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<_>, _>>()
-        .map(Some)
-        .map_err(|_| "Invalid session index")
-}
-
 // Never include paths, raw row values or serde error text in Task history.
 #[cfg(test)]
 fn decode_session_index(
@@ -1142,8 +1142,8 @@ async fn collect_candidates(
     agents: Option<&ManagedAgents>,
     bots: Option<&ManagedImBots>,
 ) -> Result<Vec<SessionCandidate>, &'static str> {
-    // SessionStore creates the index lazily on first use.
-    let sessions = read_session_index(myagents_dir)?.unwrap_or_default();
+    let sessions = crate::session_index::list(myagents_dir, None, None)
+        .map_err(|_| "Cannot read session index")?;
 
     let now = Utc::now();
     let active_session_cutoff = now - chrono::Duration::days(ACTIVE_SESSION_LOOKBACK_DAYS);
@@ -1151,7 +1151,7 @@ async fn collect_candidates(
     let min_interval_cutoff = now - chrono::Duration::hours(config.interval_hours as i64);
     let mut candidates = Vec::new();
 
-    for session in sessions {
+    for session in sessions.into_iter().filter_map(SessionMeta::from_index) {
         if !session.belongs_to(workspace) {
             continue;
         }
@@ -1162,26 +1162,12 @@ async fn collect_candidates(
         // it; eligibility is always decided from the last human JSONL row.
         // Missing/malformed metadata fails open. A recent JSONL mtime also
         // fails open, covering a durable append whose metadata write failed.
-        let metadata = Value::Object(session.other.clone());
-        let format = match crate::session_transcript::session_format(
-            myagents_dir,
-            &session.id,
-            Some(&metadata),
-        ) {
-            Ok(
-                format @ (crate::session_transcript::TranscriptFormat::Legacy
-                | crate::session_transcript::TranscriptFormat::V2),
-            ) => format,
-            _ => continue,
-        };
+        if !crate::session_transcript::is_valid_session_id(&session.id) {
+            continue;
+        }
+        let format = crate::session_transcript::TranscriptFormat::V2;
         let jsonl_path = myagents_dir
-            .join(
-                if format == crate::session_transcript::TranscriptFormat::V2 {
-                    "sessions-v2"
-                } else {
-                    "sessions"
-                },
-            )
+            .join("sessions-v2")
             .join(format!("{}.jsonl", session.id));
         let jsonl_modified_at = std::fs::metadata(&jsonl_path)
             .and_then(|m| m.modified())
@@ -2069,17 +2055,21 @@ mod tests {
 
         // Hold the deletion fence. The first poll scans a real eligible Session
         // and blocks at the fence before the second branch replaces the index.
-        let history = dir.join(".myagents/sessions");
+        let history = dir.join(".myagents/sessions-v2");
         std::fs::create_dir(&history).unwrap();
-        let message = serde_json::json!({
-            "role": "user", "content": "question", "timestamp": Utc::now() - chrono::Duration::hours(1)
-        });
-        std::fs::write(
-            history.join("candidate.jsonl"),
-            format!("{message}\n{message}\n"),
-        )
-        .unwrap();
-        let rows = serde_json::json!([{"id": "candidate", "agentDir": workspace}]);
+        let messages = (0..2).map(|i| format!("{}\n", serde_json::json!({"id":i.to_string(),"role":"user","content":"question","timestamp":Utc::now() - chrono::Duration::hours(1)}))).collect::<String>();
+        crate::session_transcript::v2_fixture::write(history.join("candidate.jsonl"), &messages)
+            .unwrap();
+        let rows =
+            serde_json::json!([{"id":"candidate", "agentDir": workspace, "transcriptFormat":2}]);
+        // An equally active V1 must not be inspected or scheduled.
+        std::fs::create_dir_all(root.join("sessions")).unwrap();
+        std::fs::write(root.join("sessions/candidate.jsonl"), &messages).unwrap();
+        crate::session_index::seed(
+            &root,
+            &serde_json::json!([{"id":"candidate","agentDir":workspace}]),
+        );
+        assert_eq!(run().await.eligible_sessions, 0);
         for (replacement, expected_success) in [("[", false), ("[]", true)] {
             std::fs::write(&index, &identity).unwrap();
             crate::session_index::seed(&root, &rows);
@@ -2682,7 +2672,7 @@ mod tests {
         let dm = "peer:c7a08772fc93cdcaff27f902878815bf4e725d4e455625d6c0ec112774725410";
         let row = |id: &str, origin: &str, history: &str| {
             json!({
-                "id":id,"agentDir":dir,"projectId":"p","origin":{"kind":origin},"historyScope":history
+                "id":id,"transcriptFormat":2,"agentDir":dir,"projectId":"p","origin":{"kind":origin},"historyScope":history
             })
         };
         let rows = json!([
@@ -2695,16 +2685,18 @@ mod tests {
             row("wrong-hash","agent-channel",dm),
             row("old-group","agent-channel","deny"),
             row("other-agent","agent-channel","deny"),
-            {"id":"unknown","agentDir":dir}
+            {"id":"unknown","agentDir":dir},
+            {"id":"old-timestamp","agentDir":dir,"lastActiveAt":123},
+            {"id":"malformed","agentDir":dir,"transcriptFormat":2,"lastActiveAt":false}
         ]);
         crate::session_index::seed(&root, &rows);
-        std::fs::create_dir_all(root.join("sessions")).unwrap();
-        let message = json!({"role":"user","content":"question","timestamp":Utc::now() - chrono::Duration::hours(1)});
+        std::fs::create_dir_all(root.join("sessions-v2")).unwrap();
+        let messages = (0..3).map(|i| format!("{}\n", json!({"id":i.to_string(),"role":"user","content":"question","timestamp":Utc::now() - chrono::Duration::hours(1)}))).collect::<String>();
         for row in rows.as_array().unwrap() {
             let file = root
-                .join("sessions")
+                .join("sessions-v2")
                 .join(format!("{}.jsonl", row["id"].as_str().unwrap()));
-            std::fs::write(file, format!("{message}\n").repeat(3)).unwrap();
+            crate::session_transcript::v2_fixture::write(file, &messages).unwrap();
         }
         let candidates = collect_candidates(
             &root,

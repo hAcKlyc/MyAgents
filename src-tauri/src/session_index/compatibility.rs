@@ -4,6 +4,7 @@
 use super::*;
 use crate::logger::{persist_lifecycle, LogLevel};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, BufWriter};
 use tempfile::NamedTempFile;
 
@@ -255,7 +256,7 @@ fn legacy_message(row: &Value) -> bool {
     matches!(row["role"].as_str(), Some("user" | "assistant"))
 }
 
-fn valid_body(root: &Path, id: &str, metadata: &Value) -> Result<bool> {
+fn valid_body(root: &Path, id: &str, metadata: &Value, v2: bool) -> Result<bool> {
     if [
         "pendingConversationMutation",
         "pendingDshMutation",
@@ -275,18 +276,8 @@ fn valid_body(root: &Path, id: &str, metadata: &Value) -> Result<bool> {
     }
     // Supplementing 0.6.3-only births needs positive evidence, unlike
     // migrating an existing authoritative metadata row.
-    let v2 = metadata.get("transcriptFormat").is_some();
-    let other = root
-        .join(if v2 { "sessions" } else { "sessions-v2" })
-        .join(format!("{id}.jsonl"));
-    if other.try_exists()? || (v2 && other.with_extension("json").try_exists()?) {
-        return Ok(false);
-    }
     if v2 {
-        let path = root.join("sessions-v2").join(format!("{id}.jsonl"));
-        return Ok(path.symlink_metadata()?.is_file()
-            && crate::session_transcript::read_file(&path, id)
-                .is_ok_and(|t| t.tail != crate::session_transcript::Tail::Invalid));
+        return Ok(recovery::valid_v2(root, id));
     }
     let lines = root.join("sessions").join(format!("{id}.jsonl"));
     let json = lines.with_extension("json");
@@ -311,13 +302,22 @@ fn valid_body(root: &Path, id: &str, metadata: &Value) -> Result<bool> {
         return Ok(false);
     }
     let body = projection(&fs::read_to_string(json)?)?;
+    // Match parseLegacySnapshot: stable Project ownership survives a move.
+    use crate::workspace_path::normalize_workspace_path_identity as normalize;
+    let same_workspace = match (body["projectId"].as_str(), metadata["projectId"].as_str()) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
+        _ => {
+            body["agentDir"].is_null()
+                || body["agentDir"].as_str().is_some_and(|path| {
+                    normalize(path) == normalize(metadata["agentDir"].as_str().unwrap_or_default())
+                })
+        }
+    };
     Ok(body["messages"]
         .as_array()
         .is_some_and(|messages| messages.iter().all(legacy_message))
-        && body.get("id").is_none_or(|v| v == id)
-        && body
-            .get("agentDir")
-            .is_none_or(|v| v == &metadata["agentDir"]))
+        && (body["id"].is_null() || body["id"] == id)
+        && same_workspace)
 }
 
 // Compare only birth fields. Existing titles and runtime state belong to
@@ -335,7 +335,10 @@ struct Identity {
 impl Identity {
     fn same_session(&self, other: &Self) -> bool {
         self.id==other.id && self.agent_dir==other.agent_dir &&
-        self.created_at==other.created_at && self.transcript_format==other.transcript_format &&
+        self.created_at==other.created_at &&
+        // A prior compatibility snapshot can predate the in-place upgrade.
+        (self.transcript_format == other.transcript_format ||
+         (self.transcript_format.is_none() && other.transcript_format == Some(2.0))) &&
         // A previously unbound workspace can acquire a stable project ID.
         (self.project_id.is_none() || other.project_id.is_none() || self.project_id==other.project_id)
     }
@@ -492,7 +495,7 @@ pub(super) fn reconcile(
     Ok(())
 }
 
-type Candidates<'a> = (Vec<(String, &'a str)>, HashSet<String>, bool);
+type Candidates<'a> = (Vec<(String, Cow<'a, str>)>, HashSet<String>, bool);
 
 fn candidates<'a>(
     db: &Connection,
@@ -536,6 +539,13 @@ fn candidates<'a>(
         if deleted {
             continue;
         }
+        let v2 = identity.transcript_format.is_some()
+            || (crate::session_transcript::is_valid_session_id(id)
+                && root
+                    .join("sessions-v2")
+                    .join(format!("{id}.jsonl"))
+                    .try_exists()
+                    .unwrap_or(true));
         if pending
             || ambiguous
             || identity.agent_dir.trim().is_empty()
@@ -544,7 +554,7 @@ fn candidates<'a>(
                 .as_ref()
                 .is_some_and(|id| id.trim().is_empty())
             || !validate_row(raw.get(), &mut invalid)?
-                .is_some_and(|row| valid_body(root, id, &row).unwrap_or(false))
+                .is_some_and(|row| valid_body(root, id, &row, v2).unwrap_or(false))
         {
             if !pending && crate::session_transcript::is_valid_session_id(id) {
                 conflicts.insert(id.to_ascii_lowercase());
@@ -552,7 +562,12 @@ fn candidates<'a>(
             complete = false;
             continue;
         }
-        incoming.push((identity.id, raw.get()));
+        let body = if v2 && identity.transcript_format.is_none() {
+            recovery::with_v2_format(raw.get())
+        } else {
+            Cow::Borrowed(raw.get())
+        };
+        incoming.push((identity.id, body));
     }
     if !conflicts.is_empty() {
         incoming.retain(|(id, _)| !conflicts.contains(&id.to_ascii_lowercase()));

@@ -243,7 +243,7 @@ Space Issue Delivery 复用 Inbox 接收，使用专用 `<myagents-space-issue>`
 
 [Rust 启动入口](../../src-tauri/src/session_index.rs)在单实例检查后、创建会话读写者前激活 `~/.myagents/sessions.sqlite/`。只有宿主可以创建库。首次正常升级检查原宿主 PID 和带原生启动标识的 Sidecar，等待退出并取得原 `sessions.lock`。只有仍有写入者、无法建立可信索引或无法完成持久化等整库问题才显示重试与退出。启动检查在后台线程与日志等初始化并行。创建 WebView、启动 Sidecar、恢复任务与渠道绑定前必须等检查完成，避免用暂未补入的会话做缺失判断。
 
-1. 以原始字节保存旧索引。BOM 只在解析时去除。逐条核对 ID、目录、格式、字段原文和 SQLite 完整性。正文冲突不影响导入已确认的元数据。重复 ID（含大小写冲突）、重复字段、未知格式和不能无损往返的数字仅隔离相关行。[恢复逻辑](../../src-tauri/src/session_index/recovery.rs)只接受边界确定的完整顶层元素，较新的完整 `sessions.json.tmp` 仅在与已确认记录一致时补缺，采用时另存 `recovered.tmp.json`。损坏列表中没有可信行时不建空库。旧预览截断留下的孤立 UTF-16 代理项仅在 Rust 显示投影中替换，库与备份保留原文。
+1. 以原始字节保存旧索引。BOM 只在解析时去除。逐条核对 ID、目录、格式、字段原文和 SQLite 完整性。正文冲突不影响导入已确认的元数据。若旧行缺少格式标记且同 ID 已存在可核验的 V2，优先登记 V2。首次导入不转换 V1 正文。重复 ID（含大小写冲突）、重复字段、未知格式和不能无损往返的数字仅隔离相关行。[恢复逻辑](../../src-tauri/src/session_index/recovery.rs)只接受边界确定的完整顶层元素，较新的完整 `sessions.json.tmp` 仅在与已确认记录一致时补缺，采用时另存 `recovered.tmp.json`。损坏列表中没有可信行时不建空库。旧预览截断留下的孤立 UTF-16 代理项仅在 Rust 显示投影中替换，库与备份保留原文。
    [恢复表](../../src-tauri/src/session_recovery.sql)中的 `unresolved_sessions` 保留待核对的 ID。对这些 ID 的存在性查询返回错误，阻止任务和渠道因误判会话已删除而换绑。正文文件名仅能用于阻止 ID 复用，不能证明工作区归属。
 2. 提交并清空候选 WAL，关闭连接并同步目录。复核原件及进程后，以不覆盖目标的目录改名发布。保留原路径 `sessions.json`，另行原子发布独立的 `sessions.json.pre-sqlite` 作为激活标记和首次原件，全新安装时为 `[]`。库内 `original.json` 用于核对中断的发布，`identity` 对应库内 `store_id`。业务只打开已激活的 `index.db`。丢库、损坏、身份或版本不符均不能建空库或回读归档。
 3. [共享表结构](../../src-tauri/src/session_index.sql)保存产品 ID、整行 JSON 与提交版本。单条、批查和变更读取走索引。工作区筛选按稳定 ID 取候选，目录与权限仍由调用者复核。[Node 存储入口](../../src/server/session-index.ts)使用内置 SQLite，Rust 通过 rusqlite 读写。使用 WAL、FULL 和 fullfsync。普通写入在短事务内读取最新行，实际改动推进一次 `catalog.seq`。删除和换 ID 同时更新 `last_delete`。正文与索引分别加锁。Node 只在获取事务前异步等待写锁。
@@ -256,6 +256,7 @@ Space Issue Delivery 复用 Inbox 接收，使用专用 `<myagents-space-issue>`
 - 正常退出和 Windows 安装更新前，关闭新进程入口并确认相关写入进程已退出。`catalog.seq` 有变化或成功处理过旧版改动时，持旧版锁，从 SQLite 一致视图按原文导出。复核文件身份，临时文件同步后同卷原子替换，再登记已发布版本。中断或停写未确认时，旧版只能依赖最近一次成功的快照。未处理的旧文件不能被覆盖。
 - 再次启动先核对文件身份、大小和高精度时间。没有旧写入迹象且特征未变时跳过旧索引内容。特征变化或不可靠时，在确认停写、取得旧版锁后核对 SHA-256，等内容只更新文件特征。内容变化时按 ID 查重，只对候选新增项核对元数据、目录、正文和待恢复操作。新行与提交版本一起落库。无冲突时同事务登记已处理输入，冲突或缺失正文时保留原件供重试，不影响其余有效新增项。V2 已确认的有效前缀允许末行写入中断，完整行校验失败仍待核对。
 - [兼容表](../../src-tauri/src/session_compatibility.sql)为 v1 追加。`deleted_sessions` 由删除触发器同事务登记被移除或换号的旧 ID，只保存 ID，清理正文后仍保留。只有旧索引补导会排除这些 ID。早期开发库可从原始归档核对已移除的 ID，缺少可信基线且发生过删除时保留不明来源的差集。
+- 0.6.3 会把同 ID 的 V1、V2 并存判为冲突。按需升级后仍保留 V1 原件的会话，在 0.6.3 中可能无法打开或续聊。请使用当前版本继续，不要为回退而删除原件。
 - 两版必须先退出再切换。已有 ID 的标题、权限、运行绑定和删除状态不通过旧文件覆盖。两版共用正文和附件，旧版续聊可能改变正文，预览、统计和原生续接状态不保证同步。旧版删除正文后，SQLite 仍可能留有索引，不能据此还原消息。该兼容范围不覆盖其他业务数据或任意版本的双向同步。
 
 可用 `cargo test --manifest-path src-tauri/Cargo.toml --locked --lib --no-run` 构建测试程序，再运行 `node scripts/check-session-compatibility.mjs <测试程序路径>`。脚本从本地 v0.6.3 标签读取旧版代码，使用临时主目录和独立进程往返验证。
@@ -265,7 +266,7 @@ Space Issue Delivery 复用 Inbox 接收，使用专用 `<myagents-space-issue>`
 - V1 和 V2 都通过 [会话正文锁](../../src/server/session-transcript/lock.ts) 串行访问同一会话。每个会话在 `session-locks/guards/<id>.db` 上用独立 SQLite 连接执行 `BEGIN IMMEDIATE`，不写业务数据。关闭连接或进程被强制终止时，操作系统释放文件锁。保留空文件，运行中删除或替换会导致不同写入者锁住不同文件。正文锁内可以提交短索引事务，多会话操作按稳定 ID 顺序获取锁。
 - Rust 在启动时通过 `sessions-upgrade.guard` 串行化旧锁恢复和首次迁移。核实旧写入者已退出后，只对旧版 `sessions.lock` 和 `session-locks/<id>.jsonl.lock` 检查 Node 持有者。PID 已退出，或可读取的进程信息确认该 PID 已被无 Sidecar 标识的进程复用时，复核完整持有者标识再回收。缺少 owner 文件的旧正文目录锁沿用超龄回收规则。已确认无旧写入者且旧索引未变时，无须获取旧列表锁。仍有持有者且身份不明时保留保护。Node 读取正文前仍等待遗留目录锁释放。超时返回 `FileBusyError`，不以空历史覆盖原文。
 
-`SessionStore` 通过会话元数据固定正文格式。旧会话沿用 `sessions/`（V1），新建与 Fork 固定使用 `sessions-v2/`（V2），无自动迁移、双写或降级回退。V2 的实时视图、后台写入、截断与 DSH 日志对账详见 [`session_transcript_v2.md`](session_transcript_v2.md)。
+`SessionStore` 只在执行持有者激活会话时[按需转换 V1 正文](session_transcript_v2.md#存量会话按需升级)，保留 `sessions/` 原件。新建、Fork 及升级成功的会话读写 `sessions-v2/`，未转换的旧记录仍在列表中。预览、导出及 CLI 读取不触发转换。搜索、全局消息用量统计和自动记忆扫描只处理 V2。
 
 产品历史与 Runtime 原生存储各司其职：前者服务 UI 展示、搜索、列表与跨 Runtime 产品恢复，后者服务 SDK/CLI 续接、上下文连续性与分支能力，两者通过显式身份与回退边界对齐，互不替代。
 
@@ -334,7 +335,7 @@ Chat 挂载时必须明确配置同步方向，唯一依据是 Rust 锁内 `ensu
 | --- | --- |
 | `src/server/types/session.ts` | Session 元数据与消息类型定义 |
 | `src/shared/sessionPermissionCeiling.ts` | `SessionBirthOverrides` 与 4-tier 跨 Runtime 权限天花板 |
-| `src/server/SessionStore.ts` | 元数据、格式固定、V1 / V2 历史与事务性变更 |
+| `src/server/SessionStore.ts` | 元数据、按需升级、V1 / V2 历史与事务性变更 |
 | `src/server/session-engine/` | Product 绑定、Runtime 选择与统一 adapter 接口 |
 | `src/server/agent-session.ts` | `builtin` 公共外观层 |
 | `src/server/builtin-session/` | `builtin` 生命周期、队列、轮次、配置、历史、中断、能力与消息编解码 |

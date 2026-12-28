@@ -23,8 +23,12 @@ fn benchmark_v1_v2_indexing() {
                 index.reconcile(None).unwrap();
                 full_ms.push(start.elapsed().as_secs_f64() * 1000.0);
                 let result = index.search("recovery", 10).unwrap();
-                assert_eq!(result.total_count, 1);
-                assert_eq!(result.hits[0].session_id, "bench");
+                if version == 1 {
+                    assert_eq!(result.total_count, 0);
+                } else {
+                    assert_eq!(result.total_count, 1);
+                    assert_eq!(result.hits[0].session_id, "bench");
+                }
                 let start = std::time::Instant::now();
                 assert_eq!(index.reindex_one("bench").errors, 0);
                 unchanged_ms.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -168,18 +172,19 @@ fn v2_startup_reconciles_offline_changes_and_invalid_files_never_use_legacy() {
     let index = SessionIndex::new(dir.path().join("index"), dir.path().to_path_buf()).unwrap();
     index.reconcile(None).unwrap();
     assert_eq!(index.search("offlineunique", 10).unwrap().total_count, 1);
-    fs::write(&path, "invalid header\n").unwrap();
-    assert_eq!(index.reindex_one("first").errors, 1);
-    assert_eq!(index.search("offlineunique", 10).unwrap().total_count, 0);
-    fs::write(&path, initial("first", "g3", "versionedunique")).unwrap();
     fs::write(
         dir.path().join("sessions/first.jsonl"),
         "{\"id\":\"1\",\"role\":\"user\",\"content\":\"legacyunique\"}\n",
     )
     .unwrap();
+    fs::write(&path, "invalid header\n").unwrap();
     assert_eq!(index.reindex_one("first").errors, 1);
+    assert_eq!(index.search("offlineunique", 10).unwrap().total_count, 0);
     assert_eq!(index.search("legacyunique", 10).unwrap().total_count, 0);
-    assert_eq!(index.search("versionedunique", 10).unwrap().total_count, 0);
+    fs::write(&path, initial("first", "g3", "versionedunique")).unwrap();
+    assert_eq!(index.reindex_one("first").errors, 0);
+    assert_eq!(index.search("legacyunique", 10).unwrap().total_count, 0);
+    assert_eq!(index.search("versionedunique", 10).unwrap().total_count, 1);
 }
 
 /// Reopen the same derived index twice. Measure through the first successful

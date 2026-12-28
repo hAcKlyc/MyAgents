@@ -1,24 +1,25 @@
 use super::*;
+use crate::session_transcript::v2_fixture;
 use serde_json::json;
 
 fn fixture(bodies: &[&str]) -> (tempfile::TempDir, Arc<SessionIndex>, Vec<Value>) {
     let temp = tempfile::tempdir().unwrap();
-    fs::create_dir_all(temp.path().join("sessions")).unwrap();
+    fs::create_dir_all(temp.path().join("sessions-v2")).unwrap();
     let base = chrono::DateTime::parse_from_rfc3339("2026-09-01T00:00:00Z").unwrap();
     let metadata: Vec<_> = bodies
         .iter()
         .enumerate()
         .map(|(i, body)| {
             let id = format!("session-{i:04}");
-            fs::write(
-                temp.path().join("sessions").join(format!("{id}.jsonl")),
+            v2_fixture::write(
+                temp.path().join("sessions-v2").join(format!("{id}.jsonl")),
                 format!(
                     "{}\n",
                     json!({"id": format!("m-{i}"), "role": "user", "content": body})
                 ),
             )
             .unwrap();
-            json!({"id": id, "title": "Conversation", "agentDir": "/workspace",
+            json!({"id": id, "transcriptFormat":2, "title": "Conversation", "agentDir": "/workspace",
             "createdAt": base.to_rfc3339(),
             "lastActiveAt": (base + chrono::Duration::minutes(i as i64)).to_rfc3339(),
             "userTags": ["Alpha"], "providerEnvJson": "must-be-redacted"})
@@ -360,13 +361,14 @@ fn session_schema_upgrade_preserves_file_schema_version() {
     assert_eq!(super::super::super::schema::SCHEMA_VERSION, 3);
     let (temp, index, _) = fixture(&["needle"]);
     drop(index);
-    fs::write(temp.path().join("index/.schema_version"), "3").unwrap();
+    fs::write(temp.path().join("index/.schema_version"), "6").unwrap();
     let reopened = SessionIndex::new(temp.path().join("index"), temp.path().to_path_buf()).unwrap();
-    reopened.reconcile(None).unwrap();
+    // The transcript and metadata are unchanged. The old turn keys still need rebuilding.
+    assert_eq!(reopened.reconcile(None).unwrap().rebuilt, 1);
     assert_eq!(reopened.search("needle", 20).unwrap().total_count, 1);
     assert_eq!(
         fs::read_to_string(temp.path().join("index/.schema_version")).unwrap(),
-        "6"
+        "7"
     );
 }
 
@@ -467,8 +469,9 @@ async fn cli_scopes_groups_and_pages_evidence() {
     let (temp, index, meta) =
         fixture(&["ignored", "rollback upgrade", "ignored", "rollback upgrade"]);
     let write = |n, lines: Vec<Value>| {
-        fs::write(
-            temp.path().join(format!("sessions/session-{n:04}.jsonl")),
+        v2_fixture::write(
+            temp.path()
+                .join(format!("sessions-v2/session-{n:04}.jsonl")),
             lines
                 .iter()
                 .map(Value::to_string)
@@ -482,7 +485,7 @@ async fn cli_scopes_groups_and_pages_evidence() {
         0,
         vec![
             json!({"id":"u","role":"user","turnId":"a","content":"upgrade","timestamp":"2026-12-01T00:00:00Z"}),
-            json!({"id":"a","role":"assistant","turnId":"a","content":[{"type":"text","text":"rollback"},{"type":"thinking","thinking":"secret"}],"timestamp":"2026-12-02T00:00:00Z"}),
+            json!({"id":"a","role":"assistant","turnId":"a","content":[{"id":"block1","type":"text","text":"rollback"},{"id":"block2","type":"thinking","thinking":"secret"}],"timestamp":"2026-12-02T00:00:00Z"}),
             json!({"id":"b","role":"user","turnId":"b","content":"secret"}),
         ],
     );
@@ -543,8 +546,9 @@ async fn cli_history_benchmark() {
             );
             body.push('\n');
         }
-        fs::write(
-            temp.path().join(format!("sessions/session-{i:04}.jsonl")),
+        v2_fixture::write(
+            temp.path()
+                .join(format!("sessions-v2/session-{i:04}.jsonl")),
             body,
         )
         .unwrap();
@@ -610,8 +614,8 @@ async fn cli_evidence_filters_phrases_partial_and_title_only() {
         json!({"id":"4","role":"assistant","content":"[{\"type\":\"thinking\",\"text\":\"private\""}),
         json!({"id":"5","role":"user","content":"<system-reminder><myagents-session-event type=\"send.request\"><payload>handoff</payload></myagents-session-event></system-reminder>"}),
     ];
-    fs::write(
-        temp.path().join("sessions/session-0000.jsonl"),
+    v2_fixture::write(
+        temp.path().join("sessions-v2/session-0000.jsonl"),
         rows.iter()
             .map(Value::to_string)
             .collect::<Vec<_>>()
@@ -710,8 +714,9 @@ async fn cli_history_thirty_questions() {
         }
     }
     for (n, rows) in files.iter().enumerate() {
-        fs::write(
-            temp.path().join(format!("sessions/session-{n:04}.jsonl")),
+        v2_fixture::write(
+            temp.path()
+                .join(format!("sessions-v2/session-{n:04}.jsonl")),
             rows.iter()
                 .map(Value::to_string)
                 .collect::<Vec<_>>()
@@ -789,48 +794,47 @@ async fn cli_history_thirty_questions() {
 }
 
 #[tokio::test]
-async fn cli_legacy_snapshot_is_read_only_and_migration_replaces_old_evidence() {
-    let (temp, index, _) = fixture(&["ignored"]);
-    let path = temp.path().join("sessions/session-0000.jsonl");
-    fs::remove_file(&path).unwrap();
-    let json = path.with_extension("json");
+async fn cli_and_desktop_skip_legacy_until_the_targeted_upgrade_commits() {
+    let (temp, index, mut meta) = fixture(&["olivine"]);
+    let path = temp.path().join("sessions-v2/session-0000.jsonl");
+    let legacy = temp.path().join("sessions/session-0000.json");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
     let old = json!({"messages":[{"id":"old","role":"user","content":"olivine"}]}).to_string();
-    fs::write(&json, &old).unwrap();
-    index.reconcile(None).unwrap();
-    let query = |extra: Value| {
-        let mut req = json!({"owner":"user","allowed":["session-0000"],"scope":{"agentId":"agent","workspaceId":"p"},"query":"olivine"});
-        req.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        index.history(serde_json::from_value(req).unwrap())
+    fs::write(&legacy, &old).unwrap();
+    meta[0].as_object_mut().unwrap().remove("transcriptFormat");
+    meta[0]["title"] = json!("legacyonly");
+    write_metadata(temp.path(), &meta);
+    let query = || {
+        index.history(serde_json::from_value(json!({"owner":"user","allowed":["session-0000"],"scope":{"agentId":"agent","workspaceId":"p"},"query":"olivine"})).unwrap())
     };
-    let result = query(json!({})).await.unwrap();
-    assert_eq!(result["hits"][0]["chunks"][0]["messageId"], "old");
-    assert_eq!(fs::read_to_string(&json).unwrap(), old);
+    // A stale result must already be hidden before the watcher removes it.
+    assert_eq!(query().await.unwrap()["hits"], json!([]));
+    assert_eq!(index.search("olivine", 10).unwrap().total_count, 0);
+    fs::remove_file(&path).unwrap();
+    assert_eq!(index.reconcile(None).unwrap().deleted, 1);
+    assert_eq!(index.search("legacyonly", 10).unwrap().total_count, 0);
     assert!(!path.exists());
-    assert_eq!(
-        query(json!({"since":"2026-12-01T12:00Z"}))
-            .await
-            .unwrap_err(),
-        "SESSION_QUERY_INVALID"
-    );
-    fs::write(
+    v2_fixture::write(
         &path,
-        json!({"id":"new","role":"user","content":"zirconium"}).to_string(),
+        json!({"id":"new","role":"user","content":"olivine"}).to_string(),
     )
     .unwrap();
     index.reconcile(None).unwrap();
-    assert_eq!(query(json!({})).await.unwrap()["hits"], json!([]));
+    assert_eq!(index.search("olivine", 10).unwrap().total_count, 0);
+    meta[0]["transcriptFormat"] = json!(2);
+    write_metadata(temp.path(), &meta);
+    index.reconcile(None).unwrap();
     assert_eq!(
-        query(json!({"query":"zirconium"})).await.unwrap()["hits"][0]["chunks"][0]["messageId"],
+        query().await.unwrap()["hits"][0]["chunks"][0]["messageId"],
         "new"
     );
+    assert_eq!(fs::read_to_string(legacy).unwrap(), old);
 }
 
 #[tokio::test]
 async fn cli_minimum_message_cover_and_disjoint_windows_fit_on_one_page() {
     let (temp, index, _) = fixture(&["ignored"]);
-    let path = temp.path().join("sessions/session-0000.jsonl");
+    let path = temp.path().join("sessions-v2/session-0000.jsonl");
     let write = |parts: &[&str]| {
         let lines = parts
             .iter()
@@ -842,7 +846,7 @@ async fn cli_minimum_message_cover_and_disjoint_windows_fit_on_one_page() {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        fs::write(&path, lines).unwrap();
+        v2_fixture::write(&path, lines).unwrap();
         index.reconcile(None).unwrap();
     };
     let query = |q: &str| {
@@ -878,19 +882,20 @@ async fn cli_minimum_message_cover_and_disjoint_windows_fit_on_one_page() {
 }
 
 #[tokio::test]
-async fn cli_v1_append_across_restart_preserves_turn_and_message_order() {
+async fn cli_v2_append_across_restart_preserves_turn_and_message_order() {
     use std::io::Write;
     for explicit in [false, true] {
         let (temp, index, _) = fixture(&["first message"]);
-        let file = temp.path().join("sessions/session-0000.jsonl");
+        let file = temp.path().join("sessions-v2/session-0000.jsonl");
         let append = |id: &str, role: &str, content: &str| {
             let mut row = json!({"id":id,"role":role,"content":content});
             if explicit {
                 row["turnId"] = json!("turn");
             }
-            writeln!(
+            write!(
                 fs::OpenOptions::new().append(true).open(&file).unwrap(),
-                "{row}"
+                "{}",
+                v2_fixture::delta(if role == "user" { 2 } else { 3 }, &row.to_string())
             )
             .unwrap();
         };
@@ -902,7 +907,7 @@ async fn cli_v1_append_across_restart_preserves_turn_and_message_order() {
             Arc::new(SessionIndex::new(temp.path().join(name), temp.path().to_path_buf()).unwrap())
         };
         let resumed = open("index");
-        assert_eq!(resumed.reconcile(None).unwrap().updated, 1);
+        assert_eq!(resumed.reconcile(None).unwrap().rebuilt, 1);
         let rebuilt = open("rebuilt");
         rebuilt.reconcile(None).unwrap();
         let request = || {
@@ -925,6 +930,7 @@ async fn cli_unindexed_title_returns_safe_partial_page_until_reconciliation() {
     let mut fresh = meta[1].clone();
     fresh["id"] = json!("new");
     fresh["title"] = json!("zirconium");
+    v2_fixture::write(temp.path().join("sessions-v2/new.jsonl"), "").unwrap();
     meta.push(fresh);
     meta[1]["title"] = json!("zirconium");
     write_metadata(temp.path(), &meta);
@@ -972,8 +978,8 @@ async fn cli_rewound_empty_jsonl_keeps_title_and_has_no_body_hits() {
     let (temp, index, mut meta) = fixture(&["zirconium"]);
     meta[0]["title"] = json!("zirconium");
     write_metadata(temp.path(), &meta);
-    let path = temp.path().join("sessions/session-0000.jsonl");
-    fs::write(&path, "").unwrap();
+    let path = temp.path().join("sessions-v2/session-0000.jsonl");
+    v2_fixture::write(&path, "").unwrap();
     index.reconcile(None).unwrap();
     index.reconcile(None).unwrap();
     let search = |scope: Value| {
@@ -993,7 +999,7 @@ async fn cli_rewound_empty_jsonl_keeps_title_and_has_no_body_hits() {
         .unwrap();
     assert_eq!(body["coverage"], "indexed");
     assert_eq!(body["hits"], json!([]));
-    fs::write(
+    v2_fixture::write(
         path,
         "{\"id\":\"new\",\"role\":\"user\",\"content\":\"zirconium\"}\n",
     )
@@ -1023,10 +1029,10 @@ fn cli_and_get_use_the_same_visible_evidence_and_readable_ids() {
 }
 
 #[tokio::test]
-async fn cli_legacy_tail_matches_cold_read_and_recovers_after_repair() {
+async fn cli_v2_tail_matches_cold_read_and_recovers_after_repair() {
     use std::io::Write;
     let (temp, index, _) = fixture(&["upgrade"]);
-    let file = temp.path().join("sessions/session-0000.jsonl");
+    let file = temp.path().join("sessions-v2/session-0000.jsonl");
     let append = |text: &str| {
         fs::OpenOptions::new()
             .append(true)
@@ -1046,7 +1052,11 @@ async fn cli_legacy_tail_matches_cold_read_and_recovers_after_repair() {
         engine.reconcile(None).unwrap();
         engine
     };
-    append(r#"{"id":"reply","role":"assistant","content":"rollback""#);
+    let next = v2_fixture::delta(
+        2,
+        r#"{"id":"reply","role":"assistant","content":"rollback"}"#,
+    );
+    append(&next[..next.len() - 2]);
     index.reconcile(None).unwrap();
     let page = index.history(request("upgrade")).await.unwrap();
     assert_eq!(page["coverage"], "partial");
@@ -1055,21 +1065,21 @@ async fn cli_legacy_tail_matches_cold_read_and_recovers_after_repair() {
         page,
         open("cold-bad").history(request("upgrade")).await.unwrap()
     );
-    append("}");
+    append("}\n");
     index.reconcile(None).unwrap();
     let query = "upgrade rollback";
     let page = index.history(request(query)).await.unwrap();
-    assert_eq!(page["coverage"], "indexed");
+    assert_eq!(page["coverage"], "indexed", "{page}");
     assert_eq!(page["hits"][0]["chunks"][1]["messageId"], "reply");
     assert_eq!(page, open("cold").history(request(query)).await.unwrap());
     drop(index);
     let index = open("index");
     assert_eq!(page, index.history(request(query)).await.unwrap());
-    append("\n");
-    index.reconcile(None).unwrap();
-    assert_eq!(page, index.history(request(query)).await.unwrap());
-    append(r#"{"id":"end","role":"user","content":"azurite"}"#);
-    assert_eq!(index.reconcile(None).unwrap().updated, 1);
+    append(&v2_fixture::delta(
+        3,
+        r#"{"id":"end","role":"user","content":"azurite"}"#,
+    ));
+    assert_eq!(index.reconcile(None).unwrap().rebuilt, 1);
     assert_eq!(
         index.history(request("azurite")).await.unwrap()["hits"][0]["chunks"][0]["messageId"],
         "end"
@@ -1082,7 +1092,7 @@ async fn cli_legacy_tail_matches_cold_read_and_recovers_after_repair() {
     index.reconcile(None).unwrap();
     let page = index.history(request("azurite")).await.unwrap();
     assert_eq!(page["coverage"], "partial");
-    assert_eq!(page["hits"], json!([]));
+    assert_eq!(page["hits"][0]["chunks"][0]["messageId"], "end");
 }
 
 #[tokio::test]
@@ -1112,8 +1122,8 @@ async fn desktop_split_coverage_navigation_and_role_are_independent_of_title_cop
                 )
             })
             .collect::<String>();
-        fs::write(
-            dir.path().join("sessions").join(format!("{id}.jsonl")),
+        v2_fixture::write(
+            dir.path().join("sessions-v2").join(format!("{id}.jsonl")),
             data,
         )
         .unwrap();
@@ -1210,8 +1220,8 @@ async fn desktop_history_prototype_counts_and_occurrences() {
             }
         }
         let id = session["id"].as_str().unwrap();
-        fs::write(
-            dir.path().join("sessions").join(format!("{id}.jsonl")),
+        v2_fixture::write(
+            dir.path().join("sessions-v2").join(format!("{id}.jsonl")),
             data,
         )
         .unwrap();

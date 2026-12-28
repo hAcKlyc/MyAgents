@@ -5,9 +5,8 @@ import { normalizeMcpSelection, normalizeMcpSelectionField } from '../shared/mcp
  * Storage structure:
  * ~/.myagents/
  * ├── sessions.sqlite/       # Activated metadata database
- * └── sessions/
- *     ├── {session-id}.jsonl  # Messages in JSONL format (append-only)
- *     └── ...
+ * ├── sessions-v2/            # Product transcripts
+ * └── sessions/               # Retained legacy sources and fallback
  *
  * JSONL Benefits:
  * - O(1) append for new messages (no full file rewrite)
@@ -53,6 +52,7 @@ import {
 import { assertSessionIdResolved, captureRemoval, pendingRemovals, removalUnchanged, readMetadata, writeMetadata, type RemovalScope, type MetadataTransaction } from './session-index';
 import { workspacePathsEqual } from '../shared/workspacePath';
 import { ensureDirSync } from './utils/fs-utils';
+import { isLegacyMessage, parseLegacySnapshot, upgradeLegacyTranscriptLocked } from './session-transcript/legacy-upgrade';
 import { withTranscriptLock } from './session-transcript/lock';
 import { elapsedMs, emitPerfTrace, nowMs } from './utils/perf-trace';
 import { reconcileDshV2Assistant } from './session-engine/dsh-product-projection';
@@ -70,7 +70,7 @@ const SESSIONS_LOCK_DIR = join(MYAGENTS_DIR, 'session-locks');
 
 // Active instances belong to this Session Sidecar, never to a mounted Tab.
 const activeTranscripts = new Map<string, SessionTranscript>();
-const transcriptBindings = new Map<string, Promise<SessionTranscript>>();
+const transcriptBindings = new Map<string, Promise<SessionTranscript | undefined>>();
 const transcriptStatusListeners = new Set<(status: TranscriptSaveStatus) => void>();
 
 export function getActiveSessionTranscript(sessionId: string): SessionTranscript | undefined {
@@ -96,13 +96,12 @@ async function pathExists(path: string): Promise<boolean> {
 }
 
 async function sessionTranscriptFormat(metadata: SessionMetadata | null, sessionId: string): Promise<'legacy' | 'v2'> {
-    const [legacyJsonl, legacyJson, v2] = await Promise.all([
-        pathExists(getSessionFilePath(sessionId)), pathExists(getLegacySessionFilePath(sessionId)),
-        pathExists(getV2SessionFilePath(sessionId)),
-    ]);
+    const v2FileExists = await pathExists(getV2SessionFilePath(sessionId));
     const format = resolveTranscriptFormat({
         metadataExists: metadata !== null, transcriptFormat: metadata?.transcriptFormat,
-        legacyFileExists: legacyJsonl || legacyJson, v2FileExists: v2,
+        v2FileExists,
+        legacyFileExists: !v2FileExists && metadata?.transcriptFormat === 2
+            && (await pathExists(getSessionFilePath(sessionId)) || await pathExists(getLegacySessionFilePath(sessionId))),
     });
     if (format === 'legacy' || format === 'v2') return format;
     throw new TranscriptStorageError('invalid-history', `Session transcript format: ${format}`);
@@ -111,7 +110,7 @@ async function sessionTranscriptFormat(metadata: SessionMetadata | null, session
 function withV2FileLock<T>(metadata: SessionMetadata, run: () => Promise<T>, birth = false): Promise<T> {
     return withSessionFileLock(metadata.id, async () => {
         if (birth && getActiveSessionTranscript(metadata.id)?.isUnpublishedBirth) assertSessionIdResolved(metadata.id);
-        assertSingleSource(metadata.id, true);
+        assertTranscriptSource(metadata.id, true);
         return run();
     });
 }
@@ -220,11 +219,20 @@ export async function activateSessionTranscript(sessionId: string): Promise<Sess
         if (active.isRevoked) throw new Error('Session binding has been revoked');
         return active;
     }
-    const metadata = getSessionMetadata(sessionId);
-    if (!metadata || metadata.transcriptFormat === undefined) return undefined;
     const binding = transcriptBindings.get(sessionId);
     if (binding) return binding;
+    const initial = getSessionMetadata(sessionId);
+    if (!initial) return undefined;
+    // Only the execution owner may switch formats, before issuing a cursor.
+    // A Global export or preview must never invalidate a live V1 fallback.
     const reading = withSessionFileLock(sessionId, async () => {
+        let metadata = initial;
+        if (metadata.transcriptFormat === undefined) {
+            await upgradeLegacyTranscriptLocked(MYAGENTS_DIR, sessionId);
+            const current = getSessionMetadata(sessionId);
+            if (!current || current.transcriptFormat === undefined) return undefined;
+            metadata = current;
+        }
         let decoded: DecodedTranscript | undefined;
         let incomplete = false;
         let recoverBirth = false;
@@ -244,11 +252,12 @@ export async function activateSessionTranscript(sessionId: string): Promise<Sess
             incomplete = !recoverBirth;
             if (incomplete) console.warn('[SessionStore] Cannot fully restore V2 history', { sessionId, invalidHistory });
         }
-        return { decoded, incomplete, recoverBirth };
+        return { metadata, decoded, incomplete, recoverBirth };
     });
     // Adopt the actual read; a slow or temporarily inaccessible file is not corrupt.
-    const task = (async () => {
-        const result = await reading;
+    const task = reading.then(result => {
+        if (!result) return undefined;
+        const { metadata } = result;
         let recovery: Partial<SessionMetadata> | undefined;
         if (metadata.pendingConversationMutation) {
             const intent = metadata.pendingConversationMutation;
@@ -266,7 +275,7 @@ export async function activateSessionTranscript(sessionId: string): Promise<Sess
                 throw new TranscriptStorageError('invalid-history', 'Pending conversation mutation generation is ambiguous');
             }
         }
-        const transcript = createActiveTranscript(recovery ? { ...metadata, ...recovery } : metadata, 'recoverBirth' in result && result.recoverBirth === true, result.decoded, result.incomplete);
+        const transcript = createActiveTranscript(recovery ? { ...metadata, ...recovery } : metadata, result.recoverBirth, result.decoded, result.incomplete);
         // Interrupted streaming markers in a recovered prefix are display
         // corrections only. Opening old history must not enqueue a new save.
         const adopt = (operation: TranscriptOperation) => {
@@ -317,7 +326,7 @@ export async function activateSessionTranscript(sessionId: string): Promise<Sess
             if (turn.status === 'running') adopt({ kind: 'turn-update', turn: { ...turn, status: 'interrupted' } });
         }
         return transcript;
-    })();
+    });
     transcriptBindings.set(sessionId, task);
     try { return await task; } finally { transcriptBindings.delete(sessionId); }
 }
@@ -433,12 +442,6 @@ function getLegacySessionFilePath(sessionId: string): string {
     return join(SESSIONS_DIR, `${sessionId}.json`);
 }
 
-function isLegacyMessage(value: unknown): value is SessionMessage {
-    if (!value || typeof value !== 'object') return false;
-    const { role, content } = value as Partial<SessionMessage>;
-    return (role === 'user' || role === 'assistant') && typeof content === 'string';
-}
-
 function readJsonlSnapshot(filePath: string): {
     messages: SessionMessage[];
     hasMalformedRows: boolean;
@@ -526,22 +529,22 @@ function cursorMatches(
         && sameTranscriptFileIdentity(cursor[transcriptCursorState].file, file);
 }
 
-// Called under the same per-session lock as the mutation. A conflicting
-// source must not settle a rewind, trigger a purge, or accept a late append.
-function assertSingleSource(sessionId: string, v2 = false): void {
+// Recheck under the mutation lock. An existing V2 owns only its own file.
+// A fresh V2 birth may not take over a name with just a legacy history.
+function assertTranscriptSource(sessionId: string, v2 = false): void {
     const exists = (path: string) => !!statSync(path, { throwIfNoEntry: false });
-    const conflict = v2
-        ? exists(getSessionFilePath(sessionId)) || exists(getLegacySessionFilePath(sessionId))
-        : exists(getV2SessionFilePath(sessionId))
-            || (exists(getSessionFilePath(sessionId)) && exists(getLegacySessionFilePath(sessionId)));
-    if (conflict) {
-        if (v2) throw new TranscriptStorageError('invalid-history', 'Conflicting legacy history');
+    const v2FileExists = exists(getV2SessionFilePath(sessionId));
+    if (v2) {
+        if (!v2FileExists && (exists(getSessionFilePath(sessionId)) || exists(getLegacySessionFilePath(sessionId)))) {
+            throw new TranscriptStorageError('invalid-history', 'Conflicting legacy history');
+        }
+    } else if (v2FileExists || (exists(getSessionFilePath(sessionId)) && exists(getLegacySessionFilePath(sessionId)))) {
         throw new MalformedSessionTranscriptError(sessionId);
     }
 }
 
 function readSessionMessagesForMutation(sessionId: string): SessionMessage[] {
-    assertSingleSource(sessionId);
+    assertTranscriptSource(sessionId);
     const jsonlPath = getSessionFilePath(sessionId);
     if (existsSync(jsonlPath)) {
         const snapshot = readJsonlSnapshot(jsonlPath);
@@ -577,34 +580,9 @@ function atomicRewriteSessionMessages(sessionId: string, messages: SessionMessag
     }
 }
 
-function readMessagesFromLegacyJson(filePath: string): SessionMessage[] {
-    if (!existsSync(filePath)) {
-        return [];
-    }
-
-    const content = readFileSync(filePath, 'utf-8');
-    const data = JSON.parse(content) as { messages?: unknown } | null;
-    if (!Array.isArray(data?.messages) || !data.messages.every(isLegacyMessage)) {
-        throw new Error('Malformed legacy session messages');
-    }
-    return data.messages;
-}
-
-export function sessionHasUserMessages(sessionId: string): boolean {
-    const jsonlPath = getSessionFilePath(sessionId);
-    if (existsSync(jsonlPath)) {
-        const content = readFileSync(jsonlPath, 'utf-8');
-        const lines = content.split('\n').filter(line => line.trim());
-        for (const line of lines) {
-            const msg = JSON.parse(line) as { role?: unknown };
-            if (msg.role === 'user') {
-                return true;
-            }
-        }
-    }
-
-    const legacyPath = getLegacySessionFilePath(sessionId);
-    return readMessagesFromLegacyJson(legacyPath).some(msg => msg.role === 'user');
+function readMessagesFromLegacyJson(sessionId: string, metadata: SessionMetadata | null): SessionMessage[] {
+    const path = getLegacySessionFilePath(sessionId);
+    return existsSync(path) ? parseLegacySnapshot(readFileSync(path), sessionId, metadata) : [];
 }
 
 function hasPositiveNumber(value: unknown): boolean {
@@ -661,7 +639,9 @@ export function isLegacyPreQueryManagedCodexDraft(session: SessionMetadata): boo
     if (session.runtimeUsageTotals) return false;
     if (statsShowActivity(session.stats)) return false;
     try {
-        return !sessionHasUserMessages(session.id);
+        // Match Rust visibility without loading historical bodies during listing.
+        return [getSessionFilePath(session.id), getLegacySessionFilePath(session.id)]
+            .every(path => !statSync(path, { throwIfNoEntry: false })?.size);
     } catch {
         return false;
     }
@@ -686,15 +666,16 @@ function migrateToJsonl(sessionId: string): SessionMessage[] {
     // snapshot would let a later append create a JSONL that masks intact legacy
     // history. The atomic rewrite keeps the legacy file authoritative until a
     // complete JSONL has been published.
-    const messages = readMessagesFromLegacyJson(legacyPath);
+    const messages = readMessagesFromLegacyJson(sessionId, getSessionMetadata(sessionId));
 
     if (messages.length > 0) {
         atomicRewriteSessionMessages(sessionId, messages);
         console.log(`[SessionStore] Migrated ${messages.length} messages to JSONL: ${sessionId}`);
     }
 
-    unlinkSync(legacyPath);
-    console.log(`[SessionStore] Removed legacy JSON file: ${sessionId}`);
+    // A fallback writer needs a single live JSONL. Archive the snapshot
+    // verbatim, including fields that the old append format cannot represent.
+    renameSync(legacyPath, legacyPath + '.' + randomUUID() + '.bak');
     return messages;
 }
 
@@ -1239,10 +1220,13 @@ async function finishSessionRemoval(id: string): Promise<void> {
 }
 
 async function writeRemovalMetadata<T>(
-    id: string, scope: RemovalScope, work: (tx: MetadataTransaction, reserve: () => void) => T,
+    id: string, scope: RemovalScope, work: (tx: MetadataTransaction, reserve: (owner: SessionMetadata) => void) => T,
 ): Promise<T> {
     const removal = await captureRemoval(id, scope);
-    return writeMetadata(tx => work(tx, () => {
+    return writeMetadata(tx => work(tx, owner => {
+        // DSH cleanup includes attachments. The persisted 'fork' scope covers
+        // V2 plus attachments without unlinking an independent legacy copy.
+        if (scope === 'all' && owner.transcriptFormat === 2) removal.scope = 'fork';
         tx.reserveRemoval(removal);
         tx.afterCommit(() => finishSessionRemoval(id));
     }));
@@ -1288,20 +1272,20 @@ async function deleteSessionOwned(
         if (intent.kind === 'user-delete' && isSystemMaintenanceSession(metadata)) return { deleted: false, reason: 'protected-session' };
         // Rollback and admission decide synchronously on this same instance.
         // Keep the lifecycle fence until the operation has actually settled.
-        try { assertSingleSource(sessionId, true); }
+        try { assertTranscriptSource(sessionId, true); }
         catch { return { deleted: false, reason: 'precondition-failed' }; }
         const outstanding = active?.revoke() ?? Promise.resolve();
         const deletion = outstanding.then(() => withSessionFileLock(sessionId, () => writeRemovalMetadata(sessionId, v2Scope, (tx, reserve): SessionDeleteResult => {
             const all = tx.select([sessionId]);
 
-            assertSingleSource(sessionId, true);
+            assertTranscriptSource(sessionId, true);
             const disk = all.find(row => row.id === sessionId);
             if (disk && (disk.transcriptFormat !== 2 || disk.createdAt !== metadata.createdAt)) return { deleted: false, reason: 'precondition-failed' };
             if (intent.kind === 'prepared-materialization-rollback' && disk && (
                 disk.materializationState !== 'prepared' || disk.materializationSourceSessionId !== intent.sourceSessionId
             )) return { deleted: false, reason: 'precondition-failed' };
             tx.save([]);
-            reserve();
+            reserve(metadata);
             // Retain the revoked in-process identity until this Sidecar exits.
             return { deleted: true };
         }))).catch((error): SessionDeleteResult => {
@@ -1331,7 +1315,7 @@ async function deleteSessionOwned(
             const legacyFile = getLegacySessionFilePath(sessionId);
             const hasJsonl = existsSync(jsonlFile);
             const hasLegacyData = existsSync(legacyFile);
-            assertSingleSource(sessionId);
+            assertTranscriptSource(sessionId);
 
             switch (intent.kind) {
                 case 'user-delete':
@@ -1369,7 +1353,7 @@ async function deleteSessionOwned(
 
             tx.save([]);
 
-            reserve();
+            reserve(current);
             return { deleted: true };
         }));
     } catch (error) {
@@ -1396,7 +1380,7 @@ function pathsReferToSameFile(firstPath: string, secondPath: string): boolean {
 }
 
 function loadSessionTranscriptLocked(sessionId: string): SessionTranscriptSnapshot {
-    assertSingleSource(sessionId);
+    assertTranscriptSource(sessionId);
     const filePath = getSessionFilePath(sessionId);
     if (!existsSync(filePath) && existsSync(getLegacySessionFilePath(sessionId))) {
         migrateToJsonl(sessionId);
@@ -1605,8 +1589,10 @@ export async function withSessionReadSource<T>(sessionId: string,
 }
 
 /** Read-only history surfaces must never trigger lazy JSON migration. */
-export function historyFileStamp(id: string) {
-    return JSON.stringify([getV2SessionFilePath(id), getSessionFilePath(id), getLegacySessionFilePath(id)]
+export function historyFileStamp(id: string, format?: number) {
+    const paths = [getV2SessionFilePath(id)];
+    if (format !== 2) paths.push(getSessionFilePath(id), getLegacySessionFilePath(id));
+    return JSON.stringify(paths
         .map(path => {
             const info = statSync(path, { throwIfNoEntry: false });
             return info ? [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs] : null;
@@ -1649,7 +1635,7 @@ async function readStoredSessionSource(metadata: SessionMetadata): Promise<Sessi
     const jsonlPath = getSessionFilePath(sessionId);
     const legacyPath = getLegacySessionFilePath(sessionId);
 
-    // A detail, export or search read never migrates or removes source files.
+    // Observers and failed upgrades retain the original read-only V1 path.
     try {
         if (await pathExists(jsonlPath)) {
             const snapshot = readJsonlSnapshot(jsonlPath);
@@ -1657,7 +1643,7 @@ async function readStoredSessionSource(metadata: SessionMetadata): Promise<Sessi
             return { metadata: incomplete ? { ...metadata, transcriptRecovery: 'incomplete' } : metadata,
                 rows: { messages: snapshot.messages } };
         }
-        return { metadata, rows: { messages: readMessagesFromLegacyJson(legacyPath) } };
+        return { metadata, rows: { messages: readMessagesFromLegacyJson(sessionId, metadata) } };
     } catch {
         return { metadata: { ...metadata, transcriptRecovery: 'unavailable' }, rows: { messages: [] } };
     }
@@ -2637,7 +2623,7 @@ export async function beginDshDeleteMutation(input: {
                 const index = all.findIndex(session => session.id === input.sessionId);
                 const current = index >= 0 ? all[index] : undefined;
                 if (!current) return dshMutationFailure('precondition_failed', 'The DSH Session is unavailable');
-                assertSingleSource(input.sessionId, current.transcriptFormat === 2);
+                assertTranscriptSource(input.sessionId, current.transcriptFormat === 2);
                 const existing = exactPendingDshMutation(current, input.clientMutationId);
                 if (existing?.kind === 'dsh-delete') return { success: true, value: existing };
                 if (
@@ -2762,8 +2748,8 @@ export async function deleteCommittedDshProduct(input: {
             all.splice(index, 1);
             writeDshSessionsIndex(tx, all, input.sessionId);
             tx.afterCommit(() => { activeTranscripts.delete(input.sessionId); });
-            assertSingleSource(input.sessionId, current.transcriptFormat === 2);
-            reserve();
+            assertTranscriptSource(input.sessionId, current.transcriptFormat === 2);
+            reserve(current);
             return { success: true, value: { deleted: true } };
         }));
     } catch (error) {
@@ -3101,8 +3087,8 @@ export async function abortDshForkProduct(input: {
                 if (target) all.splice(targetIndex, 1);
                 writeDshSessionsIndex(tx, all, input.sourceSessionId);
                 if (target) {
-                    assertSingleSource(target.id, target.transcriptFormat === 2);
-                    reserve();
+                    assertTranscriptSource(target.id, target.transcriptFormat === 2);
+                    reserve(target);
                 }
                 return { success: true, value: updatedSource };
             }),
@@ -3581,7 +3567,7 @@ export async function commitBuiltinConversationRewind(input: {
 
     try {
         return await withSessionFileLock(input.sessionId, async () => {
-            assertSingleSource(input.sessionId);
+            assertTranscriptSource(input.sessionId);
             const filePath = getSessionFilePath(input.sessionId);
             const currentFile = getTranscriptFileIdentity(filePath);
             if (!cursorMatches(input.sessionId, input.cursor, currentFile)) {
@@ -3814,7 +3800,7 @@ export async function appendSessionMessages(
     const filePath = getSessionFilePath(sessionId);
     try {
         return await withSessionFileLock(sessionId, async () => {
-            assertSingleSource(sessionId);
+            assertTranscriptSource(sessionId);
             const before = cursor[transcriptCursorState].file;
             const previous = cursor[transcriptCursorState].turnSummary;
             const priorAckLimit = cursor[transcriptCursorState].lastUserHeartbeatAckLimit;
@@ -4043,7 +4029,7 @@ export async function mutateSessionTranscript(
     const filePath = getSessionFilePath(sessionId);
     try {
         return await withSessionFileLock(sessionId, async () => {
-            assertSingleSource(sessionId);
+            assertTranscriptSource(sessionId);
             const current = getTranscriptFileIdentity(filePath);
             if (!cursorMatches(sessionId, cursor, current)) {
                 return { ok: false, reason: 'stale-cursor', error: 'Session transcript changed after the cursor was issued' };

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { insertLegacyRow, createLegacySession } from '../__tests__/fixtures/session-store';
 import type { SessionMessage, SessionMetadata } from '../types/session';
+import fixtures from '../../shared/fixtures/session-transcript-v2.json';
 import { transcriptMessages } from '../../shared/sessionTranscript';
 
 const testState = vi.hoisted(() => ({ home: '', failSyncStorage: false, beforeTranscriptPublish: undefined as undefined | (() => Promise<void>) }));
@@ -104,6 +105,8 @@ describe('SessionStore V2 ownership and compatibility', () => {
     const fork = createSessionMetadata('/workspace');
     await store.publishForkSession(fork, prefix, metadata.id);
     expect(store.getSessionMetadata(fork.id)).toMatchObject(firstSummary);
+    // Only the owner opening the source may upgrade it.
+    expect((await store.activateSessionTranscript(metadata.id))?.metadata.transcriptFormat).toBe(2);
     const { cursor } = await store.loadSessionTranscript(metadata.id);
     expect((await store.mutateSessionTranscript(metadata.id, cursor, {
       kind: 'builtin-rewind', targetMessageId: 'query-0', targetMessageCount: rewindIndex,
@@ -550,6 +553,7 @@ describe('SessionStore V2 ownership and compatibility', () => {
       await expect(readFile(join(testState.home, '.myagents', 'sessions-v2', `${target.id}.jsonl`))).rejects.toMatchObject({ code: 'ENOENT' });
     };
     await store.publishForkSession(target, rows, legacy.id);
+    expect(store.getSessionMetadata(legacy.id)?.transcriptFormat).toBeUndefined();
     expect(store.isHistoryVisibleSession(store.getSessionMetadata(target.id)!)).toBe(true);
     expect(store.getSessionMetadata(target.id)?.projectId).toBe('project-before-promotion');
     expect((await store.getSessionData(target.id))?.messages).toEqual(rows);
@@ -654,6 +658,187 @@ describe('SessionStore V2 ownership and compatibility', () => {
     expect(await store.deleteSession(metadata.id, { kind: 'prepared-materialization-rollback', sourceSessionId: 'pending-test' })).toEqual({ deleted: true });
     expect(await store.claimPreparedSessionForTurnAdmission(metadata.id, 'pending-test', {})).toEqual({ status: 'not-found' });
     expect(store.getSessionMetadata(metadata.id)).toBeNull();
+  });
+
+  it.each(['jsonl', 'json'])('upgrades a selected V1 .%s once, keeps the source, then appends only to V2', async ext => {
+    const meta = await createLegacySession(store, '/workspace', { projectId: 'p', title: 'kept' });
+    owned.push(meta.id);
+    const original = [
+      { id: 'u', role: 'user', timestamp: '2026-01-01', content: '问', attachments: [{ name: 'kept.txt' }] },
+      { id: 'a', role: 'assistant', timestamp: '2026-01-02', content: JSON.stringify([{ type: 'text', text: '回答' }]) },
+    ];
+    const source = join(testState.home, '.myagents/sessions', meta.id + '.' + ext);
+    const target = join(testState.home, '.myagents/sessions-v2', meta.id + '.jsonl');
+    const bytes = ext === 'json' ? JSON.stringify({ messages: original }) : original.map(m => JSON.stringify(m)).join('\n');
+    await writeFile(source, bytes);
+    expect(store.getAllSessionMetadata()[0].transcriptFormat).toBeUndefined();
+    expect(await store.withSessionReadSource(meta.id, format => format)).toBeUndefined();
+    await expect(readFile(target)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const active = await store.activateSessionTranscript(meta.id);
+    expect(active?.metadata).toMatchObject({ id: meta.id, projectId: 'p', title: 'kept', transcriptFormat: 2 });
+    const data = await store.getSessionData(meta.id);
+    expect(data?.messages[0]).toMatchObject(original[0]);
+    expect(JSON.parse(data!.messages[1].content)[0]).toMatchObject({ type: 'text', text: '回答' });
+    const { cursor } = await store.loadSessionTranscript(meta.id);
+    expect((await store.appendSessionMessages(meta.id, cursor, [
+      { id: 'new', role: 'user', content: 'after', timestamp: 't' },
+    ])).ok).toBe(true);
+    await store.releaseSessionTranscriptForBinding(meta.id);
+    const published = await readFile(target);
+    expect((await store.activateSessionTranscript(meta.id))?.writer.projection.messages.size).toBe(3);
+    expect(await readFile(target)).toEqual(published);
+    expect(await readFile(source, 'utf8')).toBe(bytes);
+  });
+
+  it('keeps cold preview read-only and invalidates it when the owner upgrades', async () => {
+    const { localHistoryWindow } = await import('../history-window');
+    const row = await createLegacySession(store, '/workspace');
+    const file = join(testState.home, '.myagents/sessions', row.id + '.jsonl');
+    await writeFile(file, '{"id":"u","role":"user","content":"readable"}\n');
+    const result = await localHistoryWindow(row.id, { sessionId: row.id });
+    expect(result.window?.rows[0].id).toBe('u');
+    expect(store.getSessionMetadata(row.id)?.transcriptFormat).toBeUndefined();
+    owned.push(row.id);
+    await store.activateSessionTranscript(row.id);
+    const version = result.window!.version;
+    await expect(localHistoryWindow(row.id, { sessionId: row.id, version })).rejects.toThrow('SESSION_HISTORY_CHANGED');
+  });
+
+  it('blocks concurrent owner activations until publication and preserves concurrent metadata', async () => {
+    const row = await createLegacySession(store, '/workspace');
+    owned.push(row.id);
+    await writeFile(join(testState.home, '.myagents/sessions', row.id + '.jsonl'), '{"role":"user","content":"old"}\n');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const publish = vi.fn(async () => { entered.resolve(); await release.promise; });
+    testState.beforeTranscriptPublish = publish;
+    const first = store.activateSessionTranscript(row.id);
+    await entered.promise;
+    const ready = vi.fn();
+    const owner = store.activateSessionTranscript(row.id).then(ready);
+    try {
+      await store.updateSessionMetadata(row.id, { title: 'renamed' });
+      expect(store.getSessionMetadata(row.id)?.transcriptFormat).toBeUndefined();
+      expect(store.getActiveSessionTranscript(row.id)).toBeUndefined();
+      expect(ready).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+    }
+    const active = await first;
+    await owner;
+    expect(ready).toHaveBeenCalledWith(active);
+    expect(ready).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+    expect(store.getActiveSessionTranscript(row.id)?.metadata).toMatchObject({ transcriptFormat: 2, title: 'renamed' });
+  });
+
+  it('binds a metadata-only legacy session to V2 before its first write', async () => {
+    const row = await createLegacySession(store, '/workspace');
+    owned.push(row.id);
+    const active = await store.activateSessionTranscript(row.id);
+    expect(active?.metadata.transcriptFormat).toBe(2);
+    const { cursor } = await store.loadSessionTranscript(row.id);
+    expect((await store.appendSessionMessages(row.id, cursor, [
+      { id: 'first', role: 'user', content: 'hello', timestamp: 't' },
+    ])).ok).toBe(true);
+    await store.releaseSessionTranscriptForBinding(row.id);
+    expect((await store.getSessionData(row.id))?.messages.map(m => m.id)).toEqual(['first']);
+    expect(await readdir(join(testState.home, '.myagents/sessions'))).toEqual([]);
+  });
+
+  it.each(['stopped', 'error'] as const)('retains a V1 assistant %s result without inventing turn IDs', async terminalStatus => {
+    const { readLatestSessionResult } = await import('../session-observation');
+    const row = await createLegacySession(store, '/workspace');
+    owned.push(row.id);
+    const message = { id: 'reply', role: 'assistant', content: 'unfinished', timestamp: 't', completionState: 'partial', terminalStatus };
+    await writeFile(join(testState.home, '.myagents/sessions', row.id + '.jsonl'), JSON.stringify(message));
+    await store.activateSessionTranscript(row.id);
+    await store.releaseSessionTranscriptForBinding(row.id);
+    expect(await readLatestSessionResult(row.id)).toMatchObject({ text: 'unfinished', source: 'history', terminalStatus });
+  });
+
+  it.each(fixtures.legacySnapshots)('checks legacy JSON ownership on read, upgrade and fallback %j', async ({ snapshot, accepted }) => {
+    const row = await createLegacySession(store, '/workspace', { projectId: 'project' });
+    const file = join(testState.home, '.myagents/sessions', row.id + '.json');
+    const bytes = JSON.stringify({ ...snapshot, messages: [{ id: 'foreign', role: 'user', content: 'foreign' }] });
+    await writeFile(file, bytes);
+    if (accepted) {
+      owned.push(row.id);
+      expect((await store.getSessionData(row.id))?.messages).toHaveLength(1);
+      expect((await store.activateSessionTranscript(row.id))?.metadata.transcriptFormat).toBe(2);
+      expect(await readFile(file, 'utf8')).toBe(bytes);
+      return;
+    }
+    expect((await store.getSessionData(row.id))?.transcriptRecovery).toBe('unavailable');
+    expect(await store.activateSessionTranscript(row.id)).toBeUndefined();
+    await expect(store.loadSessionTranscript(row.id)).rejects.toThrow();
+    expect(await readFile(file, 'utf8')).toBe(bytes);
+    expect(store.getSessionMetadata(row.id)?.transcriptFormat).toBeUndefined();
+    await expect(readFile(join(testState.home, '.myagents/sessions-v2', row.id + '.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('preserves the exact JSON snapshot when the fallback writer needs JSONL', async () => {
+    const row = await createLegacySession(store, '/workspace', { projectId: 'same' });
+    const dir = join(testState.home, '.myagents/sessions');
+    const bytes = JSON.stringify({ id: row.id, projectId: 'same', agentDir: '/old', extra: 42,
+      messages: [{ id: 'one', role: 'user', content: 'old' }] });
+    await writeFile(join(dir, row.id + '.json'), bytes);
+    testState.beforeTranscriptPublish = async () => { throw Error('volume busy'); };
+    expect(await store.activateSessionTranscript(row.id)).toBeUndefined();
+    const snapshot = await store.loadSessionTranscript(row.id);
+    expect(snapshot.messages.map(m => m.id)).toEqual(['one']);
+    const original = (await readdir(dir)).find(name => name.startsWith(row.id + '.json.') && name.endsWith('.bak'));
+    expect(original).toBeDefined();
+    expect(await readFile(join(dir, original!), 'utf8')).toBe(bytes);
+  });
+
+  it('keeps the fallback writer usable after failed publication and upgrades on next activation', async () => {
+    const row = await createLegacySession(store, '/workspace');
+    owned.push(row.id);
+    const file = join(testState.home, '.myagents/sessions', row.id + '.jsonl');
+    await writeFile(file, '{"id":"u","role":"user","timestamp":"t","content":"old"}\n');
+    testState.beforeTranscriptPublish = async () => { throw new Error('simulated volume error'); };
+    expect(await store.activateSessionTranscript(row.id)).toBeUndefined();
+    expect(store.getSessionMetadata(row.id)?.transcriptFormat).toBeUndefined();
+    const { cursor } = await store.loadSessionTranscript(row.id);
+    testState.beforeTranscriptPublish = undefined;
+    expect((await store.appendSessionMessages(row.id, cursor, [
+      { id: 'fallback', role: 'user', content: 'kept', timestamp: 't' },
+    ])).ok).toBe(true);
+    expect(await readdir(join(testState.home, '.myagents/sessions-v2'))).toEqual([]);
+    const restored = await store.activateSessionTranscript(row.id);
+    expect([...restored!.writer.projection.messages.keys()]).toEqual(['u', 'fallback']);
+  });
+
+  it('adopts an interrupted V2 publication without rewriting either file or choosing a newer V1', async () => {
+    const row = await createLegacySession(store, '/workspace');
+    owned.push(row.id);
+    const file = join(testState.home, '.myagents/sessions', row.id + '.jsonl');
+    const target = join(testState.home, '.myagents/sessions-v2', row.id + '.jsonl');
+    await writeFile(file, '{"id":"u","role":"user","content":"original"}\n');
+    failWrites(testState.home, true);
+    expect(await store.activateSessionTranscript(row.id)).toBeUndefined();
+    expect(store.getSessionMetadata(row.id)?.transcriptFormat).toBeUndefined();
+    const published = await readFile(target);
+    failWrites(testState.home, false);
+    await writeFile(file, '{"id":"u","role":"user","content":"different"}\n');
+    const active = await store.activateSessionTranscript(row.id);
+    expect(active?.writer.projection.messages.get('u')?.content).toBe('original');
+    expect(await readFile(target)).toEqual(published);
+    expect(await readFile(file, 'utf8')).toContain('different');
+  });
+
+  it.each(['broken', 'duplicate'])('does not publish a partial conversion over a %s source', async kind => {
+    const row = await createLegacySession(store, '/workspace');
+    const file = join(testState.home, '.myagents/sessions', row.id + '.jsonl');
+    const valid = '{"id":"u","role":"user","content":"original"}';
+    const source = valid + '\n' + (kind === 'broken' ? '{' : valid);
+    await writeFile(file, source);
+    expect(await store.activateSessionTranscript(row.id)).toBeUndefined();
+    expect(store.getSessionMetadata(row.id)?.transcriptFormat).toBeUndefined();
+    expect(await readFile(file, 'utf8')).toBe(source);
+    await expect(readFile(join(testState.home, '.myagents/sessions-v2', row.id + '.jsonl'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('preserves the legacy writer and refuses to reinterpret conflicting V2 evidence', async () => {

@@ -335,7 +335,8 @@ pub(super) fn read_eligible_metadata(
     Ok(sessions
         .into_iter()
         .filter(|s| {
-            crate::session_visibility::is_history_visible_session(s, &sessions_dir)
+            crate::session_transcript::is_indexed_v2(s)
+                && crate::session_visibility::is_history_visible_session(s, &sessions_dir)
                 && tag.map_or(true, |t| crate::session_tags::session_has_user_tag(s, t))
                 && scope.as_ref().map_or(true, |paths| {
                     paths.contains(&crate::cron_task::normalize_path(metadata_text(

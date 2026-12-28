@@ -1448,7 +1448,7 @@ function isGenericSessionTitle(title: string | undefined): boolean {
 }
 
 async function normalizeSessionListPreview(meta: SessionMetadata): Promise<SessionMetadata> {
-  if (!isGenericSessionTitle(meta.title)) return meta;
+  if (meta.transcriptFormat !== 2 || !isGenericSessionTitle(meta.title)) return meta;
   if (!meta.runtime || meta.runtime === 'builtin') return meta;
 
   const data = (await getSessionData(meta.id));
@@ -3739,7 +3739,7 @@ async function main() {
           const cutoff = now - rangeDays * 86400_000;
           const sessions: SessionData[] = [];
           for (const session of allSessions) {
-            if (isHistoryVisibleSession(session)) sessions.push(await getSessionDataFromMetadata(session));
+            if (session.transcriptFormat === 2 && isHistoryVisibleSession(session)) sessions.push(await getSessionDataFromMetadata(session));
           }
           const stats = aggregateGlobalUsageStats(sessions, cutoff);
 

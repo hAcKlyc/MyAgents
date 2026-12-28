@@ -51,7 +51,7 @@ export interface SessionMetadata {
   /** Opaque hashes of logical executions that may have changed a website. Owned by SessionStore. */
   pendingBrowserExecutions?: string[];
   id: string;
-  /** Set only by the creation owner. Absence is the existing V1 contract. */
+  /** Set at creation or by the one-way V1 upgrade. Absence denotes V1. */
   transcriptFormat?: 2;
   agentDir: string;
   /** Stable product ownership even after this Session's primary directory changes role. */

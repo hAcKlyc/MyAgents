@@ -261,7 +261,7 @@ export async function localHistoryWindow(id: string, raw?: HistoryWindowRequest,
   if (!input.verify && input.version && selection?.id === id && selection.version === input.version) {
     // Reading only replay state flushes pending live events without copying
     // all messages. Check the file stamp afterwards in case the flush wrote it.
-    if (selection.revision !== currentRevision() || selection.stamp !== historyFileStamp(id)) {
+    if (selection.revision !== currentRevision() || selection.stamp !== historyFileStamp(id, meta.transcriptFormat)) {
       release();
       return unavailable();
     }
@@ -271,13 +271,13 @@ export async function localHistoryWindow(id: string, raw?: HistoryWindowRequest,
   const overlay = engine?.getLiveSessionOverlay(id);
   const live = overlay?.isActive ? overlay : undefined;
   if (engine && !live) return unavailable('SESSION_OWNER_UNAVAILABLE');
-  const stamp = historyFileStamp(id);
+  const stamp = historyFileStamp(id, meta.transcriptFormat);
   // The active V2 projection is captured synchronously. Do not materialize
   // the entire live transcript a second time just to read its revision.
   let stored: SessionMessage[] = [];
   if (!live || meta.transcriptFormat !== 2) {
     stored = await storedHistoryRows(meta);
-    if ((engine && currentRevision() !== live?.snapshotRevision) || stamp !== historyFileStamp(id))
+    if ((engine && currentRevision() !== live?.snapshotRevision) || stamp !== historyFileStamp(id, meta.transcriptFormat))
       return unavailable();
     visible(input);
   }

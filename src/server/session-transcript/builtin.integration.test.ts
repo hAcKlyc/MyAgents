@@ -794,15 +794,23 @@ describe('builtin V2 execution independent of product storage', () => {
     expect(delivery.mock.calls.find(call => call[1].text.includes('answer 2'))?.[2]).toEqual([]);
   });
 
-  it.each(['v1', 'v2'] as const)('keeps %s identity across real builtin IM, Inbox and injected-turn adapters', async format => {
+  it.each(['v1', 'upgrade', 'v2'] as const)('keeps %s identity across real builtin IM, Inbox and injected-turn adapters', async format => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const sessionId = randomUUID();
-    if (format === 'v1') await insertLegacyRow({ id: sessionId, agentDir: workspace, title: 'legacy',
+    if (format !== 'v2') await insertLegacyRow({ id: sessionId, agentDir: workspace, title: 'legacy',
       createdAt: 't', lastActiveAt: 't', runtime: 'builtin' });
-    state.failProductIo = format === 'v2';
+    if (format === 'upgrade') {
+      await writeFile(join(state.home, '.myagents/sessions', sessionId + '.jsonl'),
+        JSON.stringify({ id: 'old', role: 'user', content: 'history', timestamp: 't' }) + '\n');
+    }
+    state.failProductIo = format !== 'upgrade';
     state.toolFrames = true;
     await agent.initializeAgent(workspace, null, sessionId, { preWarmDisabled: true });
+    if (format === 'v1') state.failProductIo = false; // Exercise the actual fallback writer.
+    if (format === 'upgrade') {
+      expect(store.getActiveSessionTranscript(sessionId)?.writer.projection.messages.get('old')?.content).toBe('history');
+    }
     const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
     const im = await engine.enqueueImMessage({ message: 'IM', requestId: 'first-im', sessionId, workspacePath: workspace,
       scenario: { type: 'agent-channel', platform: 'feishu', sourceType: 'private' }, metadataBirthPending: format === 'v2' });
@@ -818,17 +826,19 @@ describe('builtin V2 execution independent of product storage', () => {
         assistantChannelDelivery: 'caller-owned', timeoutMs: 2_000, pollMs: 10 })).toMatchObject({ success: true });
     }
     expect(agent.getSessionId()).toBe(sessionId);
-    expect(store.getSessionMetadata(sessionId)?.transcriptFormat).toBe(format === 'v2' ? 2 : undefined);
+    expect(store.getSessionMetadata(sessionId)?.transcriptFormat).toBe(format === 'v1' ? undefined : 2);
     expect((await store.getSessionData(sessionId))?.messages.filter(row => row.role === 'assistant')).toHaveLength(5);
     if (format === 'v2') {
       const active = store.getActiveSessionTranscript(sessionId)!;
       expect(await active.writer.flush(50)).toBe(false);
       state.failProductIo = false;
       expect(await active.writer.flush()).toBe(true);
+    } else if (format === 'upgrade') {
+      expect(await store.getActiveSessionTranscript(sessionId)!.writer.flush()).toBe(true);
     } else expect(store.getActiveSessionTranscript(sessionId)).toBeUndefined();
   });
 
-  it('keeps an existing V1 identity on the legacy path when an Inbox-style request allows missing metadata', async () => {
+  it('upgrades an unused V1 identity before Inbox admission without a legacy write', async () => {
     const workspace = join(state.home, 'workspace');
     await mkdir(workspace);
     const id = randomUUID();
@@ -841,8 +851,8 @@ describe('builtin V2 execution independent of product storage', () => {
       { channelDelivery: NO_CHANNEL_DELIVERY, allowLazySessionMaterialization: true, onTerminal: finish });
     expect(admission.error).toBeUndefined();
     await expect(terminal).resolves.toMatchObject({ status: 'complete' });
-    expect(store.getSessionMetadata(id)?.transcriptFormat).toBeUndefined();
-    expect(store.getActiveSessionTranscript(id)).toBeUndefined();
+    expect(store.getSessionMetadata(id)?.transcriptFormat).toBe(2);
+    expect(await store.getActiveSessionTranscript(id)?.writer.flush()).toBe(true);
     expect((await store.getSessionData(id))?.messages.map(row => row.role)).toEqual(['user', 'assistant']);
   });
 
@@ -1509,7 +1519,9 @@ it.each(['v1', 'v2'])('retries %s through the backend mutation owner and ordinar
   const meta = format === 'v2' ? await store.createSession(workspace, { runtime: 'builtin' })
     : { id: randomUUID(), agentDir: workspace, title: 'legacy', createdAt: 't', lastActiveAt: 't', runtime: 'builtin' as const };
   if (format === 'v1') await insertLegacyRow(meta);
+  state.failProductIo = format === 'v1';
   await agent.initializeAgent(workspace, null, meta.id, { preWarmDisabled: true });
+  state.failProductIo = false;
   const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
   const sent = await engine.sendDesktopMessage({ sessionId: meta.id, workspacePath: workspace, scenario: { type: 'desktop' }, text: 'original question' });
   expect(sent.success).toBe(true);

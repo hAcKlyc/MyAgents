@@ -100,9 +100,9 @@ Rust `SearchEngine` 基于 Tantivy 与 jieba 分词管理三类派生索引：
 
 ### CLI 历史检索
 
-Session schema 6 沿用第 5 版的 `history` 公开正文与 `evidence` 轮次、顺序、来源及状态。索引可以重建。命令读取走原有 Admin、Rust Management API 和 `SearchEngine`，桌面由 `session_query.rs` 独立排序。`session_history.rs` 将获准的 Session ID 与关键词集合用 Tantivy 的 Must 条件组合。只在同轮内合并完整关键词，默认优先覆盖更多关键词和单条完整命中，再比较分词相关性和匹配时间。`recent` 优先匹配时间。标题单独匹配并排在正文之后。
+Session schema 7 沿用 `history` 公开正文与 `evidence` 轮次、顺序、来源及状态。首次升级会重建会话搜索索引，更新缺少轮次 ID 的问答分组。文件与 Record 索引版本不变。命令读取走原有 Admin、Rust Management API 和 `SearchEngine`，桌面由 `session_query.rs` 独立排序。`session_history.rs` 将获准的 Session ID 与关键词集合用 Tantivy 的 Must 条件组合。只在同轮内合并完整关键词，默认优先覆盖更多关键词和单条完整命中，再比较分词相关性和匹配时间。`recent` 优先匹配时间。标题单独匹配并排在正文之后。
 
-工作区按会话翻页，单会话按轮次翻页。CLI 快照由 Session 索引持有，保留 10 分钟空闲时间，最多 16 个。每次返回前检查范围、可见性和本页来源摘要。V2 追加可能修改既有消息，需要复核涉及的旧消息。当前轮以产品 transcript 正在执行的根消息为界，仅匹配已证明早于根消息的 ID，边界不明时跳过自身并警告，单查则失败。已知投影损坏或索引未覆盖返回 partial。V1 增量写入时将下一行序号、尚可关联的用户消息 ID 与字节摘要在同一个索引提交中保存，保证跨批次问答与重建的顺序和分组一致。完整无换行的末条 JSON 与冷读等价，后续增长须重建该会话。未写完的末行不推进有效偏移并标记 partial。缺时间的旧记录在搜索返回 null，回读沿用字符串契约，以空串代表时间未知。旧版独存 JSON 快照按原始字节摘要只读投影，迁移到 JSONL 后重建该会话，禁止复用旧偏移。索引写入有去抖延迟，不能把未命中当成不存在。
+工作区按会话翻页，单会话按轮次翻页。CLI 快照由 Session 索引持有，保留 10 分钟空闲时间，最多 16 个。每次返回前检查范围、可见性和本页来源摘要。V2 追加可能修改既有消息，需要复核涉及的旧消息。当前轮以产品 transcript 正在执行的根消息为界，仅匹配已证明早于根消息的 ID，边界不明时跳过自身并警告，单查则失败。已知投影损坏或索引未覆盖返回 partial。桌面与 CLI 的搜索范围只包含已登记 V2 的会话，旧索引残留结果也会在查询时过滤。V1 仍可从会话列表打开，执行持有者激活会话并完成[按需转换](session_transcript_v2.md#存量会话按需升级)后再由监听器收录。旧消息缺少轮次 ID 时仅在搜索层按相邻提问和回复分组，不改写原生轮次。索引写入有去抖延迟，不能把未命中当成不存在。
 
 ### File Schema（`schema::file_schema`）
 
@@ -124,7 +124,7 @@ Session、File 与 Record 各自维护版本号，通过索引目录下的 `.sch
 
 `SearchEngine::start_background_indexing` 启动已有的 `search-session-watcher` 常驻线程。该线程按以下顺序处理 Session 索引，文件 IO 和 Tantivy 提交都在主线程之外执行。
 
-1. 先订阅数据目录、`sessions/` 和 `sessions-v2/`，保留同一接收端直至进入日常监听。
+1. 先订阅 `sessions.sqlite/` 和 `sessions-v2/`，保留同一接收端直至进入日常监听。
 2. `SessionIndex::reconcile(None)` 读取一次 [SQLite 会话元数据](session_architecture.md#session-index)，按可见性、格式、标题等元数据与文件内容逐会话核对已提交的索引。失去来源或可见性的文档在该批次删除。
 3. 初扫结束后再做一次全量内容校验，覆盖初扫期间已写入、仍处于 OS 通知或去抖窗口的变化。完成前查询返回 `[search-indexing]`。元数据解析失败会阻止就绪，恢复后重新对账。
 4. 开放查询并继续消费排队和后续事件。对账期间再次写入的变化仍由同一监听器处理。重复通知只复核当前来源，已生效的变更无需再提交。
@@ -148,7 +148,7 @@ Session、File 与 Record 各自维护版本号，通过索引目录下的 `.sch
 
 ### 原文窗口与引用
 
-`HistoryPreview` 按选择向 Global Sidecar 的 `/api/session/history-window` 读取正文。Rust 复用 `/api/session/text-page` 分发，活动来源交给当前持有者，校验进程代次。无持有者时按 `SessionStore` 的只读路径读取，不迁移历史或启动目标。`history-window.ts` 以产品消息 ID 和 UTF-16 偏移分页，每次至多 32 段和 128 KiB 可见正文。来源进程最多临时保留一份文本投影，相邻页检查文件版本，活跃来源另核对会话身份和实时版本。切换、主动释放或空闲 30 秒后失效。持有者尚未就绪或正在恢复时阻止从磁盘读取。发送引用的校验始终读取新数据。窗口限制约束传输量，首次回放成本仍与来源大小有关。
+`HistoryPreview` 按选择向 Global Sidecar 的 `/api/session/history-window` 读取正文。Rust 复用 `/api/session/text-page` 分发，活动来源交给当前持有者，校验进程代次。无持有者时按 `SessionStore` 的只读路径读取。预览不启动目标，也不会切换正在使用的正文格式。`history-window.ts` 以产品消息 ID 和 UTF-16 偏移分页，每次至多 32 段和 128 KiB 可见正文。来源进程最多临时保留一份文本投影，相邻页检查文件版本，活跃来源另核对会话身份和实时版本。切换、主动释放或空闲 30 秒后失效。持有者尚未就绪或正在恢复时阻止从磁盘读取。发送引用的校验始终读取新数据。窗口限制约束传输量，首次回放成本仍与来源大小有关。
 
 默认从最后一轮提问开始。正文命中按锚点读取前后各至多两轮。界面保留至多 96 段，前插和淘汰时按可见节点校正位置。打开后由 [Chat 导航](chat_scroll_presentation_lifecycle.md#61-阅读意图与导航取消) 接管，引用遵循 [QUOTE_SESSION 协议](system_reminder_protocol.md#历史对话引用)。
 
@@ -160,8 +160,8 @@ Tauri 启动获取全局 `RecordStore` 后，`SearchEngine` 先订阅其进程�
 
 Node `SessionStore` 与 Rust 共享元数据提交序号，Rust `watcher.rs` 以 `notify-debouncer-full`（5 秒滑动去抖）维护派生搜索索引：
 
-- 非递归监听 `sessions_dir`、`sessions_v2_dir` 与 `sessions.sqlite/`；
-- 按路径结构分类（`.../sessions/<id>.jsonl`、`.../sessions-v2/<id>.jsonl`、`.../sessions.sqlite/index.db`、`.../sessions.sqlite/index.db-wal`），避免 macOS APFS firmlink 路径导致绝对路径等值判断失效；
+- 非递归监听 `sessions_v2_dir` 与 `sessions.sqlite/`；
+- 按路径结构分类（`.../sessions-v2/<id>.jsonl`、`.../sessions.sqlite/index.db`、`.../sessions.sqlite/index.db-wal`），避免 macOS APFS firmlink 路径导致绝对路径等值判断失效；
 - 侧栏和搜索共用事件筛选。忽略库与 WAL 的访问事件，包括 Linux 上读取后产生的写句柄关闭事件。正文只过滤打开、读取和只读关闭。保留实际修改、创建、移除和重扫通知。
 - 每批合并正文涉及的会话 ID 和上次成功版本后变更的行。有删除时取 ID 差集。基线失效或版本回退时全量重建观察基线。等待超时每 5 秒核对提交序号。改名、删除与替换按磁盘最终状态对账，事件顺序不决定结果。
 - OS 要求重扫或事件报错时核对全部文件。订阅失败或断开时由同一线程重新注册，成功后补扫中断窗口。

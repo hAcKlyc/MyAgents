@@ -1,4 +1,4 @@
-/** Birth format is immutable; native identity never selects product history. */
+/** Readers follow the published format. Only the V1 upgrade can change it. */
 export type TranscriptFormatDecision = 'legacy' | 'v2' | 'conflict' | 'unsupported' | 'unindexed';
 
 export function resolveTranscriptFormat(input: {
@@ -9,7 +9,9 @@ export function resolveTranscriptFormat(input: {
 }): TranscriptFormatDecision {
   if (!input.metadataExists) return 'unindexed';
   if (input.transcriptFormat !== undefined && input.transcriptFormat !== 2) return 'unsupported';
-  if (input.transcriptFormat === 2) return input.legacyFileExists ? 'conflict' : 'v2';
+  // A V1 copy can contain independent messages. Leave it alone and use the
+  // indexed V2 file, including its normal validation and recovery rules.
+  if (input.transcriptFormat === 2) return input.legacyFileExists && !input.v2FileExists ? 'conflict' : 'v2';
   return input.v2FileExists ? 'conflict' : 'legacy';
 }
 

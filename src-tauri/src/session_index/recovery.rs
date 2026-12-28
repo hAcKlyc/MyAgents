@@ -2,6 +2,7 @@
 //! including any unparsed suffix, remain in both migration backups.
 use super::*;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 
 pub(super) const SCHEMA: &str = include_str!("../session_recovery.sql");
 
@@ -170,6 +171,20 @@ fn supplement<'a>(
     Ok(rows.len() > count)
 }
 
+pub(super) fn valid_v2(root: &Path, id: &str) -> bool {
+    let path = root.join("sessions-v2").join(format!("{id}.jsonl"));
+    path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && crate::session_transcript::read_file(&path, id)
+            .is_ok_and(|t| t.tail != crate::session_transcript::Tail::Invalid)
+}
+
+// Called only for validated rows with a missing format and a verified V2.
+// Preserve the original encoding of every other field, including previews
+// that cannot round-trip through a serde_json::Value.
+pub(super) fn with_v2_format(raw: &str) -> Cow<'_, str> {
+    Cow::Owned(format!(r#"{{"transcriptFormat":2,{}"#, &raw[1..]))
+}
+
 pub(super) fn import(
     root: &Path,
     dir: &Path,
@@ -222,7 +237,19 @@ pub(super) fn import(
             skipped += 1;
             continue;
         }
-        verified.push((id, raw.get()));
+        // An old catalog may lag a published V2. Only inspect a matching
+        // V2 candidate. Never parse or convert legacy bodies at startup.
+        let body = if row.get("transcriptFormat").is_none()
+            && row["pendingConversationMutation"].is_null()
+            && row["pendingDshMutation"].is_null()
+            && row["materializationState"] != "prepared"
+            && valid_v2(root, &id)
+        {
+            with_v2_format(raw.get())
+        } else {
+            Cow::Borrowed(raw.get())
+        };
+        verified.push((id, body));
     }
     if damaged {
         reserve_body_names(root, &seen, &mut unresolved);

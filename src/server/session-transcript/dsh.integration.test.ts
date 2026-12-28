@@ -345,19 +345,21 @@ describe('DSH execution journals with V2 product history', () => {
     await expect(access(join(state.home, '.myagents/sessions-v2', `${session.metadata.id}.jsonl`))).rejects.toThrow();
   });
 
-  it('does not start a native purge or delete either file when another format appears', async () => {
+  it('keeps the V1 copy through a native purge of an indexed V2 session', async () => {
     const session = await birth();
     expect(await session.active.writer.flush()).toBe(true);
     const id = session.metadata.id;
     const legacy = join(state.home, '.myagents/sessions', id + '.jsonl');
     const current = join(state.home, '.myagents/sessions-v2', id + '.jsonl');
-    const original = await readFile(current);
     await mkdir(join(legacy, '..'), { recursive: true });
     await writeFile(legacy, 'unique');
-    expect(await store.beginDshDeleteMutation({ sessionId: id, clientMutationId: 'delete' })).toMatchObject({ success: false });
-    expect(await store.deleteSession(id, { kind: 'user-delete' })).toMatchObject({ deleted: false });
-    expect(store.getSessionMetadata(id)?.pendingDshMutation).toBeUndefined();
-    expect(await readFile(current)).toEqual(original);
+    const identity = { sessionId: id, clientMutationId: 'delete', token: 'token' };
+    expect(await store.beginDshDeleteMutation(identity)).toMatchObject({ success: true });
+    expect(await store.recordPreparedDshDelete(identity)).toMatchObject({ success: true });
+    expect(await store.recordCommittedDshDelete(identity)).toMatchObject({ success: true });
+    expect(await store.deleteCommittedDshProduct(identity)).toMatchObject({ success: true });
+    expect(store.getSessionMetadata(id)).toBeNull();
+    await expect(access(current)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await readFile(legacy, 'utf8')).toBe('unique');
   });
 

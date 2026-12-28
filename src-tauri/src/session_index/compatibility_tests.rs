@@ -199,6 +199,8 @@ fn only_unambiguous_transcripts_import_and_unresolved_input_survives() {
     fs::create_dir(root.join("sessions-v2")).unwrap();
     let header = json!({"kind":"session-transcript","version":2,"sessionId":"good","generation":"abc","baseRevision":0,"baseline":false});
     for id in ["wrong", "good"] {
+        // A V1 copy must neither block a valid V2 import nor rescue a wrong V2 ID.
+        body(root, id);
         fs::write(
             root.join(format!("sessions-v2/{id}.jsonl")),
             format!("{header}\n"),
@@ -593,4 +595,68 @@ fn malformed_workspace_does_not_break_neighboring_im_or_tab_restore() {
         assert!(rows.contains(&json!({"id":id,"unresolved":1})));
     }
     assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), input.as_bytes());
+}
+
+#[test]
+fn first_and_supplemental_import_prefer_verified_v2_even_when_the_old_list_lacks_a_format() {
+    for first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if !first {
+            start(root);
+        }
+        body(root, "old");
+        body(root, "both");
+        let v1 = root.join("sessions/both.jsonl");
+        let v2 = root.join("sessions-v2/both.jsonl");
+        fs::create_dir_all(v2.parent().unwrap()).unwrap();
+        crate::session_transcript::v2_fixture::write(
+            &v2,
+            r#"{"id":"u","role":"user","content":"new"}"#,
+        )
+        .unwrap();
+        let original = (fs::read(&v1).unwrap(), fs::read(&v2).unwrap());
+        let rows = json!([legacy_row("old"), legacy_row("both")]);
+        replace(root, rows.clone());
+        start(root);
+        assert_eq!(one(root, "both").unwrap().unwrap()["transcriptFormat"], 2);
+        assert!(one(root, "old")
+            .unwrap()
+            .unwrap()
+            .get("transcriptFormat")
+            .is_none());
+        assert!(!root.join("sessions-v2/old.jsonl").exists());
+        replace(root, json!([legacy_row("both"), legacy_row("old")]));
+        start(root);
+        publish(root).unwrap();
+        assert_eq!(one(root, "both").unwrap().unwrap()["transcriptFormat"], 2);
+        assert_eq!((fs::read(v1).unwrap(), fs::read(v2).unwrap()), original);
+    }
+}
+
+#[test]
+fn supplemental_json_checks_the_same_ownership_as_activation() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../src/shared/fixtures/session-transcript-v2.json"
+    ))
+    .unwrap();
+    for case in fixtures["legacySnapshots"].as_array().unwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        start(root);
+        let mut snapshot = case["snapshot"].clone();
+        snapshot["messages"] = json!([{"role":"user","content":"hello"}]);
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        fs::write(root.join("sessions/demo.json"), snapshot.to_string()).unwrap();
+        replace(
+            root,
+            json!([{"id":"demo","agentDir":"/workspace","projectId":"project"}]),
+        );
+        start(root);
+        assert_eq!(
+            !list(root, None, None).unwrap().is_empty(),
+            case["accepted"],
+            "{case}"
+        );
+    }
 }
