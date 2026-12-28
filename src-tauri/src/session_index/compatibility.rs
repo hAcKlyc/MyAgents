@@ -4,6 +4,7 @@
 use super::*;
 use crate::logger::{persist_lifecycle, LogLevel};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, BufWriter};
 use tempfile::NamedTempFile;
 
@@ -172,16 +173,8 @@ fn write_snapshot(root: &Path, db: &mut Connection, expected: Option<&State>) ->
         }
         verify(root, &old.stamp, &old.digest)?;
     }
-    // Don't replace an existing snapshot while cleanup is unresolved. A
-    // missing one can safely be seeded from live rows alone, so the Global
-    // Sidecar gets a chance to finish an interrupted deletion after startup.
-    if expected.is_some()
-        && tx.query_row("SELECT EXISTS(SELECT 1 FROM pending_removals)", [], |row| {
-            row.get::<_, bool>(0)
-        })?
-    {
-        return Err("pending session cleanup".into());
-    }
+    // The snapshot only describes live rows. An already committed deletion
+    // must also disappear for old readers even if physical cleanup is pending.
     let mut file = NamedTempFile::new_in(root)?;
     let mut hash = Sha256::new();
     let mut count = 0_u64;
@@ -263,7 +256,7 @@ fn legacy_message(row: &Value) -> bool {
     matches!(row["role"].as_str(), Some("user" | "assistant"))
 }
 
-fn valid_body(root: &Path, id: &str, metadata: &Value) -> Result<bool> {
+fn valid_body(root: &Path, id: &str, metadata: &Value, v2: bool) -> Result<bool> {
     if [
         "pendingConversationMutation",
         "pendingDshMutation",
@@ -281,11 +274,10 @@ fn valid_body(root: &Path, id: &str, metadata: &Value) -> Result<bool> {
     {
         return Ok(false);
     }
-    if metadata.get("transcriptFormat").is_some() {
-        let path = root.join("sessions-v2").join(format!("{id}.jsonl"));
-        return Ok(path.symlink_metadata()?.is_file()
-            && crate::session_transcript::read_file(&path, id)
-                .is_ok_and(|t| t.tail == crate::session_transcript::Tail::Clean));
+    // Supplementing 0.6.3-only births needs positive evidence, unlike
+    // migrating an existing authoritative metadata row.
+    if v2 {
+        return Ok(recovery::valid_v2(root, id));
     }
     let lines = root.join("sessions").join(format!("{id}.jsonl"));
     let json = lines.with_extension("json");
@@ -310,13 +302,22 @@ fn valid_body(root: &Path, id: &str, metadata: &Value) -> Result<bool> {
         return Ok(false);
     }
     let body = projection(&fs::read_to_string(json)?)?;
+    // Match parseLegacySnapshot: stable Project ownership survives a move.
+    use crate::workspace_path::normalize_workspace_path_identity as normalize;
+    let same_workspace = match (body["projectId"].as_str(), metadata["projectId"].as_str()) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
+        _ => {
+            body["agentDir"].is_null()
+                || body["agentDir"].as_str().is_some_and(|path| {
+                    normalize(path) == normalize(metadata["agentDir"].as_str().unwrap_or_default())
+                })
+        }
+    };
     Ok(body["messages"]
         .as_array()
         .is_some_and(|messages| messages.iter().all(legacy_message))
-        && body.get("id").is_none_or(|v| v == id)
-        && body
-            .get("agentDir")
-            .is_none_or(|v| v == &metadata["agentDir"]))
+        && (body["id"].is_null() || body["id"] == id)
+        && same_workspace)
 }
 
 // Compare only birth fields. Existing titles and runtime state belong to
@@ -334,7 +335,10 @@ struct Identity {
 impl Identity {
     fn same_session(&self, other: &Self) -> bool {
         self.id==other.id && self.agent_dir==other.agent_dir &&
-        self.created_at==other.created_at && self.transcript_format==other.transcript_format &&
+        self.created_at==other.created_at &&
+        // A prior compatibility snapshot can predate the in-place upgrade.
+        (self.transcript_format == other.transcript_format ||
+         (self.transcript_format.is_none() && other.transcript_format == Some(2.0))) &&
         // A previously unbound workspace can acquire a stable project ID.
         (self.project_id.is_none() || other.project_id.is_none() || self.project_id==other.project_id)
     }
@@ -428,10 +432,7 @@ pub(super) fn reconcile(
     }
     // A bad secondary file must not disable a healthy primary store. Don't
     // advance the stamp or allow exit to replace unresolved input.
-    let Ok(raw_rows) = rows(&input) else {
-        crate::ulog_warn!("[sessions] malformed legacy index retained for recovery");
-        return Ok(());
-    };
+    let (raw_rows, damaged) = recovery::split(&input).unwrap_or_else(|_| (vec![], true));
     // A pre-extension database with deletions and an unknown legacy file has
     // no reliable baseline for IDs created and removed after first migration.
     let ambiguous = previous.is_none()
@@ -439,7 +440,15 @@ pub(super) fn reconcile(
             r.get::<_, bool>(0)
         })?;
     let before = sequence(&db)?;
-    let (incoming, complete) = candidates(&db, root, &raw_rows, ambiguous, report)?;
+    let (incoming, mut unresolved, complete) = candidates(&db, root, &raw_rows, ambiguous, report)?;
+    if damaged || !complete {
+        let incoming_ids = incoming
+            .iter()
+            .map(|(id, _)| id.to_ascii_lowercase())
+            .collect();
+        recovery::reserve_body_names(root, &incoming_ids, &mut unresolved);
+    }
+    let complete = complete && !damaged;
     report(95);
     if !quiet()? {
         return Err("session writer active".into());
@@ -447,6 +456,14 @@ pub(super) fn reconcile(
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if sequence(&tx)? != before {
         return Err("session writer active".into());
+    }
+    for id in unresolved {
+        tx.execute(
+            "INSERT OR IGNORE INTO unresolved_sessions SELECT ?1
+             WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE id=?1 COLLATE NOCASE)
+               AND NOT EXISTS(SELECT 1 FROM deleted_sessions WHERE id=?1)",
+            [id],
+        )?;
     }
     let imported = incoming.len();
     if !incoming.is_empty() {
@@ -457,6 +474,7 @@ pub(super) fn reconcile(
               AND NOT EXISTS(SELECT 1 FROM pending_removals WHERE id=?1)",
         )?;
         for (id, body) in incoming {
+            tx.execute("DELETE FROM unresolved_sessions WHERE id=?", [&id])?;
             if insert.execute(params![id, body])? != 1 {
                 return Err("session identity changed".into());
             }
@@ -477,13 +495,15 @@ pub(super) fn reconcile(
     Ok(())
 }
 
+type Candidates<'a> = (Vec<(String, Cow<'a, str>)>, HashSet<String>, bool);
+
 fn candidates<'a>(
     db: &Connection,
     root: &Path,
     raw_rows: &[&'a serde_json::value::RawValue],
     ambiguous: bool,
     report: &mut dyn FnMut(u64),
-) -> Result<(Vec<(String, &'a str)>, bool)> {
+) -> Result<Candidates<'a>> {
     let mut incoming = Vec::new();
     let mut complete = true;
     let mut seen = HashSet::new();
@@ -499,6 +519,7 @@ fn candidates<'a>(
             report(2 + offset as u64 * 90 / raw_rows.len() as u64);
         }
         let Ok(identity) = serde_json::from_str::<Identity>(raw.get()) else {
+            recovery::reserve_ids(db, raw.get(), &mut conflicts)?;
             complete = false;
             continue;
         };
@@ -518,6 +539,13 @@ fn candidates<'a>(
         if deleted {
             continue;
         }
+        let v2 = identity.transcript_format.is_some()
+            || (crate::session_transcript::is_valid_session_id(id)
+                && root
+                    .join("sessions-v2")
+                    .join(format!("{id}.jsonl"))
+                    .try_exists()
+                    .unwrap_or(true));
         if pending
             || ambiguous
             || identity.agent_dir.trim().is_empty()
@@ -525,17 +553,24 @@ fn candidates<'a>(
                 .project_id
                 .as_ref()
                 .is_some_and(|id| id.trim().is_empty())
-            || !validate_row(root, raw.get(), &mut invalid)
-                .and_then(|row| valid_body(root, id, &row))
-                .unwrap_or(false)
+            || !validate_row(raw.get(), &mut invalid)?
+                .is_some_and(|row| valid_body(root, id, &row, v2).unwrap_or(false))
         {
+            if !pending && crate::session_transcript::is_valid_session_id(id) {
+                conflicts.insert(id.to_ascii_lowercase());
+            }
             complete = false;
             continue;
         }
-        incoming.push((identity.id, raw.get()));
+        let body = if v2 && identity.transcript_format.is_none() {
+            recovery::with_v2_format(raw.get())
+        } else {
+            Cow::Borrowed(raw.get())
+        };
+        incoming.push((identity.id, body));
     }
     if !conflicts.is_empty() {
         incoming.retain(|(id, _)| !conflicts.contains(&id.to_ascii_lowercase()));
     }
-    Ok((incoming, complete))
+    Ok((incoming, conflicts, complete))
 }

@@ -115,11 +115,13 @@ describe('Companion product transcript integration', () => {
         expect(rows().map(row => row.id)).toEqual(['u1', 'a1', 'u2']);
     });
 
-    it('shows a deduplicated save-fault toast without blocking send, clearing the draft or moving focus', async () => {
+    it('keeps retries silent and warns once when unsaved edits are at risk without disrupting the draft', async () => {
         await mount();
         const input = screen.getByLabelText('Draft'); input.focus();
         const fault: TranscriptSaveStatus = { sessionId: 'companion', instanceId: 'writer', generation: 'g1',
-            state: 'retrying', incidentId: 'disk-fault', reason: 'io', liveRevision: 8, durableRevision: 2 };
+            state: 'degraded', incidentId: 'disk-fault', reason: 'io', liveRevision: 8, durableRevision: 2 };
+        emit('chat:transcript-save-status', { ...fault, state: 'retrying' });
+        expect(screen.queryByRole('status')).not.toBeInTheDocument();
         emit('chat:transcript-save-status', fault); emit('chat:transcript-save-status', fault);
         expect(screen.getAllByRole('status')).toHaveLength(1);
         expect(screen.getByRole('status')).toHaveTextContent('对话记录暂时无法保存');

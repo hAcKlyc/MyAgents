@@ -9,6 +9,9 @@ export class TranscriptSaveNotices {
         if (!status.incidentId) return null;
         const key = JSON.stringify([status.sessionId, status.instanceId, status.incidentId]);
         if (status.state !== 'healthy') {
+            // Cold history damage and short retries require no interruption.
+            // Do not consume the incident before a real edit is at risk.
+            if (status.state !== 'degraded' || status.liveRevision <= status.durableRevision) return null;
             if (this.warned.has(key)) return null;
             this.warned.add(key);
             return 'warning';

@@ -23,8 +23,12 @@ fn benchmark_v1_v2_indexing() {
                 index.reconcile(None).unwrap();
                 full_ms.push(start.elapsed().as_secs_f64() * 1000.0);
                 let result = index.search("recovery", 10).unwrap();
-                assert_eq!(result.total_count, 1);
-                assert_eq!(result.hits[0].session_id, "bench");
+                if version == 1 {
+                    assert_eq!(result.total_count, 0);
+                } else {
+                    assert_eq!(result.total_count, 1);
+                    assert_eq!(result.hits[0].session_id, "bench");
+                }
                 let start = std::time::Instant::now();
                 assert_eq!(index.reindex_one("bench").errors, 0);
                 unchanged_ms.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -80,6 +84,62 @@ fn setup() -> (tempfile::TempDir, SessionIndex, Vec<Value>) {
 }
 
 #[test]
+fn desktop_empty_and_legacy_only_profiles_wait_for_v2_activation_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    crate::session_index::seed(data, &json!([]));
+    let index = SessionIndex::new(data.join("index"), data.to_owned()).unwrap();
+    index.reconcile(None).unwrap();
+    let empty = index.search("legacyunique", 10).unwrap();
+    assert_eq!(empty.total_count, 0);
+    assert!(!empty.partial);
+
+    fs::create_dir(data.join("sessions")).unwrap();
+    let legacy = data.join("sessions/first.jsonl");
+    let original = "{\"id\":\"1\",\"role\":\"user\",\"content\":\"legacyunique\"}\n";
+    fs::write(&legacy, original).unwrap();
+    let mut rows = json!([{"id":"first","title":"legacyunique","agentDir":"/workspace"}]);
+    crate::session_index::seed(data, &rows);
+    index.reconcile(Some(&HashSet::new())).unwrap();
+    let skipped = index.search("legacyunique", 10).unwrap();
+    assert_eq!(skipped.total_count, 0);
+    assert!(!skipped.partial);
+    let path = data.join("sessions-v2/first.jsonl");
+    assert!(!path.exists());
+
+    fs::create_dir_all(data.join("sessions-v2")).unwrap();
+    fs::write(&path, initial("first", "g1", "activatedunique")).unwrap();
+    rows[0]["transcriptFormat"] = json!(2);
+    crate::session_index::seed(data, &rows);
+    assert_eq!(index.reconcile(Some(&HashSet::new())).unwrap().rebuilt, 1);
+    let activated = index.search("activatedunique", 10).unwrap();
+    assert_eq!(activated.total_count, 1);
+    assert!(!activated.partial);
+    assert_eq!(fs::read_to_string(legacy).unwrap(), original);
+}
+
+#[test]
+fn missing_v2_at_startup_is_retried_on_change_not_idle_ticks() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path();
+    fs::create_dir(data.join("sessions-v2")).unwrap();
+    let rows = json!([{"id":"first","transcriptFormat":2,"agentDir":"/workspace"}]);
+    crate::session_index::seed(data, &rows);
+    let index = SessionIndex::new(data.join("index"), data.to_owned()).unwrap();
+    assert_eq!(index.reconcile(None).unwrap().errors, 1);
+    assert_eq!(index.reconcile(Some(&HashSet::new())).unwrap().errors, 0);
+    assert!(!index.search("restoredunique", 10).unwrap().partial);
+    fs::write(
+        data.join("sessions-v2/first.jsonl"),
+        initial("first", "g1", "restoredunique"),
+    )
+    .unwrap();
+    crate::session_index::seed(data, &rows);
+    assert_eq!(index.reconcile(Some(&HashSet::new())).unwrap().rebuilt, 1);
+    assert_eq!(index.search("restoredunique", 10).unwrap().total_count, 1);
+}
+
+#[test]
 fn v2_updates_original_message_without_deleting_other_session_and_removes_old_title() {
     let (dir, index, mut metadata) = setup();
     let path = dir.path().join("sessions-v2/first.jsonl");
@@ -132,6 +192,9 @@ fn v2_repaired_tail_and_larger_or_same_size_generation_replacement_rebuild() {
     );
     fs::write(&path, format!("{}{}", prefix, &delta[..delta.len() - 4])).unwrap();
     assert_eq!(index.reindex_one("first").errors, 0);
+    let readable = index.search("originalunique", 10).unwrap();
+    assert_eq!(readable.total_count, 2);
+    assert!(!readable.partial);
     assert_eq!(index.search("repairedunique", 10).unwrap().total_count, 0);
     fs::write(&path, format!("{prefix}{delta}")).unwrap();
     assert_eq!(index.reindex_one("first").errors, 0);
@@ -168,18 +231,27 @@ fn v2_startup_reconciles_offline_changes_and_invalid_files_never_use_legacy() {
     let index = SessionIndex::new(dir.path().join("index"), dir.path().to_path_buf()).unwrap();
     index.reconcile(None).unwrap();
     assert_eq!(index.search("offlineunique", 10).unwrap().total_count, 1);
-    fs::write(&path, "invalid header\n").unwrap();
-    assert_eq!(index.reindex_one("first").errors, 1);
-    assert_eq!(index.search("offlineunique", 10).unwrap().total_count, 0);
-    fs::write(&path, initial("first", "g3", "versionedunique")).unwrap();
     fs::write(
         dir.path().join("sessions/first.jsonl"),
         "{\"id\":\"1\",\"role\":\"user\",\"content\":\"legacyunique\"}\n",
     )
     .unwrap();
-    assert_eq!(index.reindex_one("first").errors, 1);
+    fs::write(&path, "invalid header\n").unwrap();
+    let failed = index.reindex_one("first");
+    assert_eq!((failed.errors, failed.deleted), (1, 1));
+    let healthy = index.search("originalunique", 10).unwrap();
+    assert_eq!(healthy.total_count, 1);
+    assert!(!healthy.partial);
+    // Neither the watcher's idle tick nor an unrelated file event should
+    // replay the failed source. A new event for this file must still work.
+    assert_eq!(index.reconcile(Some(&HashSet::new())).unwrap().errors, 0);
+    assert_eq!(index.reindex_one("second").errors, 0);
+    assert_eq!(index.search("offlineunique", 10).unwrap().total_count, 0);
     assert_eq!(index.search("legacyunique", 10).unwrap().total_count, 0);
-    assert_eq!(index.search("versionedunique", 10).unwrap().total_count, 0);
+    fs::write(&path, initial("first", "g3", "versionedunique")).unwrap();
+    assert_eq!(index.reindex_one("first").errors, 0);
+    assert_eq!(index.search("legacyunique", 10).unwrap().total_count, 0);
+    assert_eq!(index.search("versionedunique", 10).unwrap().total_count, 1);
 }
 
 /// Reopen the same derived index twice. Measure through the first successful
@@ -494,8 +566,11 @@ fn missing_or_damaged_fingerprints_force_rebuild_without_duplicate_docs() {
         meta["payload"] = json!(payload);
         fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
         let index = SessionIndex::new(data.join("index"), data.to_owned()).unwrap();
+        assert!(index.search("originalunique", 20).unwrap().partial);
         assert_eq!(index.reconcile(None).unwrap().rebuilt, 2);
         assert_eq!(index.doc_count().unwrap(), 4);
-        assert_eq!(index.search("originalunique", 20).unwrap().total_count, 2);
+        let recovered = index.search("originalunique", 20).unwrap();
+        assert_eq!(recovered.total_count, 2);
+        assert!(!recovered.partial);
     }
 }

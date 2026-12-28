@@ -19,13 +19,14 @@ export async function withTranscriptLock<T>(
     directory: string,
     sessionId: string,
     work: () => Promise<T>,
+    timeoutMs = TIMEOUT_MS,
 ): Promise<T> {
     const name = sessionId.replace(/[^a-zA-Z0-9-]/g, '_');
     const legacy = join(directory, `${name}.jsonl.lock`);
     const guards = join(directory, 'guards');
     await mkdir(guards, { recursive: true });
     const path = join(guards, `${name}.db`);
-    const deadline = performance.now() + TIMEOUT_MS;
+    const deadline = performance.now() + timeoutMs;
     const guard = new DatabaseSync(path);
     try {
         guard.exec('PRAGMA busy_timeout=0');
@@ -37,7 +38,7 @@ export async function withTranscriptLock<T>(
                 // SQLite extended BUSY codes share the same low byte.
                 if (((error as { errcode?: number }).errcode ?? 0) % 256 !== 5) throw error;
                 const remaining = deadline - performance.now();
-                if (remaining <= 0) throw new FileBusyError(path, TIMEOUT_MS);
+                if (remaining <= 0) throw new FileBusyError(path, timeoutMs);
                 await delay(Math.min(50, remaining));
             }
         }

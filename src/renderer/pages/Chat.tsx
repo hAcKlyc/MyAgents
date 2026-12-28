@@ -756,6 +756,7 @@ export default function Chat({
     getQueryElapsedSeconds,
     isSessionLoading,
     sessionRestoreError,
+    transcriptRecovery,
     sessionRestoreMode,
     transportPaused,
     parkingOwned,
@@ -6908,6 +6909,12 @@ export default function Chat({
                   : undefined
               }
             />
+
+            {transcriptRecovery && (
+              <div className="mx-auto max-w-full px-3 py-1 text-center text-xs text-[var(--ink-muted)]">
+                {t(`transcriptSave.${transcriptRecovery}`)}
+              </div>
+            )}
 
             {restorePresentation === 'inline-failure' && sessionRestoreError && (
               <div

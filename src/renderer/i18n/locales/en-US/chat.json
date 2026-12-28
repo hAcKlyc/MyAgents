@@ -41,6 +41,8 @@
   },
   "retryOlderPage": "Retry loading older messages",
   "transcriptSave": {
+    "incomplete": "Only part of this conversation is readable. The original files have been retained.",
+    "unavailable": "This conversation’s history is unavailable. The original files have been retained.",
     "warning": "Chat history cannot be saved right now. You can keep chatting; unsaved content may be lost when you close the app.",
     "recovered": "Chat history saving has resumed."
   },

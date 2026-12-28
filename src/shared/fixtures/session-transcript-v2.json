@@ -1,4 +1,12 @@
 {
+  "legacySnapshots": [
+    { "snapshot": {}, "accepted": true },
+    { "snapshot": { "id": "other" }, "accepted": false },
+    { "snapshot": { "agentDir": "/another" }, "accepted": false },
+    { "snapshot": { "projectId": "unrelated" }, "accepted": false },
+    { "snapshot": { "projectId": "project", "agentDir": "/before-move" }, "accepted": true },
+    { "snapshot": { "agentDir": "/workspace/" }, "accepted": true }
+  ],
   "cases": [
     {
       "name": "interrupted-open-turn",
@@ -997,7 +1005,7 @@
       },
       "legacyFileExists": true,
       "v2FileExists": true,
-      "expected": "conflict"
+      "expected": "v2"
     },
     {
       "metadata": {

@@ -34,7 +34,7 @@ pub fn resolve_format(
     };
     match metadata.get("transcriptFormat") {
         Some(value) if value.as_f64() == Some(2.0) => {
-            if legacy_exists {
+            if legacy_exists && !v2_exists {
                 TranscriptFormat::Conflict
             } else {
                 TranscriptFormat::V2
@@ -54,15 +54,16 @@ pub fn session_format(
     if !is_valid_session_id(session_id) {
         return Err("Invalid product session ID".into());
     }
+    let v2 = data_dir
+        .join("sessions-v2")
+        .join(format!("{session_id}.jsonl"))
+        .exists();
     let legacy = data_dir.join("sessions");
     Ok(resolve_format(
         metadata,
-        legacy.join(format!("{session_id}.jsonl")).exists()
-            || legacy.join(format!("{session_id}.json")).exists(),
-        data_dir
-            .join("sessions-v2")
-            .join(format!("{session_id}.jsonl"))
-            .exists(),
+        !v2 && (legacy.join(format!("{session_id}.jsonl")).exists()
+            || legacy.join(format!("{session_id}.json")).exists()),
+        v2,
     ))
 }
 
@@ -695,6 +696,43 @@ pub fn read_file(path: &Path, session_id: &str) -> Result<Transcript> {
         File::open(path).map_err(|e| format!("Open product transcript: {e}"))?,
         session_id,
     )
+}
+
+/// Batch readers must not trigger conversion or inspect legacy history.
+pub(crate) fn is_indexed_v2(metadata: &Value) -> bool {
+    metadata.get("transcriptFormat").and_then(Value::as_f64) == Some(2.0)
+}
+
+#[cfg(test)]
+pub(crate) mod v2_fixture {
+    use super::*;
+    use serde_json::json;
+
+    pub(crate) fn delta(revision: u64, rows: &str) -> String {
+        let ops = rows
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let mut message: Value = serde_json::from_str(line).unwrap();
+                if message.get("timestamp").is_none() {
+                    message["timestamp"] = json!("");
+                }
+                json!({"kind":"message-create","message":message})
+            })
+            .collect::<Vec<_>>();
+        let body = json!({"id":format!("batch-{revision}"),"mode":"delta","fromRevision":revision,"revision":revision,"operations":ops}).to_string();
+        format!(
+            "{{\"batch\":{body},\"checksum\":\"{:x}\"}}\n",
+            Sha256::digest(body.as_bytes())
+        )
+    }
+
+    pub(crate) fn write(path: impl AsRef<Path>, rows: impl AsRef<str>) -> std::io::Result<()> {
+        let path = path.as_ref();
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let header = json!({"kind":"session-transcript","version":2,"sessionId":id,"generation":"fixture","baseRevision":0,"baseline":false});
+        std::fs::write(path, format!("{header}\n{}", delta(1, rows.as_ref())))
+    }
 }
 
 #[cfg(test)]

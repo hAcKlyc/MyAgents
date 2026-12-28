@@ -127,7 +127,7 @@ console.debug('[MyComponent] debug');
 
 ### 会话索引与退出快照
 
-- 过滤 `[session-index]`。启动记录 `action=startup`，`unchanged json_read=false` 表示旧索引特征未变，未读 JSON 内容。`digest_match` 表示文件特征变了但内容相同。`reconciled` 的 `imported` 是本次提交的新增行数，`complete=false` 表示仍有待核对的输入。首次迁移记录 `activated`。
+- 过滤 `[session-index]`。启动记录 `action=startup`，`unchanged json_read=false` 表示旧索引特征未变，未读 JSON 内容。`digest_match` 表示文件特征变了但内容相同。`reconciled` 的 `imported` 是本次提交的新增行数，`complete=false` 表示仍有待核对的输入。首次迁移记录 `activated`。局部异常查看 `stage=import` 的行号、原因与恢复、保留和跳过数量。启动失败查看 `category`、`reason` 和进度。诊断不打印原始会话行。
 - `action=snapshot` 的 `seeded` 表示缺失旧索引时已从当前库补建，`published` 表示已原子替换并提交快照记录。两者都带提交序号和行数。`unchanged` 只表示提交序号没有变化。异常时结合 `[sessions]`、`app_lifecycle event=cleanup_complete` 和 [会话兼容规则](session_architecture.md#session-index) 判断。
 - 退出时缓冲队列可能来不及刷新，快照结果和清理完成事件复用统一日志的同步追加路径。排查时按事件时间核对，勿依赖行的物理顺序。快照校验只需比较索引序号、摘要与记录数，不向日志输出会话正文或标题。
 

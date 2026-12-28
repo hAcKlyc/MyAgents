@@ -37,7 +37,6 @@ pub(super) fn subscribe(data: &Path) -> Result<Subscription, String> {
     let mut debouncer = new_debouncer(DEBOUNCE_WINDOW, None, tx)
         .map_err(|e| format!("create debouncer failed: {e}"))?;
     for dir in [
-        data.join("sessions"),
         data.join("sessions-v2"),
         data.join(crate::session_index::DIRECTORY),
     ] {
@@ -210,7 +209,7 @@ fn changed_files<'a>(paths: impl Iterator<Item = &'a PathBuf>) -> Option<HashSet
 /// Result of classifying a path reported by the watcher. We only react to
 /// two shapes; everything else is ignored (config.json, cron files, etc).
 enum Classified {
-    /// A per-session JSONL file: `.../sessions/<id>.jsonl`.
+    /// A per-session JSONL file: `.../sessions-v2/<id>.jsonl`.
     SessionFile(String),
     /// SQLite database or its write-ahead log.
     Metadata,
@@ -231,15 +230,11 @@ fn classify_path(path: &Path) -> Classified {
         return Classified::Metadata;
     }
 
-    // A legacy .json file also conflicts with a V2 binding.
     let parent = path
         .parent()
         .and_then(Path::file_name)
         .and_then(|n| n.to_str());
     let id = match parent {
-        Some("sessions") => file_name
-            .strip_suffix(".jsonl")
-            .or_else(|| file_name.strip_suffix(".json")),
         Some("sessions-v2") => file_name.strip_suffix(".jsonl"),
         _ => None,
     };
@@ -255,13 +250,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_both_formats_but_not_candidates_or_path_escapes() {
-        for directory in ["sessions", "sessions-v2"] {
-            assert!(
-                matches!(classify_path(Path::new(&format!("/System/Volumes/Data/home/.myagents/{directory}/abc-123.jsonl"))), Classified::SessionFile(id) if id == "abc-123")
-            );
-        }
+    fn watches_only_published_v2_bodies() {
+        assert!(
+            matches!(classify_path(Path::new("/data/sessions-v2/abc-123.jsonl")), Classified::SessionFile(id) if id == "abc-123")
+        );
         for path in [
+            "/data/sessions/abc.json",
+            "/data/sessions/abc.jsonl",
             "/data/sessions-v2/abc.jsonl.tmp",
             "/data/sessions-v2/.candidate.jsonl",
             "/data/sessions-v2/nested/abc.jsonl",
@@ -281,7 +276,7 @@ mod tests {
             event::{AccessKind, AccessMode, ModifyKind},
             EventKind,
         };
-        let body = Path::new("sessions/a.jsonl");
+        let body = Path::new("sessions-v2/a.jsonl");
         let wal = Path::new("sessions.sqlite/index.db-wal");
         for path in [body, wal] {
             for access in [
@@ -304,7 +299,7 @@ mod tests {
         let paths = [
             PathBuf::from("/data/sessions.sqlite/index.db-wal"),
             PathBuf::from("/data/sessions-v2/a.jsonl"),
-            PathBuf::from("/data/sessions/a.jsonl"),
+            PathBuf::from("/data/sessions-v2/a.jsonl"),
         ];
         assert_eq!(changed_files(paths[..1].iter()), Some(HashSet::new()));
         assert_eq!(
@@ -314,24 +309,24 @@ mod tests {
     }
 
     #[test]
-    fn queued_legacy_replacement_and_metadata_repair_use_the_final_authority() {
+    fn queued_v2_replacement_and_metadata_repair_use_the_final_authority() {
         use notify_debouncer_full::notify::Event;
         use serde_json::json;
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path();
-        let files = data.join("sessions");
+        let files = data.join("sessions-v2");
         std::fs::create_dir(&files).unwrap();
         let path = files.join("legacy.jsonl");
         let metadata = data.join("sessions.sqlite/index.db-wal");
         let write_meta = |title: &str| {
             crate::session_index::seed(
                 data,
-                &json!([{"id":"legacy","title":title,"agentDir":"/workspace"}]),
+                &json!([{"id":"legacy","transcriptFormat":2,"title":title,"agentDir":"/workspace"}]),
             );
         };
         let message = |text: &str| json!({"id":"1","role":"user","content":text}).to_string();
         write_meta("beforetitle");
-        std::fs::write(&path, message("bodybefore")).unwrap();
+        crate::session_transcript::v2_fixture::write(&path, message("bodybefore")).unwrap();
         let index = SessionIndex::new(data.join("index"), data.to_owned()).unwrap();
         let ready = AtomicU8::new(0);
         finish_startup(&index, &ready, index.reconcile(None), trace_start()).unwrap();
@@ -354,14 +349,14 @@ mod tests {
         };
         // A queued remove and create for the same path can arrive after
         // verification. A same-length replacement must win.
-        std::fs::write(&path, message("bodynewest")).unwrap();
+        crate::session_transcript::v2_fixture::write(&path, message("bodynewest")).unwrap();
         tick(vec![path.clone(), path.clone()]);
         assert_eq!(index.search("bodybefore", 20).unwrap().total_count, 0);
         assert_eq!(index.search("bodynewest", 20).unwrap().total_count, 1);
         let identity = data.join("sessions.sqlite/identity");
         let valid = std::fs::read(&identity).unwrap();
         std::fs::write(&identity, "invalid").unwrap();
-        std::fs::write(&path, message("afterfailure")).unwrap();
+        crate::session_transcript::v2_fixture::write(&path, message("afterfailure")).unwrap();
         tick(vec![path]);
         assert_eq!(ready.load(Ordering::Acquire), 2);
         std::fs::write(&identity, valid).unwrap();

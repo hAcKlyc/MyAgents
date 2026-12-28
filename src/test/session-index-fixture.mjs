@@ -20,6 +20,7 @@ export function createTestIndex(home, rows = []) {
     db.exec('PRAGMA journal_mode=WAL');
     db.exec(readFileSync(new URL('../../src-tauri/src/session_index.sql', import.meta.url), 'utf8'));
     db.exec(readFileSync(new URL('../../src-tauri/src/session_compatibility.sql', import.meta.url), 'utf8'));
+    db.exec(readFileSync(new URL('../../src-tauri/src/session_recovery.sql', import.meta.url), 'utf8'));
     db.prepare('INSERT INTO catalog VALUES(1,?,0,0)').run(identity);
   });
   if (rows.length) seedRows(home, rows);

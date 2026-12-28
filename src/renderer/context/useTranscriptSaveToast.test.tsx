@@ -8,7 +8,7 @@ import { useTranscriptSaveToast } from './useTranscriptSaveToast';
 
 const fault: TranscriptSaveStatus = {
     sessionId: 'chat', instanceId: 'sidecar', generation: 'g1',
-    state: 'retrying', incidentId: 'one-fault', reason: 'io', liveRevision: 5, durableRevision: 2,
+    state: 'degraded', incidentId: 'one-fault', reason: 'io', liveRevision: 5, durableRevision: 2,
 };
 
 function Consumer({ status, title }: { status: TranscriptSaveStatus; title?: string }) {
@@ -50,6 +50,16 @@ describe('save fault toast presentation', () => {
         act(() => { vi.advanceTimersByTime(3000); });
         expect(screen.queryByRole('status')).toBeNull();
         expect(draft).toHaveFocus();
+    });
+
+    it('does not toast for an old damaged history, including background replay', () => {
+        const cold = { ...fault, reason: 'invalid-history' as const, liveRevision: 2 };
+        const view = render(<ToastProvider><Consumer status={cold} title="Old conversation" /></ToastProvider>);
+        expect(screen.queryByRole('status')).toBeNull();
+        view.rerender(<ToastProvider><Consumer status={cold} /></ToastProvider>);
+        expect(screen.queryByRole('status')).toBeNull();
+        view.rerender(<ToastProvider><Consumer status={{ ...cold, liveRevision: 3 }} /></ToastProvider>);
+        expect(screen.getByRole('status')).toBeInTheDocument();
     });
 
     it('labels a background session and has an accessible dismiss action in English', async () => {

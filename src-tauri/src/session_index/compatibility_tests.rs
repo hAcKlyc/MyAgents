@@ -199,6 +199,8 @@ fn only_unambiguous_transcripts_import_and_unresolved_input_survives() {
     fs::create_dir(root.join("sessions-v2")).unwrap();
     let header = json!({"kind":"session-transcript","version":2,"sessionId":"good","generation":"abc","baseRevision":0,"baseline":false});
     for id in ["wrong", "good"] {
+        // A V1 copy must neither block a valid V2 import nor rescue a wrong V2 ID.
+        body(root, id);
         fs::write(
             root.join(format!("sessions-v2/{id}.jsonl")),
             format!("{header}\n"),
@@ -382,4 +384,279 @@ fn conflicting_workspace_identity_preserves_input_without_blocking_other_new_ids
     assert!(one(root, "invalid").unwrap().is_none());
     assert!(publish(root).is_err());
     assert_eq!(fs::read(root.join(LEGACY)).unwrap(), original);
+}
+
+#[test]
+fn first_import_salvages_verified_rows_and_reserves_ambiguous_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = r#"[{"id":"ok","agentDir":"/w"},null,{"id":"bad"},{"id":"future","agentDir":"/w","transcriptFormat":3},{"id":"dup","agentDir":"/w"},{"id":"DUP","agentDir":"/other"},{"id":"precision","agentDir":"/w","n":9007199254740993}]"#;
+    fs::write(root.join(LEGACY), input).unwrap();
+    start(root);
+    start(root);
+    assert_eq!(list(root, None, None).unwrap().len(), 1);
+    let db = open(root).unwrap();
+    for id in ["bad", "future", "Dup", "precision"] {
+        assert!(indexed(&db, id).is_err());
+        assert!(db
+            .execute(
+                "INSERT INTO sessions VALUES(?1,?2,1)",
+                params![id, legacy_row(id).to_string()]
+            )
+            .is_err());
+    }
+    assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), input.as_bytes());
+    assert_eq!(
+        fs::read(root.join(DIRECTORY).join("original.json")).unwrap(),
+        input.as_bytes()
+    );
+}
+
+#[test]
+fn truncated_index_recovers_complete_records_and_only_a_verified_temp() {
+    for mode in ["none", "valid", "stale", "unrelated"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let input = br#"[{"id":"a","agentDir":"/w","data":{"id":"nested","agentDir":"/x"}},{"id":"b","name":"#;
+        fs::write(root.join(LEGACY), input).unwrap();
+        let tmp = root.join("sessions.json.tmp");
+        if mode != "none" {
+            let contents = if mode == "unrelated" {
+                r#"[{"id":"a","agentDir":"/other"},{"id":"c","agentDir":"/w"}]"#
+            } else {
+                r#"[{"id":"a","agentDir":"/w","data":{"id":"nested","agentDir":"/x"}},{"id":"b","agentDir":"/w"}]"#
+            };
+            fs::write(&tmp, contents).unwrap();
+            if mode == "stale" {
+                fs::File::options()
+                    .write(true)
+                    .open(&tmp)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+                    .unwrap();
+            }
+        }
+        body(root, "b");
+        start(root);
+        assert!(one(root, "a").unwrap().is_some());
+        assert_eq!(one(root, "b").unwrap().is_some(), mode == "valid");
+        assert!(one(root, "nested").unwrap().is_none());
+        assert!(one(root, "c").unwrap().is_none());
+        assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), input);
+    }
+}
+
+#[test]
+fn recover_interrupted_legacy_append_and_expired_ownerless_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    start(root);
+    let lock = root.join("session-locks/fixture-session.jsonl.lock");
+    fs::create_dir_all(&lock).unwrap();
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../src/shared/fixtures/session-transcript-v2.json"
+    ))
+    .unwrap();
+    let wire = fixtures["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "torn-tail")
+        .unwrap()["wire"]
+        .as_str()
+        .unwrap();
+    fs::create_dir_all(root.join("sessions-v2")).unwrap();
+    let path = root.join("sessions-v2/fixture-session.jsonl");
+    fs::write(&path, wire).unwrap();
+    replace(
+        root,
+        json!([{"id":"fixture-session","agentDir":"/w","transcriptFormat":2}]),
+    );
+    start(root);
+    assert!(one(root, "fixture-session").unwrap().is_none());
+    assert!(indexed(&open(root).unwrap(), "fixture-session").is_err());
+    #[cfg(unix)]
+    fs::File::open(&lock)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+    #[cfg(not(unix))]
+    fs::remove_dir(&lock).unwrap();
+    start(root);
+    assert!(one(root, "fixture-session").unwrap().is_some());
+    assert_eq!(fs::read(&path).unwrap(), wire.as_bytes());
+    publish(root).unwrap();
+}
+
+#[test]
+fn verified_unchanged_store_is_not_blocked_by_a_leftover_compatibility_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    start(root);
+    add(root, "healthy");
+    let lock = root.join("sessions.lock");
+    fs::create_dir(&lock).unwrap();
+    fs::write(lock.join("owner"), format!("rust:{}", std::process::id())).unwrap();
+    start(root);
+    assert!(one(root, "healthy").unwrap().is_some());
+    assert!(lock.exists());
+    assert!(publish(root).is_err());
+}
+
+#[test]
+fn isolates_balanced_malformed_rows_without_extracting_nested_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = br#"[{"id":"a","agentDir":"/w","title":"\",]"}, {"bad":[,{"id":"nested","agentDir":"/w"}]}, {"id":"x","id":"y","agentDir":"/w"}, {"id":"b","agentDir":"/w"}]"#;
+    fs::write(root.join(LEGACY), input).unwrap();
+    start(root);
+    let db = open(root).unwrap();
+    assert!(indexed(&db, "a").unwrap());
+    assert!(indexed(&db, "b").unwrap());
+    assert!(indexed(&db, "x").is_err());
+    assert!(indexed(&db, "y").is_err());
+    assert!(!indexed(&db, "nested").unwrap());
+    assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), input);
+}
+
+#[test]
+fn previous_store_gets_recovery_schema_without_replaying_initial_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    start(root);
+    add(root, "live");
+    exec(
+        root,
+        "DROP TRIGGER reserve_unresolved_session; DROP TRIGGER forget_removal_evidence;
+        DROP TABLE unresolved_sessions; DROP TABLE removal_evidence;
+        INSERT INTO pending_removals VALUES('old','v2');",
+    );
+    start(root);
+    let db = open(root).unwrap();
+    assert!(db.table_exists(None, "removal_evidence").unwrap());
+    assert!(indexed(&db, "live").unwrap());
+    publish(root).unwrap();
+    assert_eq!(ids(root), ["live"]);
+}
+
+#[test]
+fn invalid_id_encoding_is_local_and_torn_secondary_keeps_bindings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let initial = br#"[{"id":"ok","agentDir":"/w"},{"id":"bad\ud800","agentDir":"/w"}]"#;
+    fs::write(root.join(LEGACY), initial).unwrap();
+    start(root);
+    assert!(indexed(&open(root).unwrap(), "ok").unwrap());
+    for id in ["ready", "torn"] {
+        body(root, id);
+    }
+    let partial =
+        br#"[{"id":"bad\ud800","agentDir":"/w"},{"id":"ready","agentDir":"/w"},{"id":"torn"#;
+    fs::write(root.join(LEGACY), partial).unwrap();
+    start(root);
+    let db = open(root).unwrap();
+    assert!(indexed(&db, "ready").unwrap());
+    assert!(indexed(&db, "torn").is_err());
+    let rows = restore_paths(
+        root,
+        &BTreeSet::from(["ready".into(), "TORN".into(), "gone".into()]),
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.contains(&json!({"id":"TORN","unresolved":1})));
+    assert_eq!(fs::read(root.join(LEGACY)).unwrap(), partial);
+    replace(root, json!([legacy_row("ready"), legacy_row("torn")]));
+    start(root);
+    assert!(indexed(&db, "torn").unwrap());
+    assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), initial);
+}
+
+#[test]
+fn malformed_workspace_does_not_break_neighboring_im_or_tab_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let input = r#"[{"id":"ok","agentDir":"/w","title":"\ud800"},{"id":"bad","agentDir":"/bad\ud800"},{"id":"project","agentDir":"/w","projectId":"p\ud800"}]"#;
+    fs::write(root.join(LEGACY), input).unwrap();
+    start(root);
+    let db = open(root).unwrap();
+    assert_eq!(list(root, None, None).unwrap().len(), 1);
+    // A previous build could already have accepted this directory.
+    db.execute(
+        "INSERT INTO sessions VALUES('prior',?1,1)",
+        [r#"{"id":"prior","agentDir":"/prior\ud800"}"#],
+    )
+    .unwrap();
+    let ids = ["ok", "bad", "project", "prior"].map(str::to_owned);
+    let rows = restore_paths(root, &BTreeSet::from(ids)).unwrap();
+    assert!(indexed(&db, "ok").unwrap());
+    assert!(rows.contains(&json!({"id":"ok","agentDir":"/w"})));
+    for id in ["bad", "project", "prior"] {
+        assert!(indexed(&db, id).is_err());
+        assert!(rows.contains(&json!({"id":id,"unresolved":1})));
+    }
+    assert_eq!(fs::read(root.join(ARCHIVE)).unwrap(), input.as_bytes());
+}
+
+#[test]
+fn first_and_supplemental_import_prefer_verified_v2_even_when_the_old_list_lacks_a_format() {
+    for first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if !first {
+            start(root);
+        }
+        body(root, "old");
+        body(root, "both");
+        let v1 = root.join("sessions/both.jsonl");
+        let v2 = root.join("sessions-v2/both.jsonl");
+        fs::create_dir_all(v2.parent().unwrap()).unwrap();
+        crate::session_transcript::v2_fixture::write(
+            &v2,
+            r#"{"id":"u","role":"user","content":"new"}"#,
+        )
+        .unwrap();
+        let original = (fs::read(&v1).unwrap(), fs::read(&v2).unwrap());
+        let rows = json!([legacy_row("old"), legacy_row("both")]);
+        replace(root, rows.clone());
+        start(root);
+        assert_eq!(one(root, "both").unwrap().unwrap()["transcriptFormat"], 2);
+        assert!(one(root, "old")
+            .unwrap()
+            .unwrap()
+            .get("transcriptFormat")
+            .is_none());
+        assert!(!root.join("sessions-v2/old.jsonl").exists());
+        replace(root, json!([legacy_row("both"), legacy_row("old")]));
+        start(root);
+        publish(root).unwrap();
+        assert_eq!(one(root, "both").unwrap().unwrap()["transcriptFormat"], 2);
+        assert_eq!((fs::read(v1).unwrap(), fs::read(v2).unwrap()), original);
+    }
+}
+
+#[test]
+fn supplemental_json_checks_the_same_ownership_as_activation() {
+    let fixtures: Value = serde_json::from_str(include_str!(
+        "../../../src/shared/fixtures/session-transcript-v2.json"
+    ))
+    .unwrap();
+    for case in fixtures["legacySnapshots"].as_array().unwrap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        start(root);
+        let mut snapshot = case["snapshot"].clone();
+        snapshot["messages"] = json!([{"role":"user","content":"hello"}]);
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        fs::write(root.join("sessions/demo.json"), snapshot.to_string()).unwrap();
+        replace(
+            root,
+            json!([{"id":"demo","agentDir":"/workspace","projectId":"project"}]),
+        );
+        start(root);
+        assert_eq!(
+            !list(root, None, None).unwrap().is_empty(),
+            case["accepted"],
+            "{case}"
+        );
+    }
 }

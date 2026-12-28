@@ -6,7 +6,8 @@ import { createLegacySession } from './fixtures/session-store';
  * dynamic imports because SessionStore binds its paths at module load.
  */
 
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -80,6 +81,33 @@ afterAll(() => {
 });
 
 describe('Space #37 — transcript lock lifetime', () => {
+  it('keeps the fallback writer usable while Global exports the same session', async () => {
+    const { id } = await createSeededSession();
+    const { TranscriptFile } = await import('../session-transcript/file');
+    const publish = vi.spyOn(TranscriptFile.prototype, 'replace').mockRejectedValueOnce(new Error('volume busy'));
+    try {
+      expect(await store.activateSessionTranscript(id)).toBeUndefined();
+    } finally {
+      publish.mockRestore();
+    }
+    const { cursor } = await store.loadSessionTranscript(id);
+    // A second process sees a writable V2 directory while the original owner still has a V1 cursor.
+    await promisify(execFile)(process.execPath, ['--import', 'tsx/esm', '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import { handleSessionReadRoute } from './src/server/routes/session-read.ts';
+      const url = new URL('http://localhost/sessions/' + process.argv[1]);
+      const response = await handleSessionReadRoute(url.pathname, new Request(url), url);
+      assert.equal((await response.json()).session.messages[0].id, 'issue-522-user-message');
+    `, id], { env: { PATH: process.env.PATH, HOME: testHome, USERPROFILE: testHome, MYAGENTS_SIDECAR_ROLE: 'global' }, timeout: 8000 });
+    expect(store.getSessionMetadata(id)?.transcriptFormat).toBeUndefined();
+    expect((await store.appendSessionMessages(id, cursor, [
+      { id: 'reply', role: 'assistant', content: 'saved', timestamp: 't' },
+    ])).ok).toBe(true);
+    const restored = await store.activateSessionTranscript(id);
+    expect([...restored!.writer.projection.messages.keys()]).toEqual(['issue-522-user-message', 'reply']);
+    await store.releaseSessionTranscriptForBinding(id);
+  }, 12000);
+
   it('excludes a second writer until process death, then restores the original history without a PID probe', async () => {
     const session = await createSeededSession();
     const directory = join(testHome, '.myagents', 'session-locks');

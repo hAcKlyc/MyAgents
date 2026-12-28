@@ -38,9 +38,10 @@ export async function readLatestSessionResult(sessionId: string, live?: {
     const message = [...data.messages].reverse().find(item => item.role === 'assistant');
     if (!message) return { ...base, text: null, source: 'none' };
     const text = strictAssistantText(message.content).trim();
+    // Imported replies can carry their own terminal state without a product turn.
     const turnStatus = data.transcriptTurns?.find(turn => turn.id === message.turnId)?.status;
     const terminalStatus = turnStatus === 'complete' || turnStatus === 'stopped' || turnStatus === 'error'
-      ? turnStatus : data.transcriptTurns ? undefined : message.terminalStatus;
+      ? turnStatus : turnStatus === undefined ? message.terminalStatus : undefined;
     return { scope: 'latest-session-result', text: text || null, source: text ? 'history' : 'none', timestamp: message.timestamp,
       ...(message.turnId ? { turnId: message.turnId } : {}),
       ...(terminalStatus ? { terminalStatus } : {}),

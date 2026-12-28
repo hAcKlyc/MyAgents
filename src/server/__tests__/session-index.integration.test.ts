@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync, readFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, mkdirSync, readFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import fixtures from '../../shared/fixtures/session-transcript-v2.json';
 import { createTestIndex, seedRows, storedRows } from '../../test/session-index-fixture.mjs';
 
 let home: string;
@@ -174,10 +175,11 @@ it('resumes abandoned DSH removal and reserves the filename until all files are 
     writeFileSync(file, 'old');
   }
   const [old] = store.readMetadata(['one']);
+  const removal = await store.captureRemoval('one', 'all');
   await store.writeMetadata(tx => {
     tx.select(['one']);
     tx.save([]);
-    tx.reserveRemoval('one', 'all');
+    tx.reserveRemoval(removal);
   });
   store.closeSessionIndex();
   await expect(store.writeMetadata(tx => {
@@ -224,4 +226,139 @@ it('intersects exact HTTP fallback IDs with workspace ownership before projectio
   expect(api.listStoredSessions('/w', ['legacy', 'legacy', 'two']).map(row => row.id)).toEqual(['legacy']);
   expect(api.listStoredSessions(null, ['two']).map(row => row.id)).toEqual(['two']);
   expect(api.listStoredSessions('/w', ['one'])).toEqual([]); // explicit null is not a legacy path claim
+});
+
+function transcript(name: string, body: string): string {
+  const file = join(home, '.myagents', name);
+  mkdirSync(join(file, '..'), { recursive: true });
+  writeFileSync(file, body);
+  return file;
+}
+
+it.each(['changed', 'untracked', 'busy', 'nested-add', 'nested-edit'])('retains %s pending files and still finishes an independent delete', async mode => {
+  const api = await import('../SessionStore');
+  const file = transcript('sessions-v2/one.jsonl', 'old');
+  const other = transcript('sessions/two.jsonl', 'old');
+  const attachment = transcript('generated/tool-attachments/one/turn/file', 'old');
+  const first = await store.captureRemoval('one', 'all');
+  const second = await store.captureRemoval('two', 'legacy');
+  await store.writeMetadata(tx => {
+    tx.select(['one', 'two']);
+    tx.save([]);
+    tx.reserveRemoval(first);
+    tx.reserveRemoval(second);
+  });
+  if (mode === 'nested-add') transcript('generated/tool-attachments/one/turn/new', 'new attachment');
+  if (mode === 'nested-edit') writeFileSync(attachment, 'changed in place');
+  if (mode === 'changed') writeFileSync(file, 'old + new turn from a downgraded writer');
+  if (mode === 'untracked') peer.exec("DELETE FROM removal_evidence WHERE id='one'");
+  if (mode === 'busy') mkdirSync(join(home, '.myagents/session-locks/one.jsonl.lock'), { recursive: true });
+  const before = readFileSync(file);
+  await api.resumeSessionRemovals();
+  expect(readFileSync(file)).toEqual(before);
+  expect(readFileSync(attachment, 'utf8')).toBe(mode === 'nested-edit' ? 'changed in place' : 'old');
+  expect(existsSync(other)).toBe(false);
+  expect(store.pendingRemovals()).toEqual([{ id: 'one', scope: 'all' }]);
+  expect(peer.prepare("SELECT id FROM removal_evidence WHERE id='two'").get()).toBeUndefined();
+});
+
+it('never represents a reserved identity as a deleted session', async () => {
+  const api = await import('../SessionStore');
+  peer.exec("INSERT INTO unresolved_sessions VALUES('ambiguous')");
+  expect(() => api.getSessionMetadata('Ambiguous')).toThrow('recovery');
+  expect(api.getSessionMetadata('missing')).toBeNull();
+  expect(api.getSessionMetadata('two')?.id).toBe('two');
+});
+
+it('keeps a reverse conflict from resolving a pending rewind or changing the native binding', async () => {
+  const api = await import('../SessionStore');
+  const row = { ...store.readMetadata(['one'])[0], runtimeSessionId: 'before', pendingConversationMutation: {
+    schemaVersion: 1, kind: 'codex-rewind', sourceRuntimeSessionId: 'before', replacementRuntimeSessionId: 'after',
+    sourceMessageCount: 2, targetMessageCount: 1,
+  } };
+  peer.prepare("UPDATE sessions SET body=? WHERE id='one'").run(JSON.stringify(row));
+  const legacy = transcript('sessions/one.jsonl', '{"role":"user","content":"one"}\n');
+  const v2 = transcript('sessions-v2/one.jsonl', 'other');
+  expect(await api.resolvePendingConversationMutation('one')).toMatchObject({ success: false, reason: 'storage_consistency_error' });
+  expect(store.readMetadata(['one'])[0]).toEqual(row);
+  expect(existsSync(legacy) && existsSync(v2)).toBe(true);
+});
+
+it('reads legacy history without migrating, masking bad records or losing valid neighbors', async () => {
+  const api = await import('../SessionStore');
+  const good = '{"role":"user","content":"kept"}';
+  const bad = transcript('sessions/one.json', '{"messages":{"unknown":"important"}}');
+  const healthy = transcript('sessions/two.json', '{"messages":[' + good + ']}');
+  const partial = transcript('sessions/legacy.jsonl', good + '\nnull\n{bad\n' + good);
+  const all = await Promise.all(api.getAllSessionMetadata().map(row => api.getSessionDataFromMetadata(row)));
+  expect(all[0]).toMatchObject({ transcriptRecovery: 'unavailable', messages: [] });
+  expect(all[1].messages).toHaveLength(1);
+  expect(all[2].transcriptRecovery).toBe('incomplete');
+  expect(all[2].messages).toHaveLength(2);
+  await expect(api.loadSessionTranscript('one')).rejects.toThrow();
+  expect(readFileSync(bad, 'utf8')).toContain('important');
+  expect(existsSync(healthy)).toBe(true);
+  expect(readFileSync(partial, 'utf8')).toContain('{bad');
+});
+
+it.each(['jsonl', 'json'])('reads and continues V2 without touching a newer legacy .%s copy', async ext => {
+  const api = await import('../SessionStore');
+  const id = 'fixture-session';
+  const row = { id, agentDir: '/w', transcriptFormat: 2 };
+  peer.prepare('INSERT INTO sessions VALUES(?,?,1)').run(id, JSON.stringify(row));
+  const wire = fixtures.cases.find(item => item.name === 'interrupted-open-turn')!.wire;
+  const file = transcript('sessions-v2/' + id + '.jsonl', wire);
+  const stamp = api.historyFileStamp(id, 2);
+  const messages = [{ id: 'other', role: 'user', content: 'only in V1' }];
+  const original = ext === 'json' ? JSON.stringify({ messages }) : JSON.stringify(messages[0]) + '\n';
+  const legacy = transcript('sessions/' + id + '.' + ext, original);
+  expect(api.historyFileStamp(id, 2)).toBe(stamp);
+  const cold = await api.getSessionData(id);
+  expect(cold?.transcriptRecovery).toBeUndefined();
+  expect(cold?.messages.map(m => m.id)).toEqual(['u1', 'a1']);
+  const { cursor } = await api.loadSessionTranscript(id);
+  expect((await api.appendSessionMessages(id, cursor, [{
+    id: 'new-turn', role: 'user', content: 'continued on V2', timestamp: new Date().toISOString(),
+  }])).ok).toBe(true);
+  expect(api.getActiveSessionTranscript(id)?.writer.status.state).toBe('healthy');
+  await api.releaseSessionTranscriptForBinding(id);
+  expect((await api.getSessionData(id))?.messages.map(m => m.id)).toEqual(['u1', 'a1', 'new-turn']);
+  expect(readFileSync(file, 'utf8')).toContain('continued on V2');
+  expect(readFileSync(legacy, 'utf8')).toBe(original);
+  expect(await api.deleteSession(id, { kind: 'user-delete' })).toEqual({ deleted: true });
+  expect(existsSync(file)).toBe(false);
+  expect(readFileSync(legacy, 'utf8')).toBe(original);
+});
+
+it.each(['invalid-header', 'invalid-tail'])('opens %s history quietly and retains new content separately on retirement', async mode => {
+  const api = await import('../SessionStore');
+  const { readTranscriptFile } = await import('../session-transcript/file');
+  const id = 'fixture-session';
+  const row = { id, agentDir: '/w', transcriptFormat: 2 };
+  peer.prepare('INSERT INTO sessions VALUES(?,?,1)').run(id, JSON.stringify(row));
+  const wire = fixtures.cases.find(item => item.name === 'interrupted-open-turn')!.wire;
+  const source = mode === 'invalid-header' ? 'bad header\n' : wire + '{"invalid":true}\n';
+  const file = transcript('sessions-v2/' + id + '.jsonl', source);
+  const legacy = transcript('sessions/' + id + '.jsonl', '{"role":"user","content":"only in V1"}\n');
+  const active = (await api.activateSessionTranscript(id))!;
+  expect(active.writer.caughtUp).toBe(true);
+  expect((await api.getSessionData(id))?.transcriptRecovery).toBe(mode === 'invalid-header' ? 'unavailable' : 'incomplete');
+  expect((await api.getSessionData('two'))?.id).toBe('two');
+  const notify = vi.fn();
+  const unsubscribe = api.subscribeTranscriptSaveStatus(notify);
+  active.writer.observe({ kind: 'message-create', message: {
+    id: 'new-turn', role: 'user', content: 'new content', timestamp: new Date().toISOString(),
+  } });
+  expect(notify).toHaveBeenCalledOnce();
+  unsubscribe();
+  await expect(api.drainSessionTranscripts()).rejects.toThrow('still saving');
+  await api.releaseSessionTranscriptForBinding(id);
+  const dir = join(home, '.myagents/sessions-v2');
+  const copies = readdirSync(dir).filter(name => name.endsWith('.recovery'));
+  expect(copies).toHaveLength(1);
+  const saved = await readTranscriptFile(join(dir, copies[0]), id);
+  expect(saved.projection.messages.get('new-turn')?.content).toBe('new content');
+  expect(readFileSync(file, 'utf8')).toEqual(source);
+  expect(readFileSync(legacy, 'utf8')).toContain('only in V1');
+  expect(store.readMetadata([id])[0]).toEqual(row);
 });

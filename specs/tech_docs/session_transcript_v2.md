@@ -4,7 +4,13 @@
 
 ## 格式与创建
 
-[SQLite 元数据](session_architecture.md#session-index)中的 `transcriptFormat: 2` 将会话固定到 `sessions-v2/<id>.jsonl`。不含该字段的旧会话沿用 `sessions/<id>.jsonl` / `.json`（V1）原有读写与兼容路径。所有新建与 Fork 目标一律采用 V2，不提供自动迁移、双写或 V2 → V1 降级；遇到未知版本、元数据与文件冲突或文件缺失时仅报告不可安全保存，不猜测另一份历史。
+[SQLite 元数据](session_architecture.md#session-index)中的 `transcriptFormat: 2` 指向 `sessions-v2/<id>.jsonl`。新建和 Fork 目标直接采用 V2。旧会话不含该字段，原件位于 `sessions/<id>.jsonl` 或 `.json`。两份正文并存时以已确认的 V2 为准，V1 即使更新也不参与合并。V2 损坏时沿用自身恢复规则。
+
+### 存量会话按需升级
+
+- **升级入口**。只有执行持有者在 `activateSessionTranscript` 内调用[转换器](../../src/server/session-transcript/legacy-upgrade.ts)。桌面打开会话、IM、Task 等先等绑定完成，再取得正文写入游标。仅有元数据的旧会话在首次激活时建立空 V2。列表、预览、导出、单条统计、CLI 读取与冷 Fork 都不改变来源格式，避免让正在用 V1 兜底的会话失去写入权。搜索、全局消息用量统计与自动记忆扫描只处理 V2。
+- **提交次序**。在已有单会话正文锁内复查元数据，读取一份完整 V1，保留消息顺序、已有 ID、时间、终态、工具内容和附件引用。JSON 快照若有明确的会话或工作区归属冲突，仅隔离该条。双方都有项目 ID 时以 ID 为准，否则核对已有的工作区路径。复用 V2 baseline 的临时文件、回读校验和原子发布，最后在短事务内重读最新行并只设置 `transcriptFormat`。SQLite 提交完成才可启动 V2 写入者。不改变产品 ID、原生续接身份或工作区归属。
+- **中断与降级**。已有有效 V2 时只补索引，包含上次文件已发布但 SQLite 尚未提交的情况。目标发布前转换失败且来源可安全使用时，本次绑定沿用 V1，下次激活重试。旧 JSON 若需改用 V1 JSONL 追加，原件在同目录保留为 `<id>.json.<uuid>.bak`。歧义来源、未完成的编辑意图及无法确认身份的 V2 不得覆盖。升级成功后不再双写。旧索引回退兼容范围见[会话架构](session_architecture.md#session-index)。
 
 - **创建与绑定**：`createSessionMetadata` 与绑定模块的 `prepare / commit` 锁定会话身份。新会话先建立内存活跃视图，文件与元数据由后台异步落盘，磁盘写故障不撤销已接收的 AI 请求。`updateSessionMetadataForBinding` 以当前执行绑定做 CAS 校验；产品编辑 `updateSessionMetadata` 仍在锁内重读磁盘；Global Sidecar 创建未打开会话时经 `publishSessionForHandoff` 发布并释放 writer。
 - **跨进程一致性**：元数据尚未落盘的窗口期内，Rust 沿活跃或恢复中的 Session Sidecar 保留既定 Runtime 与来源，不回落到 Agent 默认值。跨进程续聊优先看 `SidecarManager` 的逻辑持有者，无持有者时才以磁盘索引判断失效；IM / Heartbeat、Task single-session、Inbox / watch 与评论均遵循同一生命周期门禁。冷读元数据或空历史不创建目录。
@@ -29,7 +35,9 @@
 <a id="生命周期与显式操作"></a>
 ## 生命周期与显式操作
 
-Sidecar 退出时，`drainSessionTranscripts` 在同一截止时间内等待所有活跃 writer，包括等待期间新增的正文和仅有元数据的提交。全部追平后才一起撤销。已损坏但只读的冷历史没有新增保存义务。失败保留 writer 并向调用方报错。此保证限于进程内，不能据此推断宿主退出、自动更新或系统终止都可取消。
+Sidecar 退出时，`drainSessionTranscripts` 在同一截止时间内等待所有活跃 writer，包括等待期间新增的正文和仅有元数据的提交。全部追平后才一起撤销。已损坏但只读的冷历史没有新增保存义务，中断状态仅用于展示。受阻 writer 若收到新消息，在排空失败或切换绑定前用同一基线写入和回读校验逻辑保留独立副本 `sessions-v2/.<id>.<generation>.recovery`，不覆盖正文、不推进原保存游标、不自动合并。副本失败时不能主动退役并丢弃该 writer。失败保留 writer 并向调用方报错。此保证限于进程内，不能据此推断宿主退出、自动更新或系统终止都可取消。
+
+被动读取 V1 历史不触发迁移。缺失或异常消息数组不作为空历史删除。格式核对先于回退绑定、追加、删除和原生清理。清理 V2 会话时保留同 ID 的旧正文，V2 文件缺失时不接管已有的 V1 正文。读取异常按单条返回 `transcriptRecovery`，仅在对应对话内标注。对话菜单通过当前 Tab 读取实时内容，历史列表通过 Global 读取已保存内容。导出仅包含可读部分时在 Markdown 标明，完全不可读时不生成空文件。
 
 排查积压时一起看 `pendingRevisions`、`oldestMs`、`writingThrough` 和 `unconfirmedBytes`。队列清空时可能仍有在途写入，元数据提交可以是零字节，重写基线时未知大小记作 `null`。
 
@@ -61,7 +69,7 @@ DSH 同样使用 V2 实时视图与后台 writer（含 `origin: 'collaboration'`
 
 - **内容裁剪与溢出引用**：历史 REST、重放与实时快照共用 256 KiB 预算，仅裁剪工具与思考预览，不裁剪用户或助手正文。单条 `chat:init` / `chat:message-replay` / `chat:transcript-operation` JSON 超过 256 KiB 时，由 SSE 队列串行写入 `/refs/:id`（1 小时 TTL，非持久历史）并发送 `sse-payload-ref` 包装事件，仅允许队首异步写入以保 revision 顺序；失败或队列超限直接断连重试，绝不跳过正文继续发增量。终态通知事件不走该包装，由 Rust 直接读取。
 - **客户端解析与建连基线**：`SseConnection` 在业务分发前自动拉取 ref 全文并阻塞同连接后续事件；断连或换代即取消旧拉取，异常按有上限退避持续重试（仅 surface 主动断开才停止）。SSE 建连以 `getStreamReplaySnapshot({ includeHistory: false })` 发送状态、实时行与 `snapshotRevision`：与前端基线一致则直接接增量，存在缺口（即使后端已空闲）则经 REST 分页恢复（`pending → real` 重连需在 App 接受新身份后触发恢复）。
-- **实时订阅与首条消息**：Runtime 获取 writer 时即订阅规范操作，保证冷会话首条输出有序入流；V2 用户正文以 `message-create` 为准，`live-user-echo` 仅同步受理状态并保留本地附件预览。Chat Tab 与桌宠共用 `transcriptDisplay`、`transcriptToolDisplay`、`liveRevisionFence` 与保存状态 toast（故障 5 秒、恢复 3 秒，按 Session/incident 去重，只有真实落盘且缺口消除才算恢复）。
+- **实时订阅与首条消息**：Runtime 获取 writer 时即订阅规范操作，保证冷会话首条输出有序入流；V2 用户正文以 `message-create` 为准，`live-user-echo` 仅同步受理状态并保留本地附件预览。Chat Tab 与桌宠共用 `transcriptDisplay`、`transcriptToolDisplay`、`liveRevisionFence` 与保存状态 toast（旧历史异常、短暂重试均静默。仅状态为 degraded 且有未保存的新版本时警告 5 秒，真实落盘且缺口消除后提示恢复 3 秒，按 Session/incident 去重）。
 
 ### 桌面乐观发送与草稿交接
 
@@ -75,7 +83,7 @@ DSH 同样使用 V2 实时视图与后台 writer（含 `origin: 'collaboration'`
 
 文件读端按 UTF-8 流分块扫描换行并累计未完记录字节数后交解码器校验；V2 分页接口先按范围筛选消息 ID 再转换载荷，并在同一同步边界读取 writer 元数据与行数据。排查桌面冷打开首屏延迟时，可关联同一 Tab 的 `history_page_requested` → Rust HTTP 转发 → `history_page_encoded` → `history_response_decoded` → `history_rows_visible` 日志。
 
-Rust Search watcher 同时监听 `sessions` 与 `sessions-v2`：V2 按 Session/message ID 增量更新，派生游标缓存（上限 4 会话、128 MiB）须先校验完整已索引前缀，覆盖 generation 与有效末批边界。启动先监听，再以随 Tantivy 文档一并提交的内容摘要核对离线与初扫期间的变更，详见[搜索索引对账](./search_architecture.md#启动与增量对账)。搜索只重建自身索引，不改写历史。Memory 读端共用同一格式判定。
+Rust Search watcher 只跟踪已发布的 V2 正文与 SQLite 变更。V2 按 Session/message ID 增量更新，派生游标缓存（上限 4 会话、128 MiB）须先校验完整已索引前缀，覆盖 generation 与有效末批边界。启动先监听，再以随 Tantivy 文档一并提交的内容摘要核对离线与初扫期间的变更，详见[搜索索引对账](./search_architecture.md#启动与增量对账)。搜索只重建自身索引，不改写历史。自动记忆分析也只选择 V2 会话。
 
 ## 验证与基准入口
 
@@ -90,7 +98,7 @@ node --import tsx/esm scripts/benchmark-session-transcript.mjs --keep-fixtures
 MYAGENTS_TRANSCRIPT_BENCH_DIR=<root> cargo test benchmark_cold_fold -- --ignored --nocapture
 # 流式队列与内存观测
 node --expose-gc --import tsx/esm scripts/benchmark-session-transcript.mjs --live-only
-# V1 / V2 索引基准
+# V1 过滤与 V2 索引基准
 node --import tsx/esm scripts/benchmark-session-transcript.mjs --index-fixtures
 MYAGENTS_TRANSCRIPT_INDEX_BENCH_DIR=<root> cargo test benchmark_v1_v2_indexing -- --ignored --nocapture
 ```

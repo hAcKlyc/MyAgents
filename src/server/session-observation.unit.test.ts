@@ -39,7 +39,7 @@ describe('Session observation truth', () => {
     expect(await readLatestSessionResult('s')).toMatchObject({ source: 'unavailable' });
     for (const status of ['complete', 'stopped', 'error', 'running', 'interrupted']) {
       mocks.history.mockResolvedValue({ messages: [{ role: 'assistant', content: 'partial', turnId: 'old',
-        timestamp: 'then', transcriptState: 'complete' }], transcriptTurns: [{ id: 'old', status }, { id: 'new', status: 'complete' }] });
+        timestamp: 'then', transcriptState: 'complete', terminalStatus: 'error' }], transcriptTurns: [{ id: 'old', status }, { id: 'new', status: 'complete' }] });
       const result = await readLatestSessionResult('s');
       expect(result).toMatchObject({ text: 'partial', source: 'history', turnId: 'old', timestamp: 'then' });
       expect(result.terminalStatus).toBe(['complete', 'stopped', 'error'].includes(status) ? status : undefined);

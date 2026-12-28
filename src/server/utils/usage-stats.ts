@@ -58,6 +58,12 @@ function usageProviderId(usage: MessageUsage, fallbackProviderId?: string): stri
   return typeof providerId === 'string' && providerId.trim() ? providerId : undefined;
 }
 
+// Historical payloads predate the current usage schema. Never let a
+// malformed counter change the type of a running total.
+function tokens(value: number | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
 export function addUsageToByModel(
   byModel: UsageByModel,
   model: string,
@@ -69,6 +75,7 @@ export function addUsageToByModel(
   },
   providerId?: string,
 ): void {
+  if (!stats || typeof stats !== 'object' || typeof model !== 'string') return;
   const key = usageModelKey(model, providerId);
   if (!byModel[key]) {
     byModel[key] = {
@@ -81,10 +88,10 @@ export function addUsageToByModel(
       ...(providerId ? { providerId } : {}),
     };
   }
-  byModel[key].inputTokens += stats.inputTokens ?? 0;
-  byModel[key].outputTokens += stats.outputTokens ?? 0;
-  byModel[key].cacheReadTokens += stats.cacheReadTokens ?? 0;
-  byModel[key].cacheCreationTokens += stats.cacheCreationTokens ?? 0;
+  byModel[key].inputTokens += tokens(stats.inputTokens);
+  byModel[key].outputTokens += tokens(stats.outputTokens);
+  byModel[key].cacheReadTokens += tokens(stats.cacheReadTokens);
+  byModel[key].cacheCreationTokens += tokens(stats.cacheCreationTokens);
   byModel[key].count++;
 }
 
@@ -97,7 +104,7 @@ export function addMessageUsageToByModel(
   if (!usage) return;
 
   const providerId = usageProviderId(usage, fallbackProviderId);
-  if (usage.modelUsage && Object.keys(usage.modelUsage).length > 0) {
+  if (usage.modelUsage && typeof usage.modelUsage === 'object' && Object.keys(usage.modelUsage).length > 0) {
     for (const [model, stats] of Object.entries(usage.modelUsage)) {
       addUsageToByModel(byModel, model, stats, providerId);
     }
@@ -137,6 +144,7 @@ export function aggregateGlobalUsageStats(
   for (const session of sessions) {
     let hasInRangeMessage = false;
     for (const message of session.messages) {
+      if (typeof message?.timestamp !== 'string' || typeof message.content !== 'string') continue;
       const timestampMs = Date.parse(message.timestamp);
       if (!Number.isFinite(timestampMs) || timestampMs < cutoffMs) continue;
 
@@ -159,12 +167,12 @@ export function aggregateGlobalUsageStats(
       }
 
       if (!message.usage) continue;
-      summary.totalInputTokens += message.usage.inputTokens ?? 0;
-      summary.totalOutputTokens += message.usage.outputTokens ?? 0;
-      summary.totalCacheReadTokens += message.usage.cacheReadTokens ?? 0;
-      summary.totalCacheCreationTokens += message.usage.cacheCreationTokens ?? 0;
-      daily.inputTokens += message.usage.inputTokens ?? 0;
-      daily.outputTokens += message.usage.outputTokens ?? 0;
+      summary.totalInputTokens += tokens(message.usage.inputTokens);
+      summary.totalOutputTokens += tokens(message.usage.outputTokens);
+      summary.totalCacheReadTokens += tokens(message.usage.cacheReadTokens);
+      summary.totalCacheCreationTokens += tokens(message.usage.cacheCreationTokens);
+      daily.inputTokens += tokens(message.usage.inputTokens);
+      daily.outputTokens += tokens(message.usage.outputTokens);
       addMessageUsageToByModel(byModel, message, session.providerId);
     }
     if (hasInRangeMessage) summary.totalSessions++;
@@ -198,16 +206,16 @@ export function buildSessionDetailedUsageStats(session: SessionData): SessionDet
     }
 
     if (!message.usage) continue;
-    summary.totalInputTokens += message.usage.inputTokens ?? 0;
-    summary.totalOutputTokens += message.usage.outputTokens ?? 0;
-    summary.totalCacheReadTokens += message.usage.cacheReadTokens ?? 0;
-    summary.totalCacheCreationTokens += message.usage.cacheCreationTokens ?? 0;
+    summary.totalInputTokens += tokens(message.usage.inputTokens);
+    summary.totalOutputTokens += tokens(message.usage.outputTokens);
+    summary.totalCacheReadTokens += tokens(message.usage.cacheReadTokens);
+    summary.totalCacheCreationTokens += tokens(message.usage.cacheCreationTokens);
     addMessageUsageToByModel(byModel, message, session.providerId);
     details.push({
       turnTrigger,
       model: message.usage.model,
-      inputTokens: message.usage.inputTokens ?? 0,
-      outputTokens: message.usage.outputTokens ?? 0,
+      inputTokens: tokens(message.usage.inputTokens),
+      outputTokens: tokens(message.usage.outputTokens),
       cacheReadTokens: message.usage.cacheReadTokens,
       cacheCreationTokens: message.usage.cacheCreationTokens,
       toolCount: message.toolCount,

@@ -84,7 +84,7 @@ pub fn is_legacy_pre_query_managed_codex_draft(session: &Value, sessions_dir: &P
     let Some(session_id) = session.get("id").and_then(Value::as_str) else {
         return false;
     };
-    !session_has_user_messages(session_id, sessions_dir)
+    !has_legacy_body(session_id, sessions_dir)
 }
 
 fn is_managed_codex_runtime_backed_birth(session: &Value) -> bool {
@@ -146,44 +146,18 @@ fn stats_show_activity(stats: Option<&Value>) -> bool {
     .any(|key| stats.get(*key).and_then(Value::as_u64).unwrap_or(0) > 0)
 }
 
-fn session_has_user_messages(session_id: &str, sessions_dir: &Path) -> bool {
-    let jsonl_path = sessions_dir.join(format!("{}.jsonl", session_id));
-    match fs::read_to_string(jsonl_path) {
-        Ok(content) => {
-            for line in content
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-            {
-                let Ok(msg) = serde_json::from_str::<Value>(line) else {
-                    return true;
-                };
-                if msg.get("role").and_then(Value::as_str) == Some("user") {
-                    return true;
-                }
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(_) => return true,
-    }
-
-    let legacy_path = sessions_dir.join(format!("{}.json", session_id));
-    let content = match fs::read_to_string(legacy_path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == ErrorKind::NotFound => return false,
-        Err(_) => return true,
-    };
-    let Ok(parsed) = serde_json::from_str::<Value>(&content) else {
+// Listing cannot read a V1 body just to classify a draft. Keep a non-empty
+// or inaccessible file discoverable until the user actually opens it.
+fn has_legacy_body(session_id: &str, sessions_dir: &Path) -> bool {
+    if !crate::session_transcript::is_valid_session_id(session_id) {
         return true;
-    };
-    parsed
-        .get("messages")
-        .and_then(Value::as_array)
-        .is_some_and(|messages| {
-            messages
-                .iter()
-                .any(|msg| msg.get("role").and_then(Value::as_str) == Some("user"))
-        })
+    }
+    ["jsonl", "json"].iter().any(|ext| {
+        match fs::metadata(sessions_dir.join(format!("{session_id}.{ext}"))) {
+            Ok(info) => info.len() > 0,
+            Err(error) => error.kind() != ErrorKind::NotFound,
+        }
+    })
 }
 
 #[cfg(test)]

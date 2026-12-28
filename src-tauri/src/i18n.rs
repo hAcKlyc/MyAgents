@@ -164,6 +164,8 @@ pub fn t<'a>(key: &'a str, locale: SupportedLocale) -> &'a str {
         (SupportedLocale::EnUs, "sessions.retry") => "Retry",
         (SupportedLocale::ZhCn, "sessions.busy") => "上一版本仍在运行。请等待后台会话结束并退出旧程序，然后重试。",
         (SupportedLocale::EnUs, "sessions.busy") => "The previous version is still running. Wait for background sessions to finish and quit it before retrying.",
+        (SupportedLocale::ZhCn, "sessions.invalid") => "会话列表已损坏，未找到可确认的完整记录。请保留原文件和备份，恢复可用的会话列表后重试。",
+        (SupportedLocale::EnUs, "sessions.invalid") => "No complete entries could be verified in the damaged session list. Keep the original files and backups. Restore a valid list before retrying.",
         (SupportedLocale::ZhCn, "sessions.unavailable") => "无法安全打开会话历史。请保留原文件与备份，检查磁盘空间、数据目录权限和索引完整性后重试。",
         (SupportedLocale::EnUs, "sessions.unavailable") => "Unable to open session history safely. Keep all files and backups. Check disk space, directory permissions and index integrity before retrying.",
         (SupportedLocale::ZhCn, "tray.open") => "打开 MyAgents",

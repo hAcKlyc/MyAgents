@@ -31,6 +31,7 @@ export interface TranscriptStorage {
   replace(expected: TranscriptCommitTarget, snapshot: TranscriptProjection, revision: number): Promise<TranscriptCommitTarget>;
   /** One-time live recovery; the storage owner must prove the target has no committed batch. */
   recoverEmptySource?(expected: TranscriptCommitTarget, snapshot: TranscriptProjection, revision: number): Promise<TranscriptCommitTarget>;
+  preserveRecovery?(expected: TranscriptCommitTarget, snapshot: TranscriptProjection, revision: number): Promise<void>;
   discardCandidate?(): Promise<void>;
 }
 
@@ -66,6 +67,7 @@ export class TranscriptWriter {
   private needsBaseline = false;
   private recordingComplete = true;
   private damagedReadOnly = false;
+  private preservedRevision?: number;
   private closed = false;
   private retiring = false;
   private blocked = false;
@@ -130,11 +132,16 @@ export class TranscriptWriter {
   /** No disk promise escapes into a content producer. */
   observe(operation: TranscriptOperation, boundary = false): void {
     if (this.closed) return;
+    const firstBlockedEdit = this.damagedReadOnly;
     this.damagedReadOnly = false;
     try {
       applyTranscriptOperation(this.projection, operation);
       this.liveRevision += 1;
       this.publishOperation(operation);
+      if (this.blocked) {
+        if (firstBlockedEdit) this.emit();
+        return;
+      }
       const detached = structuredClone(operation);
       const bytes = Buffer.byteLength(JSON.stringify(detached));
       // Keep a conservative pre-merge byte count. Re-serializing the growing
@@ -173,8 +180,8 @@ export class TranscriptWriter {
 
   /** Birth/metadata publication shares the serial IO queue without inventing a content event. */
   requestCommit(): void {
-    this.damagedReadOnly = false;
     if (this.closed || this.blocked) return;
+    this.damagedReadOnly = false;
     this.liveRevision += 1;
     // Adjacent metadata changes need only one barrier and never grow the queue.
     if (!this.needsBaseline) {
@@ -422,6 +429,18 @@ export class TranscriptWriter {
     return true;
   }
 
+  // An invalid source cannot acknowledge a save. Preserve any new messages
+  // separately before losing the owner, without advancing its durable cursor.
+  async preserveBlockedChanges(): Promise<void> {
+    if (!this.blocked || this.liveRevision === this.durableRevision || this.preservedRevision === this.liveRevision) return;
+    const revision = this.liveRevision;
+    if (!this.options.storage.preserveRecovery) throw new Error('Session history recovery unavailable');
+    await this.options.storage.preserveRecovery({ generation: this.generation, revision: this.durableRevision },
+      structuredClone(this.projection), revision);
+    this.preservedRevision = revision;
+    console.warn('[session-transcript] New messages preserved in a separate .recovery file');
+  }
+
   /** An explicit binding change may discard its uncommitted tail, but cannot
    * leave physical IO behind in a Sidecar now owned by another Session. A
    * deadline failure keeps this writer usable by the unchanged binding. */
@@ -435,7 +454,11 @@ export class TranscriptWriter {
       (this.inFlight ?? Promise.resolve()).then(() => true),
       new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); }),
     ]).finally(() => { if (timer) clearTimeout(timer); });
-    if (!settled) {
+    if (settled && this.blocked) {
+      try { await this.preserveBlockedChanges(); }
+      catch (error) { this.retiring = false; throw error; }
+    }
+    if (!settled || (this.blocked && this.liveRevision !== this.durableRevision && this.preservedRevision !== this.liveRevision)) {
       this.retiring = false;
       this.schedule(TRANSCRIPT_BATCH_MS);
       return false;

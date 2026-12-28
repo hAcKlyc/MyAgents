@@ -1586,9 +1586,9 @@ describe('external SessionEngine with fake runtime', () => {
   ] as const;
 
 
-  it.each(externalIdentities)(
-    'keeps V1 format and native identity across IM, Inbox and background continuation ($runtimeType/$runtimeSource)',
-    async (identity) => {
+  it.each(externalIdentities.flatMap(identity => [false, true].map(fallback => ({ ...identity, fallback }))))(
+    'keeps native identity after V1 activation across IM, Inbox and background continuation ($runtimeType/$runtimeSource, fallback=$fallback)',
+    async ({ fallback, ...identity }) => {
       const harness = await createHarness(
         ['IM', 'Inbox', 'background'].map((text) => ({
           kind: 'success',
@@ -1610,6 +1610,7 @@ describe('external SessionEngine with fake runtime', () => {
         runtimeSessionId: 'native-existing',
       };
       await insertLegacyRow(metadata);
+      productBirthFault.deny = fallback;
       await expect(
         harness.externalSession.restoreExternalSessionState(
           sessionId,
@@ -1617,6 +1618,7 @@ describe('external SessionEngine with fake runtime', () => {
           { type: 'desktop' },
         ),
       ).resolves.toEqual({ success: true });
+      productBirthFault.deny = false;
       const im = await harness.engine.enqueueImMessage({
         message: 'IM',
         requestId: 'im-existing',
@@ -1661,12 +1663,10 @@ describe('external SessionEngine with fake runtime', () => {
         runtime: identity.runtimeType,
         runtimeSource: identity.runtimeSource,
       });
-      expect(
-        harness.sessionStore.getSessionMetadata(sessionId)?.transcriptFormat,
-      ).toBeUndefined();
-      expect(
-        harness.sessionStore.getActiveSessionTranscript(sessionId),
-      ).toBeUndefined();
+      expect(harness.sessionStore.getSessionMetadata(sessionId)?.transcriptFormat).toBe(fallback ? undefined : 2);
+      const active = harness.sessionStore.getActiveSessionTranscript(sessionId);
+      if (fallback) expect(active).toBeUndefined();
+      else expect(await active?.writer.flush()).toBe(true);
       const inputs = (await harness.sessionStore.getSessionData(sessionId))?.messages.filter(row => row.role === 'user');
       expect(inputs?.at(-1)?.metadata?.historyScope).toBe('deny');
       expect(diagnostics().finals).toEqual([2, 5, 10].map(length =>
@@ -4010,7 +4010,9 @@ describe('external SessionEngine with fake runtime', () => {
       runtime: 'antigravity', runtimeSource: 'system-cli',
     });
     const scenario = { type: 'cron', taskId: 'task-guarded-append', intervalMinutes: 15, aiCanExit: false } as const;
+    productBirthFault.deny = true;
     await harness.externalSession.restoreExternalSessionState(sessionId, workspacePath, scenario);
+    productBirthFault.deny = false;
     const drain = vi.spyOn(await import('./tool-attachments'), 'awaitInFlightSaves');
     const append = vi.spyOn(await import('./external-session/transcript-persistence'), 'appendAndPersistExternalAssistantTurn');
     const accepted = async () => ({ accepted: true as const });
