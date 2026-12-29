@@ -211,6 +211,77 @@ async function createNativeHostFixture(
 describe.runIf(nativeSmokeEnabled)(
   "DSH RuntimeProcessHost native smoke",
   () => {
+    it.each(['default', 'max'] as const)('sends the selected custom Chat Completions effort (%s) on the wire', async effort => {
+      const fixture = await createNativeHostFixture('custom-effort');
+      const registry = new DshAttachmentRegistry(fixture.executionEnvironment.attachmentStagingRoot);
+      const requests: { method?: string; path?: string; body: Record<string, unknown> }[] = [];
+      const server = createServer(async (request, response) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        requests.push({ method: request.method, path: request.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const chunk = {
+          id: 'chatcmpl-test', object: 'chat.completion.chunk', created: 1, model: 'test-model',
+          choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+        };
+        response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      });
+      const host = fixture.createHost({
+        ...fixture.hostHandlers,
+        'host/credential/resolve': params => params.purpose === 'availability'
+          ? { kind: 'availability', available: true, authoritativeCredentialRevision: params.profileRevision }
+          : { kind: 'material', authoritativeCredentialRevision: params.profileRevision, material: { apiKey: 'fixture-key' } },
+        'host/hook/execute': () => ({ state: 'continue' }),
+        'host/attachment/acquire': params => registry.acquire(params),
+        'host/attachment/release': params => { registry.release(params); return { ok: true }; },
+      });
+      try {
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Loopback server did not bind');
+        const provider: Provider = {
+          id: 'custom-test', name: 'Test', vendor: 'Custom', cloudProvider: 'Test', type: 'api',
+          isBuiltin: false, apiProtocol: 'openai', primaryModel: 'test-model',
+          config: { baseUrl: `http://127.0.0.1:${address.port}/v1` },
+          models: [{ model: 'test-model', modelName: 'Test', modelSeries: 'custom' }],
+        };
+        const profile = compileDshModelExecutionProfile({ provider, modelId: provider.primaryModel, reasoningEffort: effort });
+        await registry.initialize();
+        const plane = compileDshProductExtensionPlane({ revision: 'test-extensions', skills: [], commands: [], agents: [], mcpServers: [], dynamicTools: [] });
+        await host.start();
+        await host.request('extension/replace', { snapshotAttachment: await registry.publishJson(plane.snapshot) });
+        const catalog = await host.request('extension/catalog', {});
+        const config = { configRevision: 'test-config', extensionDigest: catalog.digest };
+        await host.request('session/create', {
+          ...config, provider: profile, clientOperationId: 'create', persistenceRef: 'custom-effort',
+          systemPrompt: '', permissionMode: 'approval-required', interactionScenario: 'host-interaction-v1',
+        });
+        const { executionEnvironment } = createDshInitializeParams({
+          productSessionId: 'native-custom-effort-product-session', productVersion: '0.6.5',
+          runtimeHome: fixture.runtimeHome, workspace: { path: fixture.workspace, identity: fixture.executionEnvironment.workspace.identity },
+          executionEnvironment: fixture.executionEnvironment, interaction: 'deterministic-headless',
+        });
+        await host.request('turn/start', {
+          ...config, clientOperationId: 'turn', clientUserMessageId: 'question',
+          input: { parts: [{ kind: 'text', text: 'Say OK' }] }, limits: { maxTurns: 1 },
+          executionEnvironmentRevision: executionEnvironment.revision, executionEnvironmentDigest: executionEnvironment.digest,
+          origin: { kind: 'headless', scenario: 'custom-effort' },
+        });
+        await expect.poll(async () => (await host.request('turn/get', { clientOperationId: 'turn' })).terminal?.kind,
+          { timeout: 20_000 }).toBe('succeeded');
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toMatchObject({ method: 'POST', path: '/v1/chat/completions', body: { model: 'test-model' } });
+        if (effort === 'default') expect(requests[0].body).not.toHaveProperty('reasoning_effort');
+        else expect(requests[0].body.reasoning_effort).toBe(effort);
+      } finally {
+        await host.stop();
+        registry.close();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        await rm(fixture.temporaryRoot, { recursive: true, force: true });
+      }
+    });
+
     it.each(['anthropic', 'deepseek'].flatMap(providerKind => ['interrupt', 'kill'].flatMap(stopKind => ['resend', 'prewarm'].map(mode => ({ providerKind, stopKind, mode })))))('restores $providerKind history after $stopKind before $mode and deletes unreadable state', async ({ providerKind, stopKind, mode }) => {
       const inputs: string[] = [];
       const respond: RequestListener = async (request, response) => {

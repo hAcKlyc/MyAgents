@@ -43,6 +43,22 @@ export function reasoningEffortAfterModelChange(
 export const SDK_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type SdkEffortLevel = (typeof SDK_EFFORT_LEVELS)[number];
 
+type EffortProvider = Pick<Provider, 'id' | 'type' | 'apiProtocol' | 'upstreamFormat' | 'models'> & Partial<Pick<Provider, 'isBuiltin'>>;
+
+/** Custom Chat Completions gateways opt in per request. Respect any narrower model catalog. */
+export function dshChatCompletionEfforts(provider: EffortProvider | null | undefined, modelId: string): readonly string[] | null {
+  if (provider?.isBuiltin !== false || provider.type !== 'api' || provider.apiProtocol !== 'openai'
+    || (provider.upstreamFormat ?? 'chat_completions') !== 'chat_completions') return null;
+  if (!Array.isArray(provider.models)) return null;
+  const model = provider.models.find(candidate => candidate?.model === modelId);
+  if (!model) return null;
+  const declared = model.supportedReasoningEfforts;
+  if (declared === undefined) return SDK_EFFORT_LEVELS;
+  if (!Array.isArray(declared)) return null;
+  const levels = SDK_EFFORT_LEVELS.filter(level => declared.some(item => item?.reasoningEffort === level));
+  return levels.length ? levels : null;
+}
+
 /** Union of effort values across OpenAI-compatible providers (researched
  *  2026-06: OpenAI none/minimal/low/medium/high/xhigh; Volcano Ark
  *  minimal..max; DeepSeek high/max with silent mapping). 'none' is excluded —
@@ -97,7 +113,7 @@ export function isSdkEffortLevel(value: string | undefined): value is SdkEffortL
  * surface has no reasoning-effort knob (the UI hides the row entirely).
  *
  * @param runtime     'builtin' | 'dsh' | 'claude-code' | 'codex' | ...
- * @param apiProtocol builtin only — the active provider's protocol
+ * @param apiProtocol The active provider's protocol for integrated runtimes
  *                    (undefined = Anthropic official / subscription)
  */
 export function reasoningEffortChoices(
@@ -106,6 +122,7 @@ export function reasoningEffortChoices(
   providerId?: string,
   model?: string,
   providerBaseUrl?: string,
+  provider?: EffortProvider | null,
 ): readonly string[] | null {
   switch (runtime) {
     case 'builtin': {
@@ -120,6 +137,7 @@ export function reasoningEffortChoices(
       return CODEX_EFFORT_LEVELS;
     case 'dsh': {
       if (!providerId || !model) return null;
+      if (apiProtocol === 'openai' && provider?.id === providerId) return dshChatCompletionEfforts(provider, model);
       return providerId === 'deepseek'
         && (apiProtocol ?? 'anthropic') === 'anthropic'
         && providerBaseUrl === OFFICIAL_DEEPSEEK_ANTHROPIC_BASE_URL
@@ -132,6 +150,17 @@ export function reasoningEffortChoices(
   }
 }
 
+/** Keep the composer, workspace and worker menus on the same effective model. */
+export function modelEffortChoices(
+  runtime: string,
+  provider: Provider | null | undefined,
+  model: string | null | undefined,
+): readonly string[] | null {
+  return reasoningEffortChoices(
+    runtime, provider?.apiProtocol, provider?.id, model ?? provider?.primaryModel, provider?.config.baseUrl, provider,
+  );
+}
+
 /** Resolve the saved effort for an explicit Product Provider/model selection. */
 export function reasoningEffortForProviderModel(
   value: string | null | undefined,
@@ -142,7 +171,7 @@ export function reasoningEffortForProviderModel(
   if (runtime === 'dsh' && normalizeReasoningEffort(value) === 'off') return 'off';
   const effective = resolveProviderForModel(provider, model);
   const effort = reasoningEffortAfterModelChange(value, provider.models.find(candidate => candidate.model === model));
-  const choices = reasoningEffortChoices(runtime, effective.apiProtocol, provider.id, model, effective.config.baseUrl);
+  const choices = modelEffortChoices(runtime, effective, model);
   return choices?.includes(effort) ? effort : REASONING_EFFORT_DEFAULT;
 }
 

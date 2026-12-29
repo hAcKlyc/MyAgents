@@ -124,6 +124,7 @@ describe('handleAdminSessionStart', () => {
       },
       {
         id: 'openai-compat',
+        isBuiltin: false,
         type: 'api',
         apiProtocol: 'openai',
         enabled: true,
@@ -576,6 +577,13 @@ describe('handleAdminSessionStart', () => {
     }, 'internal-session');
     expect(dshEffort.status).toBe(200);
     expect(dshEffort.response.effectiveConfig?.reasoningEffort).toBe('high');
+
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
+    const gateway = await handleAdminSessionStart('source-session', {
+      agentId: 'agent-1', prompt: 'Custom gateway', runtime: 'dsh',
+      providerId: 'openai-compat', model: 'gpt-5.4', reasoningEffort: 'max',
+    }, 'internal-session');
+    expect(gateway.response.effectiveConfig?.reasoningEffort).toBe('max');
 
     mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
     const openaiMinimal = await handleAdminSessionStart('source-session', {

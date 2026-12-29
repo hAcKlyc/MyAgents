@@ -484,6 +484,22 @@ describe('SimpleChatInput send paths', () => {
       { agentMentions: [{ agent, authGeneration: 0, principalId: null, networkId: null }] }, expect.any(Function)));
   });
 
+  it('lets a custom DSH Chat Completions model select max in the composer', async () => {
+    await i18n.changeLanguage('zh-CN');
+    const onReasoningEffortChange = vi.fn();
+    const provider: Provider = {
+      id: 'custom-gateway', name: 'Gateway', vendor: 'Custom', cloudProvider: 'Test', type: 'api',
+      isBuiltin: false, apiProtocol: 'openai', primaryModel: 'test-model',
+      config: { baseUrl: 'https://gateway.example.test/v1' },
+      models: [{ model: 'test-model', modelName: 'Test', modelSeries: 'custom' }],
+    };
+    renderInput({ mode: 'chat', runtime: 'dsh', provider, providers: [provider], onReasoningEffortChange });
+    fireEvent.click(screen.getByTitle('切换模型'));
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /推理强度/ }));
+    fireEvent.click(screen.getByRole('button', { name: /^max/ }));
+    expect(onReasoningEffortChange).toHaveBeenCalledWith('max');
+  });
+
   it('keeps Runtime selection out of the Chat composer', async () => {
     await i18n.changeLanguage('zh-CN');
     renderInput({ runtime: 'dsh', mode: 'chat' });

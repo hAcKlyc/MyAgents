@@ -104,6 +104,31 @@ describe('private IM Session model owner', () => {
       expect.objectContaining({ selection: selection('alpha', 'two') }),
     ]);
   });
+  it('offers custom DSH efforts for Chat Completions only', async () => {
+    const currentEnv = { ...env, apiProtocol: 'openai' };
+    metadata = { ...metadata, runtime: 'dsh' };
+    mocks.resolve.mockReturnValue({ providerEnv: currentEnv });
+    mocks.env.mockReturnValue(currentEnv);
+    const provider = { id: 'alpha', name: 'Alpha', isBuiltin: false, type: 'api', apiProtocol: 'openai',
+      config: { baseUrl: env.baseUrl }, models: [{ model: 'one', modelName: 'One' }] };
+    mocks.providers.mockReturnValue([provider]);
+    expect((await options()).reasoningEffortChoices).toContain('max');
+    mocks.providers.mockReturnValue([{ ...provider, upstreamFormat: 'responses' }]);
+    expect((await options()).reasoningEffortChoices).toBeNull();
+  });
+
+  it('resets an inherited max when switching DSH to a Responses model', async () => {
+    metadata = { ...metadata, runtime: 'dsh', reasoningEffort: 'max' };
+    const currentEnv = { ...env, apiProtocol: 'openai', upstreamFormat: 'responses' };
+    mocks.resolve.mockReturnValue({ providerEnv: currentEnv });
+    mocks.env.mockReturnValue(currentEnv);
+    mocks.providers.mockReturnValue([{ id: 'alpha', name: 'Alpha', isBuiltin: false, type: 'api',
+      apiProtocol: 'openai', upstreamFormat: 'responses', config: { baseUrl: env.baseUrl },
+      models: [{ model: 'one', modelName: 'One' }, { model: 'two', modelName: 'Two' }] }]);
+    expect(await (await choose())!.json()).toMatchObject({ success: true });
+    expect(metadata.reasoningEffort).toBe('default');
+  });
+
   it('uses product model effort capabilities while preserving the rest of the Session', async () => {
     mocks.providers.mockReturnValue([{ id: 'alpha', name: 'Alpha', type: 'api', models: [
       { model: 'two', modelName: 'Two', supportedReasoningEfforts: [{ reasoningEffort: 'low' }], defaultReasoningEffort: 'low' },

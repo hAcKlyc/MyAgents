@@ -81,6 +81,8 @@ DSH 使用应用内置的单一 Node.js，不回退系统 Node。Node 版本由 
 
 `profile-compiler.ts` 将 Host 的 Provider / 模型能力编译为声明式 model profile：通用接口按 Anthropic Messages、OpenAI Responses 与 Chat Completions 分流，官方 DeepSeek 走原生 adapter。模型能力、推理档位与子 Agent 可选集直接取自当前 Provider 目录，不另建静态白名单；不可表达的可选参数采用合法默认，不使基础模型失效。
 
+自定义 OpenAI Chat Completions 服务可显式选择推理强度（如 OneAPI 的 `max`），前提是上游模型接受对应的 `reasoning_effort`。模型目录声明了支持档位时，只提供 DSH 和模型共同支持的选项。选择「跟随服务商」时不发送该字段。DSH 按路由共享推理配置，因此使用显式档位的主模型与使用默认档位的其他子模型分开编译。此行为不扩展到 Responses、Anthropic 或内置供应商。
+
 `ModelEntity.conversationUpdates` 是逐模型、逐传输协议的显式动态能力声明，compiler 仅透传本次已解析协议的声明（不跨品牌、相邻模型或协议补缺）。当允许历史内更新 system prompt 时，Anthropic 可声明工具增删、Chat Completions 仅可声明增工具、Responses 区分 `additional-tools` 与 `tool-search`；缺失保持原行为，非法组合在模型校验期拒绝，变更计入 profile revision。官方 DeepSeek flash 仍走既有原生精确路径。
 
 Provider 凭据由 Host 既有配置或认证模块保管，每个模型请求通过 `host/credential/resolve` 动态获取当前凭据与有界 `providerNetwork`。密钥不进入 profile、Session、`argv` 或常规日志；已回收实例的凭据通道仅服务在途请求，待进程退出后释放。

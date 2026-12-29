@@ -3054,6 +3054,7 @@ function resolveAgentConfigPatchIntent(
         effectiveProviderId,
         effectiveModel,
         typeof providerConfig?.baseUrl === 'string' ? providerConfig.baseUrl : undefined,
+        providerRec as unknown as Provider | undefined,
       );
       const openEnded = finalRuntime === 'codex' || finalRuntime === 'antigravity';
       const ok =

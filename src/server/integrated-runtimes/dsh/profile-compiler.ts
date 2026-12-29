@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 
 import type { Provider } from "../../../shared/config-types";
 import { resolveProviderForModel } from "../../../shared/provider-model-routing";
+import { dshChatCompletionEfforts } from "../../../shared/reasoningEffort";
 import { SDK_DEFAULT_CONTEXT_WINDOW } from "../../../shared/contextUsage";
 import dshLock from "../../../shared/integrated-runtimes/effective-dsh-lock";
 import {
@@ -174,14 +175,34 @@ export function isOfficialDeepSeekDshRoute(
 function applyReasoningSelection(
   profile: Omit<DshModelExecutionProfile, "revision">,
   selection: DshReasoningEffortSelection,
-  nativeDeepSeek: boolean,
+  provider: DshProfileCompilerProvider,
 ): Omit<DshModelExecutionProfile, "revision"> {
   if (selection === "default") return profile;
   if (selection === "off") {
     const { effort: _effort, reasoningEffortMap: _map, ...withoutEffort } = profile;
     return { ...withoutEffort, reasoning: false };
   }
-  if (!nativeDeepSeek || (selection !== "high" && selection !== "max")) {
+  if (profile.api === "openai-completions" && profile.compatibility
+      && dshChatCompletionEfforts(provider, profile.modelId)?.includes(selection)) {
+    // DSH groups models by route. A child on the same gateway may use the default effort.
+    const route = createHash("sha256").update(profile.providerRouteId).digest("hex");
+    return {
+      ...profile,
+      providerRouteId: `myagents-${route}-${selection}`,
+      reasoning: true,
+      effort: selection,
+      reasoningEffortMap: { [selection]: selection },
+      compatibility: {
+        ...profile.compatibility,
+        wireCompat: {
+          ...profile.compatibility.wireCompat,
+          supportsReasoningEffort: true,
+          thinkingFormat: "openai",
+        },
+      },
+    };
+  }
+  if (!isOfficialDeepSeekDshRoute(provider) || (selection !== "high" && selection !== "max")) {
     // An optional preference may survive a model switch. The selected model
     // still runs with its declared default when it cannot apply that preference.
     return profile;
@@ -323,7 +344,7 @@ export function compileDshModelExecutionProfile(args: {
   const selected = applyReasoningSelection(
     base,
     args.reasoningEffort ?? "default",
-    nativeDeepSeek,
+    provider,
   );
   return deepFreeze({ revision: profileRevision(selected), ...selected });
 }
