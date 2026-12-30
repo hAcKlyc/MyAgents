@@ -1,6 +1,50 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
+import { createWorkspaceWorkersCursor } from './session-engine/workspace-workers-cursor';
 import { buildDshSystemContext, buildSystemPromptAppend } from './system-prompt';
+
+const teamWorkers = vi.hoisted(() => vi.fn());
+vi.mock('./utils/admin-config', () => ({
+  loadProjects: () => [{ id: 'project', purpose: 'team-ai', agentId: 'team' }],
+  loadCurrentConfig: () => ({ agents: [{ id: 'team', workerAgents: teamWorkers() }] }),
+  getAllEffectiveProviders: () => [],
+}));
+
+describe('Team AI Worker discovery', () => {
+  it.each([
+    { type: 'desktop' },
+    { type: 'im', platform: 'feishu', sourceType: 'private' },
+    { type: 'im', platform: 'feishu', sourceType: 'group' },
+  ] as const)('includes the workspace roster and syncs edits for %o', scenario => {
+    const worker = { id: 'worker', name: 'Research', runtime: 'builtin', permissionMode: 'fullAgency' };
+    teamWorkers.mockReturnValue([worker]);
+    const cursor = createWorkspaceWorkersCursor({ projectId: 'project', scenario }, false);
+    const primary = scenario.type === 'desktop';
+    const options = {
+      isPrimarySession: primary, isTeamPrimary: primary, channelBound: !primary,
+      workspaceWorkersPrompt: cursor?.systemPrompt,
+    };
+    const prompt = buildSystemPromptAppend(scenario, options);
+    expect(prompt).toContain('<myagents-workspace-workers>');
+    expect(prompt).toContain('Research');
+    expect(buildDshSystemContext(scenario, options).sections.find(section => section.id === 'myagents:session')?.text)
+      .toContain('Research');
+
+    teamWorkers.mockReturnValue([{ ...worker, name: 'Review' }]);
+    expect(cursor?.prepare()?.text).toMatch(/<updated>.*Review.*<\/updated>/);
+  });
+
+  it('omits the roster from Worker, maintenance and registered Agent sessions', () => {
+    const scope = { projectId: 'project', scenario: { type: 'desktop' } } as const;
+    const metadata = { id: 'session', agentDir: '/team', title: 'Team', createdAt: '2026-12-01', lastActiveAt: '2026-12-01' };
+    const workerOrigin = { workerId: 'worker', workerName: 'Research' };
+    expect(createWorkspaceWorkersCursor({ ...scope, metadata: { ...metadata, workerOrigin } }, true)).toBeUndefined();
+    expect(createWorkspaceWorkersCursor({ ...scope, metadata: { ...metadata, systemMaintenanceKind: 'memory_molt' } }, true)).toBeUndefined();
+    expect(createWorkspaceWorkersCursor({
+      ...scope, scenario: { type: 'registeredAgent', platform: 'space', spaceId: 'space', registeredAgentId: 'agent' },
+    }, true)).toBeUndefined();
+  });
+});
 
 describe('buildSystemPromptAppend floating-ball surface', () => {
   it('adds floating-ball instructions only for the floating desktop surface', () => {

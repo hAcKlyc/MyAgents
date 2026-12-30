@@ -7412,7 +7412,7 @@ export default function Chat({
                 ref={directoryPanelRef}
                 presentationActive={isActive && windowPresentation.surfaceAvailable}
                 agentDir={agentDir}
-                workerWorkspace={currentProject && currentAgent && currentProject.purpose !== 'team-ai'
+                workerWorkspace={currentProject && currentAgent
                   ? { agentId: currentAgent.id, projectId: currentProject.id, workers: currentAgent.workerAgents }
                   : undefined}
                 onOpenWorkerSession={onOpenWorkerSession}

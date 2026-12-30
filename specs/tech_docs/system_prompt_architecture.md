@@ -107,7 +107,7 @@ Workspace 指令（CLAUDE.md / rules / AGENTS.md）
 | `<myagents-floating-ball-instructions>` | 小窗回复简洁要求、桌面相邻上下文说明 | `desktop.surface === 'floating-ball'` |
 | `<myagents-generative-ui>` | Widget 触发时机与按需读取设计规范命令 | 未绑定渠道的 `desktop`（含浮球） |
 | `<myagents-session-events>` | Agent/Session 身份模型、用 `search` 定位历史并用 `get --around` 核实原文、`start` / `send` / `watch` 协作方式 | 全部场景 |
-| `<myagents-workspace-workers>` | 工作区工作 Agent 预设列表、数据边界说明与派发命令 | 有本地 Project 归属的项目工作区或 Agent 助理会话（排除团队 Agent、Registered Agent、系统维护和工作 Agent 派生会话） |
+| `<myagents-workspace-workers>` | 工作区工作 Agent 预设列表、数据边界说明与派发命令 | 有本地 Project 归属的项目工作区、Agent 助理和 Team AI 会话（排除 Registered Agent、系统维护和工作 Agent 派生会话） |
 | `<myagents-cli-task-automation>` | 用户委托的自动化和已授权工作中的主动跟进，支持独立执行、原会话唤醒或条件检查。优先复用现有回调，用 Task Skill 与 CLI 管理调度，禁用系统 cron | 全部场景 |
 | `<myagents-cli-goal>` | Goal 模式仅在用户明确要求时创建 | `desktop` 以及私聊 `im` / `agent-channel` |
 | `<myagents-cli-task-exit>` | 目标达成时按本轮提醒申请提前结束，成功结算后生效 | `cron && aiCanExit` |
@@ -163,7 +163,7 @@ Prompt 中提及某项能力并不代表对应工具已注册或已授权：
 
 ### 工作区工作 Agent
 
-对于有本地 Project 归属的项目工作区或 Agent 助理会话，Runtime 在进程实例启动时读取工作区工作 Agent 清单，并将有界的配置数据交给提示词组装器生成 `<myagents-workspace-workers>`。团队 Agent、Registered Agent、系统维护会话及工作 Agent 派生会话省略该清单（通用 `<myagents-session-events>` 仍照常提供）。后续轮次的增量或全量变更按 [`system_reminder_protocol.md#工作-agent-配置同步`](./system_reminder_protocol.md#工作-agent-配置同步) 同步。
+Runtime 在进程实例启动时按本地 Project 归属读取工作 Agent 清单，并将有界的配置数据交给提示词组装器生成 `<myagents-workspace-workers>`。Team AI 的主对话、私聊和群聊共用工作区预设，历史读取仍受聊天绑定和委派来源限制。Registered Agent、系统维护会话及工作 Agent 派生会话省略该清单（通用 `<myagents-session-events>` 仍照常提供）。后续轮次的增量或全量变更按 [`system_reminder_protocol.md#工作-agent-配置同步`](./system_reminder_protocol.md#工作-agent-配置同步) 同步。
 
 ## Runtime 投送与生命周期
 
