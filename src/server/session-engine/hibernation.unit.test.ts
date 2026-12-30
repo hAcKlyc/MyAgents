@@ -85,7 +85,7 @@ describe('Session idle generation reservation', () => {
 
   it('returns the exact native settlement time until the full idle interval elapses', async () => {
     const { call, lease } = fixture();
-    const finishedAt = Date.now() - 59 * 60_000;
+    const finishedAt = Date.now() - 29 * 60_000;
     lease.idleSince.mockResolvedValue(finishedAt);
     const retry = await call();
     expect(retry.status).toBe(423);

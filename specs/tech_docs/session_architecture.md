@@ -304,7 +304,7 @@ Rust 按 `(sidecar key, generation)` 代理控制请求与 SSE；每次进程替
 <a id="后台-chat-tab-休眠"></a>
 ### 6.6 后台 Chat Tab 休眠
 
-已发布的 Chat Tab 连续处于后台空闲满 1 小时后可释放 Session Sidecar，前端保留挂载的聊天视图、草稿与滚动位置，每次切回前台递增焦点版本。空闲起点由 SDK 后台活动清零、外部子 Agent 终态、Antigravity 终态或 DSH root Job 原生结束时间共同确认（仍在运行且无完成时间时从最近忙碌观测重新计时）。
+已发布的 Chat Tab 在后台连续空闲满 30 分钟后可释放 Session Sidecar，前端保留挂载的聊天视图、草稿与滚动位置，每次切回前台递增焦点版本。空闲起点由 SDK 后台活动清零、外部子 Agent 终态、Antigravity 终态或 DSH root Job 原生结束时间共同确认（仍在运行且无完成时间时从最近忙碌观测重新计时）。
 
 休眠预留流程：Rust 在 Session 生命周期锁内核验进程代次、焦点版本与独占 Tab owner，并按 `DispatchGate` 在途请求决定暂停新请求；Node 占用既有 mutation lease 确认无活跃工作、待处理交互、watch 与未决回执并等待历史写盘完成后返回绑定代次与 `reservationId` 的预留；Rust 复核预留与前台序号后回收进程树、SSE 与浏览器资源（结果不明且 Node 未明确确认仍可用时同样走回收流程）。
 
