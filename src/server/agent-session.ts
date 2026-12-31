@@ -53,6 +53,7 @@ import { modelAliasEnvChangesForModel, resolveSessionModelAliases } from './util
 import { isRejectedResumeAnchor, resolveEffectiveResumeAt } from './utils/rewind-anchor';
 import { NATIVE_RESUME_BOUNDARY_MESSAGE, nativeResumeBoundaryRecoveryMessage } from '../shared/nativeResumeBoundary';
 import { canResumeBuiltinBoundary } from './builtin-session/rewind-preflight';
+import { stoppedBuiltinResumeAt, stoppedBuiltinTail } from './builtin-session/stopped-turn-boundary';
 import { attemptFileRewind, type FileRewindStatus } from './utils/rewind-file-result';
 import { summarizeSensitiveSdkMessage } from './utils/sdk-log-summary';
 import { buildForkUuidRemap, remapStoredSdkUuids } from './utils/fork-remap';
@@ -9315,6 +9316,12 @@ export async function enqueueUserMessage(
   // Register the turn admission ticket above before waiting on reset/rewind.
   // Goal/Task cancellation can therefore abort both MCP fences while the
   // session transition is still in progress, before any metadata can change.
+  // A stopped rewound Query has already closed its input. Let its finalizer
+  // settle the stop before a new user row can take ownership of the terminal.
+  const retiring = lifecycleState.query;
+  if (retiring && rewoundQueryInputGates.get(retiring)?.retirement.signal.aborted) {
+    await awaitSessionTermination(10_000, 'enqueueUserMessage/rewind');
+  }
   const sessionMutationBarrier = getSessionMutationBarrier();
   if (sessionMutationBarrier) {
     console.log('[agent] enqueueUserMessage: waiting for session reset to complete...');
@@ -10876,7 +10883,10 @@ export async function rewindSession(userMessageId: string): Promise<{
     if (boundary.kind === 'unavailable') {
       return { ...unavailable, error: 'The retained history has no exact native rewind boundary' };
     }
-    const resumeSessionAt = boundary.kind === 'exact' ? boundary.sdkUuid : undefined;
+    const retained = prefix.at(-1);
+    const stoppedAt = product && retained && !sourceMeta?.forkFrom && boundary.kind === 'exact'
+      ? stoppedBuiltinResumeAt(product.writer.projection, retained, nativeHistory) : undefined;
+    const resumeSessionAt = stoppedAt ?? (boundary.kind === 'exact' ? boundary.sdkUuid : undefined);
 
     // Rewind and Retry share this mutation gate. Reject before touching files,
     // the current Query, queued inputs or either transcript format.
@@ -11311,10 +11321,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
   // Declared outside try so finally can clean up
   let startupTimeoutId: ReturnType<typeof setTimeout> | undefined;
   let apiWatchdogId: ReturnType<typeof setInterval> | undefined;
-  // PRD 0.2.27 — query-scoped copy of the reloadAnchor this start actually sent. Local
-  // (not module) so a late catch from THIS invocation evicts the right uuid even if a
-  // newer session has since re-armed the module-level transcriptState.pendingReloadAnchor.
-  let sentReloadAnchor: string | undefined;
+  // A stopped tool's result can follow the assistant UUID captured at load.
+  // Match the SDK error against the sent UUID, but retire only this load's hint.
+  let inferredResume: { loaded: string; sent: string } | undefined;
 
   // The exact SDK Query owns background-task liveness in lifecycle.ts so
   // deferred restart policy can see it. Whatever remains when this Query tears
@@ -11369,16 +11378,16 @@ async function startStreamingSession(preWarm = false): Promise<void> {
 
   const recoverRejectedReloadAnchor = (rawError: string): boolean => {
     if (lifecycleState.abortRequested || sessionId !== queryProductSessionId
-      || !isRejectedResumeAnchor(rawError, sentReloadAnchor)
-      || transcriptState.pendingReloadAnchor !== sentReloadAnchor) return false;
+      || !inferredResume || !isRejectedResumeAnchor(rawError, inferredResume.sent)
+      || transcriptState.pendingReloadAnchor !== inferredResume.loaded) return false;
 
     // This was inferred from Product history, not a persisted Rewind/Fork boundary.
     // A bare resume lets the native Runtime select its durable head. The user
     // explicitly accepts that legacy unmaterialized rewinds may expose a longer
     // native history when their inferred boundary is rejected.
-    const rejected = sentReloadAnchor!;
+    const rejected = inferredResume.sent;
     setPendingReloadAnchor(undefined);
-    deleteCurrentSessionUuid(rejected);
+    deleteCurrentSessionUuid(inferredResume.loaded);
     if (isTurnInFlight()) {
       const source = getCurrentTurnSourceItem();
       abortPersistentSession({ notifyPendingRequests: false });
@@ -11570,10 +11579,6 @@ async function startStreamingSession(preWarm = false): Promise<void> {
 
     // Effective `resumeSessionAt` for the SDK call.
     //
-    // Non-fork: rewindResumeAt is the only source — rewindSession set it to
-    // the previous assistant's sdkUuid (a UUID present in the SDK's own
-    // session JSONL).
-    //
     // Fork-mode: two candidate anchors coexist —
     //   forkResumeAt   = where the user originally clicked "fork" (an
     //                    assistant sdkUuid in the source session's JSONL,
@@ -11597,15 +11602,42 @@ async function startStreamingSession(preWarm = false): Promise<void> {
     // (transcriptState.pendingReloadAnchor) so a rewind that was never materialized into a new SDK branch
     // before the process died still takes effect for the AI. Captured at load (not derived
     // here) because a direct-send already pushed the new user row into transcriptState.messages[] before
-    // this runs (~6866). No-op in the normal case (tail == SDK newest leaf → slice keeps
-    // all). Lowest priority — an in-process rewind anchor still wins (resolveEffectiveResumeAt),
-    // so existing rewind behavior is byte-for-byte unchanged. See specs/prd/prd_0.2.27_rewind_reload_durability.md.
-    const reloadAnchor = (!forkMode && !rewindResumeAt) ? transcriptState.pendingReloadAnchor : undefined;
-    // Capture into a query-scoped local so a LATE catch from a previous (aborted) start
-    // can't mis-attribute the eviction against a newer session's anchor (module state races).
-    sentReloadAnchor = reloadAnchor;
-
-    const effectiveResumeAt = resolveEffectiveResumeAt({ forkMode, rewindResumeAt, forkResumeAt, reloadAnchor });
+    // this runs. An inferred anchor remains lower priority than an explicit rewind.
+    const reloadAnchor = !forkMode && !rewindResumeAt ? transcriptState.pendingReloadAnchor : undefined;
+    const projection = !forkMode && resumeFrom && (rewindResumeAt || reloadAnchor)
+      ? getBuiltinProductContent()?.writer.projection : undefined;
+    const stoppedTail = projection && stoppedBuiltinTail(projection, Boolean(rewindResumeAt));
+    let stoppedAt: string | undefined;
+    if (projection && stoppedTail && resumeFrom) {
+      const native = await sdkGetSessionMessages(resumeFrom, { dir: agentDir }).catch(() => null);
+      if (lifecycleState.abortRequested || sessionId !== queryProductSessionId) throw new Error('STARTUP_ABORTED_BY_STOP');
+      if (native) stoppedAt = stoppedBuiltinResumeAt(projection, stoppedTail, native, rewindResumeAt ?? reloadAnchor);
+      // A submitted input alone is not proof of native content. A bound
+      // user or an assistant must not be silently skipped on a partial read.
+      const retainedContent = stoppedTail.role === 'assistant' || Boolean(stoppedTail.sdkUuid);
+      if (rewindResumeAt && !stoppedAt && (!native || (retainedContent && stoppedTail.sdkUuid !== rewindResumeAt))) {
+        boundaryRejected = true;
+        return;
+      }
+      // A stopped replacement extends the retained prefix. Publish the verified
+      // point before the next input so even a failed successor keeps this turn.
+      if (rewindResumeAt && stoppedAt && stoppedAt !== rewindResumeAt) {
+        const valid = await canResumeBuiltinBoundary(resolveClaudeCodeCli(), agentDir, resumeFrom, stoppedAt);
+        if (lifecycleState.abortRequested || sessionId !== queryProductSessionId) throw new Error('STARTUP_ABORTED_BY_STOP');
+        const updated = valid && await updateSessionMetadataForBinding(queryProductSessionId,
+          { sdkResumeSessionAt: stoppedAt },
+          current => current.sdkResumeSessionAt === rewindResumeAt && resolveBuiltinSdkSessionId(current) === resumeFrom);
+        if (!updated) {
+          // Settle undispatched inputs through the ordinary rejection owner.
+          // A failed probe alone never poisons this loaded Session.
+          boundaryRejected = true;
+          return;
+        }
+        rewindResumeAt = stoppedAt;
+      }
+    }
+    if (reloadAnchor) inferredResume = { loaded: reloadAnchor, sent: stoppedAt ?? reloadAnchor };
+    const effectiveResumeAt = resolveEffectiveResumeAt({ forkMode, rewindResumeAt, forkResumeAt, reloadAnchor: inferredResume?.sent });
 
     // `getSessionMessages()` projects one chain chosen from physical JSONL
     // order, while native resume follows the CLI's durable selected head. A
@@ -14221,6 +14253,9 @@ async function startStreamingSession(preWarm = false): Promise<void> {
         unshiftMessage(followup);
       }
       // An empty pre-warm has no authority to fail the previous turn.
+      // A direct send, however, may already own a visible Product turn
+      // before SDK dispatch. Do not merge the next send into that failed turn.
+      if (!isTurnInFlight() && sessionId === queryProductSessionId) getBuiltinProductContent()?.finishTurn('error');
       const terminal = isTurnInFlight() ? builtinTurnLifecycle.failSdkTurn(error) : null;
       if (wasPreWarming && !terminal) broadcast('chat:agent-error', { message: error });
       else broadcast('chat:message-error', withSessionCompletionTerminal(error, terminal));
