@@ -1772,7 +1772,7 @@ it.each([false, true])('honors a rejected explicit fork point without retrying t
   }
 });
 
-async function stoppedReplacement(hiddenRetry = false) {
+async function rewoundConversation() {
   const workspace = join(state.home, 'workspace');
   await mkdir(workspace);
   const { id } = await store.createSession(workspace, { runtime: 'builtin' });
@@ -1794,6 +1794,29 @@ async function stoppedReplacement(hiddenRetry = false) {
     text, images: [], sessionId: id, workspacePath: workspace, scenario: { type: 'desktop' },
   });
   expect(await engine.rewindToUserMessage('2')).toMatchObject({ success: true });
+  return { id, engine, open, send, native };
+}
+
+it('retires the rewound query when stopped during the provider retry delay', async () => {
+  const { id, send, native } = await rewoundConversation();
+  state.resultMode = 'rate-limit-once';
+  await send('try once');
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:api-retry')).toBe(true));
+  const input = (state.sdkInputs[0] as { uuid: string }).uuid;
+  native.push(
+    { type: 'user', uuid: input, message: { content: 'try once' } },
+    { type: 'assistant', uuid: 'rate-limit', message: { content: rateLimitText } },
+  );
+  expect(await agent.interruptCurrentResponse()).toBe(true);
+  await send('continue');
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  await vi.waitFor(() => expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined());
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe(input);
+  expect(agent.getMessages().filter(m => m.role === 'user').map(m => m.content)).toEqual(['base', 'try once', 'continue']);
+});
+
+async function stoppedReplacement(hiddenRetry = false) {
+  const { id, engine, open, send, native } = await rewoundConversation();
   const stop = () => state.beforeResult.mockImplementationOnce(result => {
     Object.assign(result, { is_error: true, subtype: 'error_during_execution', terminal_reason: 'aborted_streaming' });
   });

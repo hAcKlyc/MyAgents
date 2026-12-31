@@ -1259,6 +1259,12 @@ function retireRewoundQueryInput(gate: RewoundQueryInputGate): void {
   gate.retirement.abort();
 }
 
+function retireCurrentRewoundQueryInput(): void {
+  const query = lifecycleState.query;
+  const gate = query && rewoundQueryInputGates.get(query);
+  if (gate) retireRewoundQueryInput(gate);
+}
+
 function offerRewoundQueryRetry(gate: RewoundQueryInputGate, item: MessageQueueItem): boolean {
   if (gate.retirement.signal.aborted || gate.retryItem) return false;
   if (gate.retryResolver) {
@@ -2325,11 +2331,7 @@ function abortPersistentSession(options: { notifyPendingRequests?: boolean } = {
     }
   }
   clearPendingRequests();
-  const retiringQuery = lifecycleState.query;
-  if (retiringQuery) {
-    const rewindGate = rewoundQueryInputGates.get(retiringQuery);
-    if (rewindGate) retireRewoundQueryInput(rewindGate);
-  }
+  retireCurrentRewoundQueryInput();
   // PRD 0.2.18 Session Inbox — if abort happens while an inbox-message turn is
   // in flight, push a session_aborted reply back to the caller so it doesn't
   // wait forever. Fire-and-forget. Read + clear immediately to avoid the
@@ -10353,6 +10355,9 @@ export async function interruptCurrentResponse(reason: CancelReason = 'user'): P
   traceBuiltinInputProgress('stop-requested');
   if (transientProviderRetryTimer) {
     clearTransientProviderRetryTimer(`interrupt:${reason}`);
+    // The rewound generator is waiting exclusively for this retry or EOF.
+    // Retire it before another send can enqueue against that Query.
+    retireCurrentRewoundQueryInput();
     const completionTerminal = handleMessageStopped();
     broadcast('chat:message-stopped', withSessionCompletionTerminal(null, completionTerminal));
     return true;
