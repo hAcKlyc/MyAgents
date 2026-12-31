@@ -145,7 +145,15 @@ Agent 的人格、偏好与长期记忆直接以可读可改的纯文本文件�
 
 最新安装包与更新记录以 **[官网 myagents.io](https://myagents.io)** 和 **[GitHub Releases](https://github.com/hAcKlyc/MyAgents/releases)** 为准。
 
-1. **下载安装**：支持 **macOS 13+**（Apple Silicon / Intel）与 **Windows 10+**。下载对应 `.dmg` 或 `-setup.exe` 双击安装即可，无需预装 Node.js、Python 或 Docker。
+1. **下载安装**：支持 **macOS 13+**（Apple Silicon / Intel）与 **Windows 10+**。下载对应 `.dmg` 或 `-setup.exe` 双击安装，或直接使用包管理器安装（无需预装 Node.js、Python 或 Docker）：
+
+   ```bash
+   # macOS (Homebrew)
+   brew install --cask myagents
+
+   # Windows (WinGet)
+   winget install hAcKlyc.MyAgents
+   ```
 2. **接入模型或订阅**：打开「设置 → 模型供应商」，登录 Claude / Codex / Grok 等支持的订阅，或填入 DeepSeek 等国内外模型 API Key，再选匹配的 Runtime 与模型（[模型与 Runtime 指南](bundled-skills/myagents-docs/references/models-providers-runtimes.md)）。
 3. **打开工作区或启用 Mino 助理**：选择你的任意本地文件夹作为「项目工作区」，或直接用内置 **Mino** 模板开启「Agent 助理」模式。
 4. **开始交付与自动化**：带上本地文件提出目标，过程里随时纠正方向；遇到重复检查或周期任务，直接对 Agent 说：
