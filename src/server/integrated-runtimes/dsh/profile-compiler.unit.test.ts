@@ -223,7 +223,9 @@ describe("DSH ModelExecutionProfile compiler", () => {
       compatibility: { wireCompat: { maxTokensField: "max_tokens", supportsReasoningEffort: true, thinkingFormat: "openai" } },
     });
     expect(max.revision).not.toBe(baseline.revision);
-    expect(max.providerRouteId).not.toBe(baseline.providerRouteId);
+    expect(max.providerRouteId).toBe(baseline.providerRouteId);
+    expect(max.compatibility?.wireCompat?.supportsDeveloperRole).toBe(false);
+    expect(compile("high").providerRouteId).toBe(max.providerRouteId);
     expect(compile("off").reasoning).toBe(false);
     expect(compile("off").effort).toBeUndefined();
     provider.models = provider.models.map(model => ({

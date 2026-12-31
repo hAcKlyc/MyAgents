@@ -20,6 +20,7 @@
     "invalidProvider": "请选择与运行环境匹配的供应商。",
     "runtimeUnavailable": "此运行环境尚未安装，安装后才能派发。",
     "saveFailed": "未能保存工作 Agent，请重试。",
+    "invalidEffort": "当前模型不支持已选的推理强度。请改用默认值或重新选择档位。",
     "workerUnavailable": "该工作 Agent 已移除，请重新打开设置。",
     "workspaceUnavailable": "工作区已不可用。",
     "sessionUnavailable": "无法打开该会话，已刷新关联会话。",

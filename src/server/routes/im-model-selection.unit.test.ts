@@ -113,8 +113,23 @@ describe('private IM Session model owner', () => {
       config: { baseUrl: env.baseUrl }, models: [{ model: 'one', modelName: 'One' }] };
     mocks.providers.mockReturnValue([provider]);
     expect((await options()).reasoningEffortChoices).toContain('max');
+    metadata = { ...metadata, model: undefined, providerRoute: undefined };
+    mocks.providers.mockReturnValue([{ ...provider, primaryModel: 'one' }]);
+    expect((await options()).reasoningEffortChoices).toContain('max');
+    metadata.model = 'one';
     mocks.providers.mockReturnValue([{ ...provider, upstreamFormat: 'responses' }]);
     expect((await options()).reasoningEffortChoices).toBeNull();
+  });
+
+  it('clears incompatible DSH effort before IM creates a new session', async () => {
+    mocks.agent.mockReturnValue({ id: 'a', name: 'Agent', enabled: true, runtime: 'dsh',
+      runtimePreference: { family: 'integrated', id: 'dsh' }, providerId: 'alpha', model: 'one', reasoningEffort: 'max' });
+    mocks.providers.mockReturnValue([{ id: 'alpha', name: 'Alpha', isBuiltin: false, type: 'api', apiProtocol: 'openai',
+      upstreamFormat: 'responses', config: { baseUrl: env.baseUrl }, models: [{ model: 'two', modelName: 'Two' }] }]);
+    const response = await handleImModelRoute('/api/im/model-options', new Request('http://localhost/api/im/model-options', {
+      method: 'POST', body: JSON.stringify({ agentId: 'a', selection: selection() }),
+    }));
+    expect(await response!.json()).toMatchObject({ success: true, birth: { runtime: 'dsh', model: 'two', reasoningEffort: 'default' } });
   });
 
   it('resets an inherited max when switching DSH to a Responses model', async () => {
@@ -127,6 +142,7 @@ describe('private IM Session model owner', () => {
       models: [{ model: 'one', modelName: 'One' }, { model: 'two', modelName: 'Two' }] }]);
     expect(await (await choose())!.json()).toMatchObject({ success: true });
     expect(metadata.reasoningEffort).toBe('default');
+    expect(mocks.commit).toHaveBeenCalledWith('a', selection());
   });
 
   it('uses product model effort capabilities while preserving the rest of the Session', async () => {
@@ -157,7 +173,7 @@ describe('private IM Session model owner', () => {
     expect(await response!.json()).toMatchObject({ success: true, sessionConfig: 'saved', agentDefault: 'saved' });
     expect(metadata).toMatchObject({ model: 'two', permissionMode: 'plan', providerEnvJson: undefined, mcpEnabledServers: ['mcp-a'], enabledPluginIds: ['plugin-a'] });
     expect(mocks.apply).toHaveBeenCalledWith({ model: 'two', providerEnv: env, reasoningEffort: 'high' });
-    expect(mocks.commit).toHaveBeenCalledWith('a', selection(), 'high');
+    expect(mocks.commit).toHaveBeenCalledWith('a', selection());
     expect(mocks.broadcast).toHaveBeenCalledWith('chat:session-config-changed', { sessionId: 's' });
   });
   it('rejects crossing into managed Codex with the IM model command', async () => {
@@ -228,7 +244,7 @@ describe('private IM Session model owner', () => {
     expect(metadata.reasoningEffort).toBe('default');
     expect(mocks.commit).toHaveBeenCalledWith('a', {
       kind: 'external-cli', runtime: 'codex', runtimeSource: 'managed-provider', model: 'codex-live',
-    }, undefined, [expect.objectContaining({ value: 'codex-live', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] })]);
+    }, [expect.objectContaining({ value: 'codex-live', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] })]);
   });
   it('refuses unproven legacy metadata without promoting it from current defaults', async () => {
     metadata.configSnapshotAt = undefined;

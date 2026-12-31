@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 
 import type { Provider } from "../../../shared/config-types";
 import { resolveProviderForModel } from "../../../shared/provider-model-routing";
-import { dshChatCompletionEfforts } from "../../../shared/reasoningEffort";
+import { dshChatCompletionEfforts, type DshReasoningEffort } from "../../../shared/reasoningEffort";
 import { SDK_DEFAULT_CONTEXT_WINDOW } from "../../../shared/contextUsage";
 import dshLock from "../../../shared/integrated-runtimes/effective-dsh-lock";
 import {
@@ -12,7 +12,6 @@ import {
 } from "../../../shared/integrated-runtimes/provider-constraints";
 
 export type DshInputModality = "text" | "image";
-export type DshReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export type DshModelExecutionProfile = MethodParams<'session/create'>['provider'];
 export type DshProviderCompatibilityProfile = NonNullable<DshModelExecutionProfile['compatibility']>;
@@ -184,11 +183,8 @@ function applyReasoningSelection(
   }
   if (profile.api === "openai-completions" && profile.compatibility
       && dshChatCompletionEfforts(provider, profile.modelId)?.includes(selection)) {
-    // DSH groups models by route. A child on the same gateway may use the default effort.
-    const route = createHash("sha256").update(profile.providerRouteId).digest("hex");
     return {
       ...profile,
-      providerRouteId: `myagents-${route}-${selection}`,
       reasoning: true,
       effort: selection,
       reasoningEffortMap: { [selection]: selection },
@@ -196,6 +192,8 @@ function applyReasoningSelection(
         ...profile.compatibility,
         wireCompat: {
           ...profile.compatibility.wireCompat,
+          // Enabling reasoning alone would otherwise change system messages to developer.
+          supportsDeveloperRole: false,
           supportsReasoningEffort: true,
           thinkingFormat: "openai",
         },
@@ -261,6 +259,7 @@ export function compileDshModelExecutionProfile(args: {
   provider: DshProfileCompilerProvider;
   modelId: string;
   reasoningEffort?: DshReasoningEffortSelection | null;
+  usage?: "primary" | "collaboration";
 }): DshModelExecutionProfile {
   const provider = resolveProviderForModel(args.provider, args.modelId);
   const providerId = boundedIdentity(provider.id, "Provider id");
@@ -309,6 +308,10 @@ export function compileDshModelExecutionProfile(args: {
   }
   const capabilities = modelCapabilities(provider, modelId);
   const nativeDeepSeek = isOfficialDeepSeekDshRoute(provider);
+  // DSH shares reasoning settings per route and uses route identity for history replay.
+  // Keep the primary stable across effort changes and group other gateway models separately.
+  const routePrefix = args.usage === "collaboration" && provider.isBuiltin === false
+    && constraint.apiFamily === "openai-completions" ? "ma-child" : "myagents";
   const base: Omit<DshModelExecutionProfile, "revision"> = nativeDeepSeek
     ? {
         providerRouteId: "deepseek-official",
@@ -328,7 +331,7 @@ export function compileDshModelExecutionProfile(args: {
       }
     : {
         providerRouteId: boundedIdentity(
-          `myagents-${providerId}-${constraint.apiFamily}`,
+          `${routePrefix}-${providerId}-${constraint.apiFamily}`,
           "Provider route id",
         ),
         api: constraint.apiFamily,

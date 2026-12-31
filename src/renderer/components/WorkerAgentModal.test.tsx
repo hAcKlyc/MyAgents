@@ -13,7 +13,7 @@ const providers = [{
   models: [{ model: 'flash', modelName: 'Flash', modelSeries: 'deepseek' }],
 }, {
   id: 'other', name: 'Other Provider', vendor: 'Other', cloudProvider: 'Other',
-  type: 'api', primaryModel: 'other-default', isBuiltin: false, config: {},
+  type: 'api', apiProtocol: 'openai', primaryModel: 'other-default', isBuiltin: false, config: {},
   models: [{ model: 'other-pro', modelName: 'Other Pro', modelSeries: 'other' }],
 }] satisfies Provider[];
 
@@ -45,6 +45,29 @@ vi.mock('@/hooks/useRuntimeDetections', () => ({
 }));
 
 beforeEach(() => save.mockClear());
+
+it.each([
+  { providerId: 'other', model: 'other-pro', saved: undefined, choice: 'max', expected: 'max' },
+  { providerId: 'deepseek', model: 'flash', saved: 'max', choice: '默认', expected: undefined },
+])('validates the configured DSH worker effort on $providerId', async ({ providerId, model, saved, choice, expected }) => {
+  const worker: WorkerAgentConfig = {
+    id: 'work', name: 'Research', runtime: 'dsh', runtimePreference: agentRuntimePreferenceForRuntime('dsh'),
+    permissionMode: 'workspace-autonomous', providerId, model, reasoningEffort: saved,
+    createdAt: '2026-12-08', updatedAt: '2026-12-08',
+  };
+  render(<WorkerAgentModal projectId="project" agentId="agent" worker={worker} workers={[worker]} onClose={vi.fn()} />);
+  if (saved) {
+    expect(screen.getByRole('alert')).toHaveTextContent('当前模型不支持');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.submit(screen.getByRole('dialog'));
+    expect(save).not.toHaveBeenCalled();
+  }
+  fireEvent.click(screen.getByRole('button', { name: '推理强度' }));
+  fireEvent.click(await screen.findByText(choice));
+  fireEvent.click(screen.getByRole('button', { name: '保存' }));
+  await waitFor(() => expect(save).toHaveBeenCalledWith('project', 'agent', 'work',
+    expect.objectContaining({ providerId, model, reasoningEffort: expected })));
+});
 
 it('limits typed and pasted descriptions before saving the local draft', async () => {
   const worker: WorkerAgentConfig = {

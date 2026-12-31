@@ -45,7 +45,7 @@ afterEach(async () => {
 });
 
 describe('DSH native collaboration boundaries', () => {
-  async function bindRuntime() {
+  async function bindRuntime(reasoningEffort?: string) {
     fixture.request.mockReset();
     fixture.home = await mkdtemp(join(tmpdir(), 'myagents-dsh-steer-'));
     await writeFile(join(fixture.home, 'node'), 'synthetic fixture');
@@ -74,13 +74,25 @@ describe('DSH native collaboration boundaries', () => {
     });
     const runtime = new DshRuntime();
     const events: UnifiedEvent[] = [];
-    const options = { sessionId: 'session-steer-reject', workspacePath, permissionMode: 'full-autonomous', scenario: { type: 'desktop' as const } };
+    const options = { sessionId: 'session-steer-reject', workspacePath, reasoningEffort, permissionMode: 'full-autonomous', scenario: { type: 'desktop' as const } };
     const warm = await runtime.prewarmUnbound(options);
     expect(fixture.request).not.toHaveBeenCalled();
     expect(events).toEqual([]);
     const process = await warm.bind(options, event => events.push(event));
     return { runtime, process, options, events, workspacePath };
   }
+
+  it('clears an effort from startup when the live setter receives the default', async () => {
+    const { runtime, process } = await bindRuntime('max');
+    try {
+      await runtime.setReasoningEffort(process, undefined);
+      await runtime.sendMessage(process, 'Next turn');
+      const efforts = fixture.request.mock.calls.filter(([method]) => method === 'config/apply')
+        .map(([, params]) => params.provider.effort);
+      // The native DeepSeek default is high. A reset must not read max from startup again.
+      expect(efforts).toEqual(['max', 'high']);
+    } finally { await runtime.stopSession(process); }
+  });
 
   it('binds title generation to the owning session and model without creating another turn', async () => {
     const { runtime, process, options } = await bindRuntime();

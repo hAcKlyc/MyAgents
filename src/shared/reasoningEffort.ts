@@ -43,6 +43,13 @@ export function reasoningEffortAfterModelChange(
 export const SDK_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type SdkEffortLevel = (typeof SDK_EFFORT_LEVELS)[number];
 
+// DSH has its own wire vocabulary, independent of Claude Code's SDK.
+export const DSH_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type DshReasoningEffort = (typeof DSH_EFFORT_LEVELS)[number];
+export function isDshEffortLevel(value: string | undefined): value is DshReasoningEffort {
+  return !!value && (DSH_EFFORT_LEVELS as readonly string[]).includes(value);
+}
+
 type EffortProvider = Pick<Provider, 'id' | 'type' | 'apiProtocol' | 'upstreamFormat' | 'models'> & Partial<Pick<Provider, 'isBuiltin'>>;
 
 /** Custom Chat Completions gateways opt in per request. Respect any narrower model catalog. */
@@ -53,9 +60,9 @@ export function dshChatCompletionEfforts(provider: EffortProvider | null | undef
   const model = provider.models.find(candidate => candidate?.model === modelId);
   if (!model) return null;
   const declared = model.supportedReasoningEfforts;
-  if (declared === undefined) return SDK_EFFORT_LEVELS;
+  if (declared === undefined) return DSH_EFFORT_LEVELS;
   if (!Array.isArray(declared)) return null;
-  const levels = SDK_EFFORT_LEVELS.filter(level => declared.some(item => item?.reasoningEffort === level));
+  const levels = DSH_EFFORT_LEVELS.filter(level => declared.some(item => item?.reasoningEffort === level));
   return levels.length ? levels : null;
 }
 
@@ -122,7 +129,6 @@ export function reasoningEffortChoices(
   providerId?: string,
   model?: string,
   providerBaseUrl?: string,
-  provider?: EffortProvider | null,
 ): readonly string[] | null {
   switch (runtime) {
     case 'builtin': {
@@ -137,7 +143,6 @@ export function reasoningEffortChoices(
       return CODEX_EFFORT_LEVELS;
     case 'dsh': {
       if (!providerId || !model) return null;
-      if (apiProtocol === 'openai' && provider?.id === providerId) return dshChatCompletionEfforts(provider, model);
       return providerId === 'deepseek'
         && (apiProtocol ?? 'anthropic') === 'anthropic'
         && providerBaseUrl === OFFICIAL_DEEPSEEK_ANTHROPIC_BASE_URL
@@ -156,9 +161,11 @@ export function modelEffortChoices(
   provider: Provider | null | undefined,
   model: string | null | undefined,
 ): readonly string[] | null {
-  return reasoningEffortChoices(
-    runtime, provider?.apiProtocol, provider?.id, model ?? provider?.primaryModel, provider?.config.baseUrl, provider,
-  );
+  const modelId = model ?? provider?.primaryModel;
+  if (runtime === 'dsh' && provider?.apiProtocol === 'openai') {
+    return modelId ? dshChatCompletionEfforts(provider, modelId) : null;
+  }
+  return reasoningEffortChoices(runtime, provider?.apiProtocol, provider?.id, modelId, provider?.config?.baseUrl);
 }
 
 /** Resolve the saved effort for an explicit Product Provider/model selection. */
@@ -190,7 +197,7 @@ export function coerceReasoningEffortForRuntime(
   const effort = normalizeReasoningEffort(value);
   if (!effort) return undefined;
   if (runtime === 'codex' || runtime === 'antigravity') return effort;
-  if (runtime === 'dsh') return effort === 'off' || isSdkEffortLevel(effort) ? effort : undefined;
+  if (runtime === 'dsh') return effort === 'off' || isDshEffortLevel(effort) ? effort : undefined;
   if (runtime === 'claude-code') return isSdkEffortLevel(effort) ? effort : undefined;
   if (runtime !== 'builtin') return undefined;
   const choices = reasoningEffortChoices(runtime, route?.apiProtocol, route?.providerId, route?.model, route?.providerBaseUrl);

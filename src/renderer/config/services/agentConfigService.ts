@@ -48,7 +48,7 @@ import { readLegacyImBotWorkspacePath } from '../../../shared/legacyAgentWorkspa
 import { buildProactiveAgentTogglePatch, freshPrimaryImAutoBindPatch, resolveAgentWorkspaceMode, teamMemorySettings } from '../../../shared/proactiveAgentPolicy';
 import { apiPostJson } from '@/api/apiFetch';
 import { recordCommittedAgentImDefaults } from '../agentImSyncChanges';
-import { reasoningEffortForProviderModel } from '../../../shared/reasoningEffort';
+import { modelEffortChoices, normalizeReasoningEffort, reasoningEffortForProviderModel } from '../../../shared/reasoningEffort';
 import { projectProvidersForRuntime } from '../../../shared/runtimeProviderProjection';
 
 export {
@@ -972,7 +972,7 @@ export async function saveWorkspaceWorker(projectId: string, agentId: string, wo
   await withAgentConfigIntentLock(async () => {
     const project = (await loadProjects()).find(candidate => candidate.id === projectId && candidate.agentId === agentId);
     if (!project || !isProjectVisibleToUser(project) || isProjectArchived(project)) throw new Error('workspaceUnavailable');
-    await atomicModifyConfig(config => {
+    await atomicModifyConfig(async config => {
       const agent = config.agents?.find(candidate => candidate.id === agentId);
       if (!agent) throw new Error('workspaceUnavailable');
       const workers = agent.workerAgents ?? [];
@@ -986,6 +986,11 @@ export async function saveWorkspaceWorker(projectId: string, agentId: string, wo
         createdAt: previous?.createdAt ?? now,
         updatedAt: now,
       });
+      const effort = normalizeReasoningEffort(updated?.reasoningEffort);
+      if (updated?.runtime === 'dsh' && effort) {
+        const provider = (await effectiveProviderCatalog(config)).find(item => item.id === updated.providerId);
+        if (!modelEffortChoices('dsh', provider, updated.model)?.includes(effort)) throw new Error('invalidEffort');
+      }
       const workerAgents = previous
         ? workers.flatMap(worker => worker.id === previous.id ? (updated ? [updated] : []) : [worker])
         : updated ? [...workers, updated] : workers;

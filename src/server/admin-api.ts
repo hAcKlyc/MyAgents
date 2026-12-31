@@ -44,8 +44,10 @@ import {
 } from '../shared/providerExecution';
 import {
   REASONING_EFFORT_DEFAULT,
+  modelEffortChoices,
   normalizeReasoningEffort,
   reasoningEffortChoices,
+  reasoningEffortForProviderModel,
 } from '../shared/reasoningEffort';
 import {
   getProviderExecutionConstraint,
@@ -89,6 +91,7 @@ import {
   listImageUnderstandingModelOptions,
   getEffectiveOfficialToolIdsForSession,
   type AdminAppConfig,
+  type ProviderRecord,
   type AgentConfigSlim,
   type ChannelConfigSlim,
   type ProjectSlim,
@@ -2776,6 +2779,7 @@ function resolveAgentConfigPatchIntent(
     (currentRuntimeBeforeProvider === 'codex' && !wasManagedCodex);
 
   // 5. ProviderId
+  let resolvedProviderForEffort: ProviderRecord | undefined;
   if (rawPatch.providerId !== undefined) {
     if (typeof rawPatch.providerId !== 'string' || !rawPatch.providerId.trim()) {
       return {
@@ -2813,6 +2817,7 @@ function resolveAgentConfigPatchIntent(
       };
     }
     const targetIsDsh = explicitRuntime === 'dsh' || currentRuntimeBeforeProvider === 'dsh';
+    resolvedProviderForEffort = provider;
     if (
       targetIsDsh &&
       ((providerId === CODEX_SUBSCRIPTION_PROVIDER_ID && explicitRuntime === 'dsh') ||
@@ -2874,7 +2879,6 @@ function resolveAgentConfigPatchIntent(
     (finalRuntime === 'codex' && !finalUsesManagedCodex);
 
   // 6. Model
-  let resolvedProviderForEffort: Record<string, unknown> | undefined;
   if (rawPatch.model !== undefined) {
     if (typeof rawPatch.model !== 'string' || !rawPatch.model.trim()) {
       return {
@@ -2894,11 +2898,11 @@ function resolveAgentConfigPatchIntent(
         typeof nextAgent.providerId === 'string' && nextAgent.providerId.trim()
           ? nextAgent.providerId.trim()
           : currentConfig.defaultProviderId;
-      const provider = providerId
+      const provider = resolvedProviderForEffort ?? (providerId
         ? getAllEffectiveProviders(currentConfig).find(
             (candidate) => candidate.id === providerId,
           )
-        : undefined;
+        : undefined);
       if (!provider) {
         return {
           ok: false,
@@ -2943,7 +2947,7 @@ function resolveAgentConfigPatchIntent(
           },
         };
       }
-      resolvedProviderForEffort = provider as unknown as Record<string, unknown>;
+      resolvedProviderForEffort = provider;
       nextAgent = { ...nextAgent, model: modelStr };
       projectPatch.model = modelStr;
       livePatch.model = modelStr;
@@ -3007,6 +3011,22 @@ function resolveAgentConfigPatchIntent(
   }
 
   // 8. ReasoningEffort
+  // Reconcile an inherited DSH effort on a route change. Explicit values are
+  // validated below so a bad CLI argument never silently changes the default.
+  if (finalRuntime === 'dsh' && rawPatch.reasoningEffort === undefined
+      && resolvedProviderForEffort
+      && typeof nextAgent.reasoningEffort === 'string' && normalizeReasoningEffort(nextAgent.reasoningEffort)) {
+    const provider = resolvedProviderForEffort as unknown as Provider;
+    const model = typeof nextAgent.model === 'string' ? nextAgent.model : provider.primaryModel;
+    if (model && isDshModelSelectable(provider, model)) {
+      const effort = reasoningEffortForProviderModel(nextAgent.reasoningEffort, 'dsh', provider, model);
+      if (effort !== nextAgent.reasoningEffort) {
+        nextAgent = { ...nextAgent, reasoningEffort: effort };
+        livePatch.reasoningEffort = effort;
+      }
+    }
+  }
+
   if (rawPatch.reasoningEffort !== undefined) {
     if (typeof rawPatch.reasoningEffort !== 'string' || !rawPatch.reasoningEffort.trim()) {
       return {
@@ -3026,11 +3046,7 @@ function resolveAgentConfigPatchIntent(
             : undefined;
       const providerRec =
         resolvedProviderForEffort ??
-        (effectiveProviderId
-          ? (getAllEffectiveProviders(currentConfig).find((p) => p.id === effectiveProviderId) as
-              | Record<string, unknown>
-              | undefined)
-          : undefined);
+        (effectiveProviderId ? getAllEffectiveProviders(currentConfig).find(p => p.id === effectiveProviderId) : undefined);
       const providerConfig = providerRec?.config as { apiProtocol?: string; baseUrl?: string } | undefined;
       const rawProto =
         typeof providerRec?.apiProtocol === 'string'
@@ -3048,14 +3064,9 @@ function resolveAgentConfigPatchIntent(
           : typeof nextAgent.model === 'string'
             ? nextAgent.model
             : undefined;
-      const choices = reasoningEffortChoices(
-        finalRuntime,
-        proto,
-        effectiveProviderId,
-        effectiveModel,
-        typeof providerConfig?.baseUrl === 'string' ? providerConfig.baseUrl : undefined,
-        providerRec as unknown as Provider | undefined,
-      );
+      const choices = finalRuntime === 'dsh'
+        ? modelEffortChoices(finalRuntime, providerRec as unknown as Provider | undefined, effectiveModel)
+        : reasoningEffortChoices(finalRuntime, proto, effectiveProviderId, effectiveModel);
       const openEnded = finalRuntime === 'codex' || finalRuntime === 'antigravity';
       const ok =
         normalized !== undefined &&
@@ -10351,14 +10362,13 @@ async function commitAgentConfigIntent(
 export async function commitAgentModelSelection(
   id: string,
   selection: AgentModelSelection,
-  effort?: string,
   modelCatalog?: readonly RuntimeModelInfo[],
 ): Promise<AdminResponse> {
   return commitAgentConfigIntent(id, (current, config) => {
     const providerId = selection.kind === 'product-provider' ? selection.providerId
       : selection.runtimeSource === 'managed-provider' ? CODEX_SUBSCRIPTION_PROVIDER_ID : undefined;
+    const provider = providerId ? getAllEffectiveProviders(config).find(candidate => candidate.id === providerId) : undefined;
     if (providerId) {
-      const provider = getAllEffectiveProviders(config).find(candidate => candidate.id === providerId);
       const error = provider ? getProviderSelectionError(provider, config) : '供应商已不可用';
       const models = Array.isArray(provider?.models) ? provider.models : [];
       if (error || (providerId !== CODEX_SUBSCRIPTION_PROVIDER_ID && !models.some(model => model && typeof model === 'object' && model.model === selection.model))) {
@@ -10366,7 +10376,18 @@ export async function commitAgentModelSelection(
       }
     }
     const agent = current as import('../shared/types/agent').AgentConfig;
-    const patch = resolveAgentConfigMutation(agent, mutationForAgentModelSelection(agent, selection, effort, modelCatalog));
+    const patch = resolveAgentConfigMutation(agent, mutationForAgentModelSelection(agent, selection, undefined, modelCatalog));
+    // The live Session may have a different runtime and effort. Reconcile only the
+    // latest Agent default against its own target route while holding the config lock.
+    if (selection.kind === 'product-provider' && provider && normalizeReasoningEffort(agent.reasoningEffort)) {
+      const next = { ...agent, ...patch };
+      const runtime = resolveEffectiveRuntime(next.runtime, next.runtimePreference, next.runtimeConfig?.source,
+        next.providerId, undefined, config.defaultIntegratedRuntime);
+      if (runtime === 'builtin' || runtime === 'dsh') {
+        const effort = reasoningEffortForProviderModel(agent.reasoningEffort, runtime, provider as unknown as Provider, selection.model);
+        if (effort !== agent.reasoningEffort) patch.reasoningEffort = effort;
+      }
+    }
     return { ok: true, agent: { ...current, ...patch } as AgentConfigSlim, projectPatch: patch, livePatch: patch };
   }, 'model-selection');
 }

@@ -81,7 +81,9 @@ DSH 使用应用内置的单一 Node.js，不回退系统 Node。Node 版本由 
 
 `profile-compiler.ts` 将 Host 的 Provider / 模型能力编译为声明式 model profile：通用接口按 Anthropic Messages、OpenAI Responses 与 Chat Completions 分流，官方 DeepSeek 走原生 adapter。模型能力、推理档位与子 Agent 可选集直接取自当前 Provider 目录，不另建静态白名单；不可表达的可选参数采用合法默认，不使基础模型失效。
 
-自定义 OpenAI Chat Completions 服务可显式选择推理强度（如 OneAPI 的 `max`），前提是上游模型接受对应的 `reasoning_effort`。模型目录声明了支持档位时，只提供 DSH 和模型共同支持的选项。选择「跟随服务商」时不发送该字段。DSH 按路由共享推理配置，因此使用显式档位的主模型与使用默认档位的其他子模型分开编译。此行为不扩展到 Responses、Anthropic 或内置供应商。
+自定义 OpenAI Chat Completions 服务可显式选择推理强度。已保存的模型目录声明 `supportedReasoningEfforts` 时，只提供 DSH 和模型共同支持的档位。未声明时可选 `low`、`medium`、`high`、`xhigh` 和 `max`，实际支持情况取决于上游。普通 `/models` 发现流程不会自动探测这些档位。选择「跟随服务商」后，下一轮省略 `reasoning_effort`。该能力不扩展到 Responses、Anthropic 或内置供应商。
+
+DSH 按路由共享推理配置。切换档位只改变主模型的 profile revision，保留路由 ID 和 `system` 角色，以便在同一模型上回放历史推理内容。同模型子 Agent 复用主模型 profile，其他自定义 Chat Completions 子模型按网关使用独立的默认路由。
 
 `ModelEntity.conversationUpdates` 是逐模型、逐传输协议的显式动态能力声明，compiler 仅透传本次已解析协议的声明（不跨品牌、相邻模型或协议补缺）。当允许历史内更新 system prompt 时，Anthropic 可声明工具增删、Chat Completions 仅可声明增工具、Responses 区分 `additional-tools` 与 `tool-search`；缺失保持原行为，非法组合在模型校验期拒绝，变更计入 profile revision。官方 DeepSeek flash 仍走既有原生精确路径。
 

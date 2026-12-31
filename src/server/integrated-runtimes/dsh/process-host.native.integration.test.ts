@@ -33,6 +33,7 @@ import { resolveDshMcpCredential } from './extension-host';
 import { createDshInitializeParams } from "./initialize";
 import { resolveDshRuntimeInstallation } from "./installation";
 import { compileDshModelExecutionProfile } from "./profile-compiler";
+import { compileDshCollaboration } from "./collaboration-compiler";
 import { DSH_CANONICAL_WEB_ADAPTER_ID } from "./canonical-web-provider";
 import { DshRuntimeProcessHost, redactDshDiagnosticLine } from "./process-host";
 import { DshMutationController } from './mutations';
@@ -222,7 +223,7 @@ describe.runIf(nativeSmokeEnabled)(
         response.writeHead(200, { 'content-type': 'text/event-stream' });
         const chunk = {
           id: 'chatcmpl-test', object: 'chat.completion.chunk', created: 1, model: 'test-model',
-          choices: [{ index: 0, delta: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: `fixture-${requests.length}`, content: 'OK' }, finish_reason: 'stop' }],
         };
         response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
       });
@@ -243,36 +244,54 @@ describe.runIf(nativeSmokeEnabled)(
           id: 'custom-test', name: 'Test', vendor: 'Custom', cloudProvider: 'Test', type: 'api',
           isBuiltin: false, apiProtocol: 'openai', primaryModel: 'test-model',
           config: { baseUrl: `http://127.0.0.1:${address.port}/v1` },
-          models: [{ model: 'test-model', modelName: 'Test', modelSeries: 'custom' }],
+          models: ['test-model', 'sibling'].map(model => ({ model, modelName: model, modelSeries: 'custom' })),
         };
-        const profile = compileDshModelExecutionProfile({ provider, modelId: provider.primaryModel, reasoningEffort: effort });
         await registry.initialize();
         const plane = compileDshProductExtensionPlane({ revision: 'test-extensions', skills: [], commands: [], agents: [], mcpServers: [], dynamicTools: [] });
         await host.start();
         await host.request('extension/replace', { snapshotAttachment: await registry.publishJson(plane.snapshot) });
         const catalog = await host.request('extension/catalog', {});
-        const config = { configRevision: 'test-config', extensionDigest: catalog.digest };
-        await host.request('session/create', {
-          ...config, provider: profile, clientOperationId: 'create', persistenceRef: 'custom-effort',
-          systemPrompt: '', permissionMode: 'approval-required', interactionScenario: 'host-interaction-v1',
-        });
         const { executionEnvironment } = createDshInitializeParams({
           productSessionId: 'native-custom-effort-product-session', productVersion: '0.6.5',
           runtimeHome: fixture.runtimeHome, workspace: { path: fixture.workspace, identity: fixture.executionEnvironment.workspace.identity },
           executionEnvironment: fixture.executionEnvironment, interaction: 'deterministic-headless',
         });
-        await host.request('turn/start', {
-          ...config, clientOperationId: 'turn', clientUserMessageId: 'question',
-          input: { parts: [{ kind: 'text', text: 'Say OK' }] }, limits: { maxTurns: 1 },
+        const environment = {
           executionEnvironmentRevision: executionEnvironment.revision, executionEnvironmentDigest: executionEnvironment.digest,
-          origin: { kind: 'headless', scenario: 'custom-effort' },
-        });
-        await expect.poll(async () => (await host.request('turn/get', { clientOperationId: 'turn' })).terminal?.kind,
-          { timeout: 20_000 }).toBe('succeeded');
-        expect(requests).toHaveLength(1);
-        expect(requests[0]).toMatchObject({ method: 'POST', path: '/v1/chat/completions', body: { model: 'test-model' } });
-        if (effort === 'default') expect(requests[0].body).not.toHaveProperty('reasoning_effort');
-        else expect(requests[0].body.reasoning_effort).toBe(effort);
+        };
+        const history: string[] = [];
+        for (const selection of [effort, 'high', 'low', 'medium', 'xhigh', 'max', 'default'] as const) {
+          const profile = compileDshModelExecutionProfile({ provider, modelId: provider.primaryModel, reasoningEffort: selection });
+          const { collaboration } = compileDshCollaboration({ profile, apiKey: 'fixture-key', authType: 'both' }, {
+            allowedModels: [{ providerId: provider.id, modelId: 'sibling' }],
+          }, () => ({ provider, apiKey: 'fixture-key' }));
+          const config = { provider: profile, collaboration, systemPrompt: 'Use short replies.',
+            permissionMode: 'approval-required', interactionScenario: 'host-interaction-v1' } as const;
+          const revision = `config-${history.length}`;
+          if (!history.length) {
+            await host.request('session/create', { ...config, configRevision: revision, extensionDigest: catalog.digest,
+              clientOperationId: 'create', persistenceRef: 'custom-effort' });
+          } else {
+            expect(await host.request('config/apply', { ...config, ...environment, revision })).toMatchObject({ state: 'applied' });
+          }
+          const clientOperationId = `turn-${history.length}`;
+          await host.request('turn/start', {
+            ...environment, configRevision: revision, extensionDigest: catalog.digest, clientOperationId,
+            clientUserMessageId: `question-${history.length}`, input: { parts: [{ kind: 'text', text: 'Say OK' }] },
+            limits: { maxTurns: 1 }, origin: { kind: 'headless', scenario: 'custom-effort' },
+          });
+          await expect.poll(async () => (await host.request('turn/get', { clientOperationId })).terminal?.kind,
+            { timeout: 20_000 }).toBe('succeeded');
+          expect(requests).toHaveLength(history.length + 1);
+          const request = requests[history.length];
+          expect(request).toMatchObject({ method: 'POST', path: '/v1/chat/completions', body: { model: 'test-model' } });
+          if (selection === 'default') expect(request.body).not.toHaveProperty('reasoning_effort');
+          else expect(request.body.reasoning_effort).toBe(selection);
+          const messages = request.body.messages as Record<string, unknown>[];
+          expect(messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining('Use short replies.') });
+          expect(messages.filter(m => m.role === 'assistant').map(m => m.reasoning_content)).toEqual(history);
+          history.push(`fixture-${requests.length}`);
+        }
       } finally {
         await host.stop();
         registry.close();

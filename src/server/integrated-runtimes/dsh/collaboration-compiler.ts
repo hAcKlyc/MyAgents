@@ -54,7 +54,7 @@ export function compileDshCollaboration(
     if (resolved.provider.id !== providerId) throw new Error('DSH collaboration resolver changed the requested Provider');
     if (!resolved.apiKey) throw new Error('DSH collaboration model lacks its Host credential');
     const profile = resolved.provider.id === primary.profile.provider && modelId === primary.profile.modelId
-      ? primary.profile : compileDshModelExecutionProfile({ provider: resolved.provider, modelId, reasoningEffort: 'default' });
+      ? primary.profile : compileDshModelExecutionProfile({ provider: resolved.provider, modelId, usage: 'collaboration' });
     if (!bindings.has(profile.revision)) {
       if (bindings.size >= 65) throw new Error('DSH collaboration model catalog exceeds 64 additional models');
       bindings.set(profile.revision, Object.freeze({ profile, apiKey: resolved.apiKey, authType: resolved.provider.authType ?? 'both' }));

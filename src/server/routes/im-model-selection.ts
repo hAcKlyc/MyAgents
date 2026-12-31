@@ -4,10 +4,10 @@ import { CODEX_SUBSCRIPTION_PROVIDER_ID } from '../../shared/config-types';
 import { resolveAgentConfigMutation, mutationForAgentModelSelection, type AgentModelSelection } from '../../shared/agentConfigMutation';
 import { canReuseSessionAcrossProviderExecutionBoundary, createRuntimeBackedProviderIdentity, MANAGED_CODEX_EXECUTION_BOUNDARY, toProviderExecutionIntent } from '../../shared/providerExecution';
 import { isPerModelProtocolProvider, resolveModelProtocol, resolveProviderForModel } from '../../shared/provider-model-routing';
-import { createConcreteProviderRoute } from '../../shared/providerRoute';
+import { createConcreteProviderRoute, isConcreteProviderRoute } from '../../shared/providerRoute';
 import { projectProvidersForRuntime, isProviderModelCompatibleWithRuntime, resolveProviderSwitchIntegratedRuntime, platformHiddenProviderIds } from '../../shared/runtimeProviderProjection';
 import { createHash } from 'node:crypto';
-import { coerceReasoningEffortSettingForRuntime, reasoningEffortAfterModelChange, reasoningEffortChoices, reasoningEffortForProviderModel, type ModelReasoningCapabilities } from '../../shared/reasoningEffort';
+import { coerceReasoningEffortSettingForRuntime, modelEffortChoices, reasoningEffortAfterModelChange, reasoningEffortChoices, reasoningEffortForProviderModel, type ModelReasoningCapabilities } from '../../shared/reasoningEffort';
 import { getSessionEngine, queryRuntimeModels } from '../session-engine';
 import { getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { findProjectAgentByWorkspacePath, getAllEffectiveProviders, getProviderSelectionError, loadConfig, loadProjects, resolveProviderEnv } from '../utils/admin-config';
@@ -47,9 +47,11 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
   if (metadata && !metadata.configSnapshotAt) throw new Error('Legacy Session must be frozen before model selection');
   const current = metadata ?? base ?? snapshotForImSession(agent, { managedCodexProviderReady: isManagedCodexProviderReady(config), runtimePolicy: { defaultIntegratedRuntime: config.defaultIntegratedRuntime } });
   // Effort choices and Provider compatibility depend on the endpoint of this Session or peer config.
-  const currentEnv = current.runtime === 'codex' || current.runtime === 'antigravity' || current.runtime === 'claude-code' ? undefined : metadata ? resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false }).providerEnv
-    : resolveProviderEnv(current.providerId ?? agent.providerId ?? 'anthropic-sub', config, current.model);
   const runtime = current.runtime ?? 'builtin';
+  const integrated = runtime === 'dsh' || runtime === 'builtin';
+  const resolved = integrated && metadata ? resolveWorkspaceConfig(workspacePath, metadata, { includeMcp: false }) : undefined;
+  const currentEnv = !integrated ? undefined : resolved ? resolved.providerEnv
+    : resolveProviderEnv(current.providerId ?? agent.providerId ?? 'anthropic-sub', config, current.model);
   const nativeCli = (runtime === 'codex' || runtime === 'claude-code' || runtime === 'antigravity') && current.runtimeSource !== 'managed-provider';
   const options: ImModelOption[] = [];
   let effortProvider: Provider | undefined;
@@ -66,17 +68,20 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
       ?? (managed ? MANAGED_CODEX_EXECUTION_BOUNDARY : undefined)
       ?? (current.providerId && current.model ? { kind: 'builtin-provider' as const, route: createConcreteProviderRoute(current.providerId, current.model) } : undefined);
     // A runtime-backed identity (Managed Codex) carries the provider id instead of `providerId`.
-    const currentProviderId = current.providerExecutionIdentity?.providerId ?? current.providerId;
+    const route = runtime === 'dsh' && isConcreteProviderRoute(resolved?.providerRoute) ? resolved.providerRoute : undefined;
+    const currentProviderId = current.providerExecutionIdentity?.providerId ?? route?.providerId ?? current.providerId;
     for (const provider of providers) {
       if (managed && provider.id !== CODEX_SUBSCRIPTION_PROVIDER_ID) continue;
       if (getProviderSelectionError(provider as unknown as ReturnType<typeof getAllEffectiveProviders>[number], config)) continue;
       const baseEnv = provider.id === CODEX_SUBSCRIPTION_PROVIDER_ID ? undefined : resolveProviderEnv(provider.id, config);
+      const currentModel = route?.model ?? current.model ?? (runtime === 'dsh' ? provider.primaryModel : undefined);
       for (const model of provider.models) {
         if (!isProviderModelCompatibleWithRuntime(runtime, provider, model.model)) continue;
         const nextIntent = toProviderExecutionIntent(provider, model.model);
         if (isPerModelProtocolProvider(provider) && !resolveModelProtocol(provider, model)) continue;
         const routeProvider = resolveProviderForModel(provider, model.model);
-        if (currentProviderId === provider.id && current.model === model.model) effortProvider = routeProvider;
+        const isCurrent = currentProviderId === provider.id && currentModel === model.model;
+        if (isCurrent) effortProvider = routeProvider;
         const nextEnv = baseEnv && { ...baseEnv, apiProtocol: routeProvider.apiProtocol, upstreamFormat: routeProvider.upstreamFormat, baseUrl: routeProvider.config?.baseUrl ?? baseEnv.baseUrl };
         const requiresNewSession = !!metadata && !canReuseSessionAcrossProviderExecutionBoundary({
           currentIntent: currentProvider,
@@ -86,7 +91,7 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
           // A native SDK subscription has no third-party environment, even when unpinned.
           legacyCurrentProviderUnknown: !currentProviderId && !currentEnv,
         });
-        options.push({ selection: { kind: 'product-provider', providerId: provider.id, model: model.model }, group: provider.name, name: model.modelName, isCurrent: currentProviderId === provider.id && current.model === model.model, requiresNewSession, capabilities: model });
+        options.push({ selection: { kind: 'product-provider', providerId: provider.id, model: model.model }, group: provider.name, name: model.modelName, isCurrent, requiresNewSession, capabilities: model });
       }
     }
   }
@@ -109,9 +114,11 @@ export function imSnapshotObservation(metadata: SessionMetadata): string {
 
 export function sessionEffortChoices(context: Awaited<ReturnType<typeof modelContext>>): readonly string[] | null {
   const current = context.current;
-  const capabilities = context.options.find(option => option.isCurrent)?.capabilities;
+  const option = context.options.find(option => option.isCurrent);
+  const capabilities = option?.capabilities;
+  if (current.runtime === 'dsh') return modelEffortChoices('dsh', context.effortProvider, option?.selection.model);
   if (current.runtimeSource === 'managed-provider' || current.runtime === 'antigravity') return capabilities?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? [];
-  return reasoningEffortChoices(current.runtime ?? 'builtin', context.currentEnv?.apiProtocol, current.providerId, current.model, context.currentEnv?.baseUrl, context.effortProvider);
+  return reasoningEffortChoices(current.runtime ?? 'builtin', context.currentEnv?.apiProtocol, current.providerId, current.model, context.currentEnv?.baseUrl);
 }
 
 /** Validate effort against the target model's wire protocol, including per-model providers. */
@@ -146,6 +153,9 @@ export function birthForSelection(context: Awaited<ReturnType<typeof modelContex
   const birth = snapshotForImSession(targetAgent, { runtimeOverride: targetRuntime,
     runtimeSourceOverride: selection.kind === 'product-provider' && selection.providerId === CODEX_SUBSCRIPTION_PROVIDER_ID ? 'managed-provider' : undefined,
     managedCodexProviderReady: isManagedCodexProviderReady(context.config) });
+  if (birth.runtime === 'dsh' && targetProvider && birth.reasoningEffort) {
+    birth.reasoningEffort = reasoningEffortForProviderModel(birth.reasoningEffort, 'dsh', targetProvider as unknown as Provider, selection.model);
+  }
   return { agentDir: context.primaryPath, projectId: context.projectId, runtime: birth.runtime, runtimeSource: birth.runtimeSource, seedMaxPermission: true, providerExecutionIdentity: birth.providerExecutionIdentity, providerId: birth.providerId, model: birth.model, reasoningEffort: birth.reasoningEffort, mcpEnabledServers: birth.mcpEnabledServers, enabledPluginIds: birth.enabledPluginIds, enabledOfficialToolIds: birth.enabledOfficialToolIds, origin: { kind: 'agent-channel', surface: 'channel_message' } };
 }
 
@@ -210,8 +220,8 @@ export async function handleImModelRoute(path: string, request: Request): Promis
           ...item.capabilities, value: item.selection.model, displayName: item.name,
         })) : undefined;
         defaults = modelCatalog
-          ? await commitAgentModelSelection(body.agentId, agentSelection, undefined, modelCatalog)
-          : await commitAgentModelSelection(body.agentId, agentSelection, effort);
+          ? await commitAgentModelSelection(body.agentId, agentSelection, modelCatalog)
+          : await commitAgentModelSelection(body.agentId, agentSelection);
       }
       catch { defaults = { success: false, error: '当前会话已修改，Agent 默认模型保存失败' }; }
       return json({ success: defaults.success, sessionConfig: 'saved', runtimeApply: applied.status ?? 'applied', agentDefault: defaults.success ? 'saved' : 'failed', error: defaults.error, reloadPatch: defaults.success ? (defaults.data as { reloadPatch?: unknown })?.reloadPatch : undefined });

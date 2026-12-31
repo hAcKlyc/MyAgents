@@ -3,7 +3,7 @@ import { CODEX_SUBSCRIPTION_PROVIDER_ID, getManagedCodexProviderReadiness } from
 import { isDshReadyForLaunch, runtimeChoicePatch, runtimeOption, type RuntimeOption } from '@/components/runtimePresentation';
 import { resolveDefaultWorkspaceProject } from '@/components/launcher/WorkspaceSelector';
 import { codexTierAfterModelChange } from '../../shared/codexSpeed';
-import { reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
+import { modelEffortChoices, reasoningEffortAfterModelChange } from '../../shared/reasoningEffort';
 import { resolveDefaultMcpSelection } from '../../shared/mcpSelection';
 import { resolveAntigravityModelSelection } from '../../shared/antigravityModelCatalog';
 /**
@@ -371,6 +371,11 @@ export default function Launcher({
         launcherProvider,
         launcherSelectedModel ?? launcherProvider?.primaryModel,
       ));
+  // Send may precede the Agent refresh after a model change. Use the same
+  // supported selection in the composer and in the new Session's first turn.
+  const effectiveLauncherEffort = launcherRuntime === 'dsh' && launcherReasoningEffort !== 'off'
+    && !modelEffortChoices('dsh', launcherProvider, launcherSelectedModel)?.includes(launcherReasoningEffort)
+    ? 'default' : launcherReasoningEffort;
   const imageUnderstandingConfiguredForInput = useMemo(() => {
     return isImageUnderstandingSelectionAvailable(
       providers,
@@ -671,8 +676,7 @@ export default function Launcher({
   );
 
   // #324 — 推理强度 write-back. Same dual-write shape as model/permission;
-  // no live sidecar in launcher, so disk persistence is the whole job (the
-  // handed-off Chat tab seeds from the agent and pushes on connect).
+  // the first turn also carries the selection while the Agent write is pending.
   const handleLauncherReasoningEffortChange = useCallback(
     (effort: string) => {
       const familyModel = launcherRuntime === 'antigravity'
@@ -936,9 +940,9 @@ export default function Launcher({
           : runtimeModel ? { runtimeModel } : {}),
         // #324 — hand-carry: don't bet the async agent-config write wins
         // the race against the new tab's mount/seed.
-        ...(usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity' ||
-          launcherReasoningEffort !== 'default'
-          ? { reasoningEffort: launcherReasoningEffort }
+        ...(launcherRuntime === 'dsh' || usesManagedCodexProvider || selectedRuntime === 'codex' || selectedRuntime === 'antigravity' ||
+          effectiveLauncherEffort !== 'default'
+          ? { reasoningEffort: effectiveLauncherEffort }
           : {}),
         ...(cron ? { cron } : {}),
       };
@@ -1051,7 +1055,7 @@ export default function Launcher({
       launcherProvider,
       effectiveLauncherPermissionMode,
       launcherSelectedModel,
-      launcherReasoningEffort,
+      effectiveLauncherEffort,
       launcherTier,
       launcherWorkspaceMcpEnabled,
       launcherGlobalMcpEnabled,
@@ -1134,7 +1138,7 @@ export default function Launcher({
           onModelChange={handleLauncherModelChange}
           codexServiceTier={launcherTier}
           onCodexServiceTierChange={launcherTier && selectedWorkspace?.agentId ? handleLauncherTierChange : undefined}
-          reasoningEffort={launcherReasoningEffort}
+          reasoningEffort={effectiveLauncherEffort}
           onReasoningEffortChange={handleLauncherReasoningEffortChange}
           permissionMode={effectiveLauncherPermissionMode}
           onPermissionModeChange={handleLauncherPermissionModeChange}

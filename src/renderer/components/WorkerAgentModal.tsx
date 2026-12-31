@@ -57,6 +57,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
   const effort = runtime === 'codex' || runtime === 'antigravity'
     ? effortModel?.supportedReasoningEfforts?.map(item => item.reasoningEffort) ?? []
     : modelEffortChoices(runtime, provider, draft.model) ?? [];
+  const invalidEffort = runtime === 'dsh' && !!provider && !!selectedEffort && !effort.includes(selectedEffort);
   const permissionChoices = getWorkerPermissionModes(runtime).map(mode => runtime === 'builtin' ? permissionText(mode.value, t) : ({
     ...mode,
     label: runtime === 'codex'
@@ -66,6 +67,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
   }));
   const currentPermission = permissionChoices.find(item => item.value === draft.permissionMode);
   const nameError = workerNameError(draft.name, workers, worker?.id);
+  const saveDisabled = saving || Boolean(nameError) || !currentPermission || (integrated && !draft.providerId) || invalidEffort;
   const modelLoading = managed ? managedCodexModelCatalogStatus === 'loading' : catalog.loading;
   const modelError = managed ? managedCodexModelCatalogStatus === 'error' : catalog.error;
   const close = () => { if (!saving) onClose(); };
@@ -90,7 +92,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
   }
 
   async function submit() {
-    if (saving || nameError || !currentPermission || (integrated && !draft.providerId)) return;
+    if (saveDisabled) return;
     setSaving(true);
     setError(undefined);
     try {
@@ -184,12 +186,14 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
         {(effort.length > 0 || selectedEffort) && <div className="flex items-center gap-3">
           <span className="w-20 shrink-0 text-sm text-[var(--ink-muted)]">{t('agentSettings.basics.reasoningEffort')}</span>
           <CustomSelect value={selectedEffort ?? ''} ariaLabel={t('agentSettings.basics.reasoningEffort')}
+            placeholder={selectedEffort}
             className="min-w-0 flex-1" size="toolbar" options={[
               { value: '', label: t('agentSettings.basics.defaultValue') },
-              ...[...new Set([...effort, ...(selectedEffort ? [selectedEffort] : [])])]
+              ...[...new Set([...effort, ...(selectedEffort && !invalidEffort ? [selectedEffort] : [])])]
                 .map(level => ({ value: level, label: level })),
             ]} onChange={level => setDraft({ ...draft, reasoningEffort: level || undefined })} />
         </div>}
+        {invalidEffort && <p role="alert" className="text-xs text-[var(--error)]">{t('workers.invalidEffort')}</p>}
         <WorkspacePermissionField items={permissionChoices} value={currentPermission ?? { value: draft.permissionMode, label: draft.permissionMode }}
           onChange={permissionMode => setDraft({ ...draft, permissionMode })} />
         <label className="flex items-center gap-3">
@@ -200,7 +204,7 @@ export default function WorkerAgentModal({ projectId, agentId, workers, worker, 
         {error && <p role="alert" className="text-xs text-[var(--error)]">{t(`workers.${error}`, { defaultValue: t('workers.saveFailed') })}</p>}
         <div className="flex justify-end gap-2 pt-2">
           <button type="button" className="px-3 py-1.5 text-sm text-[var(--ink-muted)]" onClick={close}>{common('actions.cancel')}</button>
-          <button type="submit" disabled={saving || Boolean(nameError) || !currentPermission || (integrated && !draft.providerId)}
+          <button type="submit" disabled={saveDisabled}
             className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-sm text-[var(--paper)] disabled:opacity-40">{common('actions.save')}</button>
         </div>
       </form>

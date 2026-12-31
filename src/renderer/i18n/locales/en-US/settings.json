@@ -20,6 +20,7 @@
     "invalidProvider": "Select a provider compatible with this runtime.",
     "runtimeUnavailable": "Install this runtime before dispatching work.",
     "saveFailed": "Could not save the Worker Agent. Try again.",
+    "invalidEffort": "This model does not support the selected reasoning effort. Choose the default or another level.",
     "workerUnavailable": "This Worker Agent was removed. Reopen the settings.",
     "workspaceUnavailable": "This workspace is unavailable.",
     "sessionUnavailable": "Could not open this session. The session list has been refreshed.",

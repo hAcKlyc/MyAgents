@@ -14,7 +14,7 @@ const mocks = vi.hoisted(() => ({
   managedCodexRuntimeModels: [] as RuntimeModelInfo[],
   providers: [{
     id: 'test-provider', name: 'Test Provider', vendor: 'Test', cloudProvider: 'Test',
-    type: 'api', primaryModel: 'test-model', isBuiltin: false, config: {},
+    type: 'api', apiProtocol: 'openai', primaryModel: 'test-model', isBuiltin: false, config: {},
     models: [{ model: 'test-model', modelName: 'Test Model', modelSeries: 'test' }],
   }] satisfies Provider[],
 }));
@@ -78,6 +78,16 @@ describe('Workspace basics menus', () => {
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it('saves max on a custom DSH gateway as the workspace default', async () => {
+    const user = userEvent.setup();
+    render(<WorkspaceBasicsSection project={project} agent={{
+      ...agent, runtimePreference: { family: 'integrated', id: 'dsh' },
+    }} />);
+    await user.click(await screen.findByRole('button', { name: '默认' }));
+    await user.click(await screen.findByRole('button', { name: 'max' }));
+    await waitFor(() => expect(mocks.patchAgent).toHaveBeenCalledWith(agent.id, { reasoningEffort: 'max' }));
+  });
 
   it.each([
     { family: 'integrated', id: 'claude-agent-sdk' },
