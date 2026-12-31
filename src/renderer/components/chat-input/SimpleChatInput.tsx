@@ -63,7 +63,7 @@ import {
 } from '../../../shared/browserTools';
 import { CUSTOM_EVENTS } from '../../../shared/constants';
 import { IMAGE_UNDERSTANDING_TOOL_ID } from '../../../shared/official-tools';
-import { reasoningEffortChoices, REASONING_EFFORT_DESCRIPTIONS, REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
+import { modelEffortChoices, REASONING_EFFORT_DESCRIPTIONS, REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '../../../shared/antigravityModelCatalog';
 import { formatRuntimeModelCatalogNotice } from '@/utils/runtimeModelCatalog';
 import { ANTIGRAVITY_FULL_ACCESS } from '../../../shared/types/runtime';
@@ -539,12 +539,10 @@ const SimpleChatInput = memo(forwardRef<SimpleChatInputHandle, SimpleChatInputPr
           : null)
       : usesCodexCatalog
       ? (effortModel?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? [])
-      : reasoningEffortChoices(
+      : modelEffortChoices(
         runtime === 'dsh' ? 'dsh' : isExternalRuntime ? (runtime ?? 'builtin') : 'builtin',
-        provider?.apiProtocol,
-        provider?.id,
-        selectedModel ?? provider?.primaryModel,
-        provider?.config.baseUrl,
+        provider,
+        selectedModel,
       )
     : null;
   const openSubmenu = useCallback((name: 'speed' | 'effort') => {

@@ -567,6 +567,7 @@ export async function handleAdminSessionStart(
     let effectiveModel: string | undefined;
     let effectiveProviderProtocol: 'anthropic' | 'openai' | undefined;
     let effectiveProviderBaseUrl: string | undefined;
+    let effortProvider: Provider | undefined;
 
     if (usesManagedCodex) {
       effectiveProviderId = CODEX_SUBSCRIPTION_PROVIDER_ID;
@@ -631,6 +632,7 @@ export async function handleAdminSessionStart(
         }
       }
       // `apiProtocol` is a top-level field on Provider (fallback to nested config for defensive compat).
+      effortProvider = selectedProvider as unknown as Provider | undefined;
       const selectedProviderRecord = selectedProvider as
         | (Record<string, unknown> & { config?: { apiProtocol?: string; baseUrl?: string } })
         | undefined;
@@ -717,6 +719,7 @@ export async function handleAdminSessionStart(
           effectiveProviderId,
           effectiveModel,
           effectiveProviderBaseUrl,
+          effortProvider,
         );
         const openEndedRuntime = requestedRuntime === 'codex' || requestedRuntime === 'antigravity';
         const validChoice =

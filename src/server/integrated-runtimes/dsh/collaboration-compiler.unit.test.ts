@@ -21,6 +21,18 @@ describe('DSH collaboration catalog admission', () => {
     expect(result.collaboration.modelPolicy.roles[0]?.profileRef).toBe(primary.profile.revision);
     expect(result.collaboration.modelProfiles[0]?.modelId).toBe('deepseek-flash');
   });
+  it('separates a custom gateway parent effort from a sibling model on the default route', () => {
+    const custom = { ...provider, id: 'custom-gateway', isBuiltin: false, apiProtocol: 'openai' as const,
+      config: { baseUrl: 'https://gateway.example.test/v1' } };
+    const profile = compileDshModelExecutionProfile({ provider: custom, modelId: 'deepseek-v4-pro', reasoningEffort: 'max' });
+    const result = compileDshCollaboration({ ...primary, profile }, {
+      allowedModels: [{ providerId: custom.id, modelId: 'deepseek-flash' }],
+    }, () => ({ provider: custom, apiKey: primary.apiKey }));
+    const [child] = result.collaboration.modelProfiles;
+    expect(child.providerRouteId).not.toBe(profile.providerRouteId);
+    expect(child.effort).toBeUndefined();
+  });
+
   it('fails closed for impossible capacity, duplicate roles and unavailable model choices', () => {
     expect(() => compileDshCollaboration(primary, { maxDepth: 9 }, resolve)).toThrow('out of range');
     expect(() => compileDshCollaboration(primary, { maxActiveChildren: 8, maxRetainedChildren: 4 }, resolve)).toThrow('capacity');

@@ -7,6 +7,7 @@ import {
   normalizeReasoningEffort,
   isSdkEffortLevel,
   reasoningEffortChoices,
+  modelEffortChoices,
   reasoningEffortAfterModelChange,
   reasoningEffortForProviderModel,
   SDK_EFFORT_LEVELS,
@@ -81,6 +82,21 @@ describe('reasoningEffortChoices — per-surface vocabularies', () => {
     expect(reasoningEffortChoices('dsh', 'openai', 'openrouter', 'unsupported'))
       .toBeNull();
   });
+  it('keeps an explicit DSH gateway effort only for a compatible model and protocol', () => {
+    const provider = {
+      ...PRESET_PROVIDERS.find(p => p.id === 'deepseek')!,
+      id: 'custom-gateway', isBuiltin: false, apiProtocol: 'openai' as const,
+      config: { baseUrl: 'https://gateway.example.test/v1' },
+    };
+    const model = provider.primaryModel;
+    expect(modelEffortChoices('dsh', provider, undefined)).toContain('max');
+    expect(reasoningEffortForProviderModel('max', 'dsh', provider, model)).toBe('max');
+    expect(reasoningEffortForProviderModel('minimal', 'dsh', provider, model)).toBe('default');
+    expect(reasoningEffortForProviderModel('max', 'dsh', provider, 'missing')).toBe('default');
+    expect(reasoningEffortForProviderModel('max', 'dsh', { ...provider, upstreamFormat: 'responses' }, model)).toBe('default');
+    expect(reasoningEffortForProviderModel('max', 'dsh', { ...provider, isBuiltin: true }, model)).toBe('default');
+  });
+
   it('gemini / unknown → null (UI hides the row entirely)', () => {
     expect(reasoningEffortChoices('unknown-runtime')).toBeNull();
     expect(reasoningEffortChoices('some-future-runtime')).toBeNull();

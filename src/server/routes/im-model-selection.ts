@@ -7,7 +7,7 @@ import { isPerModelProtocolProvider, resolveModelProtocol, resolveProviderForMod
 import { createConcreteProviderRoute } from '../../shared/providerRoute';
 import { projectProvidersForRuntime, isProviderModelCompatibleWithRuntime, resolveProviderSwitchIntegratedRuntime, platformHiddenProviderIds } from '../../shared/runtimeProviderProjection';
 import { createHash } from 'node:crypto';
-import { coerceReasoningEffortSettingForRuntime, reasoningEffortAfterModelChange, reasoningEffortChoices, type ModelReasoningCapabilities } from '../../shared/reasoningEffort';
+import { coerceReasoningEffortSettingForRuntime, reasoningEffortAfterModelChange, reasoningEffortChoices, reasoningEffortForProviderModel, type ModelReasoningCapabilities } from '../../shared/reasoningEffort';
 import { getSessionEngine, queryRuntimeModels } from '../session-engine';
 import { getSessionMetadata, updateSessionMetadata } from '../SessionStore';
 import { findProjectAgentByWorkspacePath, getAllEffectiveProviders, getProviderSelectionError, loadConfig, loadProjects, resolveProviderEnv } from '../utils/admin-config';
@@ -52,6 +52,7 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
   const runtime = current.runtime ?? 'builtin';
   const nativeCli = (runtime === 'codex' || runtime === 'claude-code' || runtime === 'antigravity') && current.runtimeSource !== 'managed-provider';
   const options: ImModelOption[] = [];
+  let effortProvider: Provider | undefined;
   if (nativeCli) {
     const models = await queryRuntimeModels(runtime, { runtimeSource: current.runtimeSource ?? 'system-cli' });
     for (const model of models as import('../../shared/types/runtime').RuntimeModelInfo[]) options.push({ selection: { kind: 'external-cli', runtime, runtimeSource: current.runtimeSource ?? 'system-cli', model: model.value }, group: runtime === 'antigravity' ? 'Antigravity CLI' : runtime === 'codex' ? 'Codex CLI' : 'Claude Code', name: model.displayName, isCurrent: current.model === model.value || (runtime === 'antigravity' && !!model.isCurrent), requiresNewSession: false, capabilities: model });
@@ -75,6 +76,7 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
         const nextIntent = toProviderExecutionIntent(provider, model.model);
         if (isPerModelProtocolProvider(provider) && !resolveModelProtocol(provider, model)) continue;
         const routeProvider = resolveProviderForModel(provider, model.model);
+        if (currentProviderId === provider.id && current.model === model.model) effortProvider = routeProvider;
         const nextEnv = baseEnv && { ...baseEnv, apiProtocol: routeProvider.apiProtocol, upstreamFormat: routeProvider.upstreamFormat, baseUrl: routeProvider.config?.baseUrl ?? baseEnv.baseUrl };
         const requiresNewSession = !!metadata && !canReuseSessionAcrossProviderExecutionBoundary({
           currentIntent: currentProvider,
@@ -88,7 +90,7 @@ export async function modelContext(agentId: string, sessionId?: string, base?: P
       }
     }
   }
-  return { config, workspacePath, primaryPath, projectId, agent, metadata, current, options, currentEnv };
+  return { config, workspacePath, primaryPath, projectId, agent, metadata, current, options, currentEnv, effortProvider };
 }
 
 /** Observe desired execution fields, excluding transcript/activity and credentials. */
@@ -109,7 +111,7 @@ export function sessionEffortChoices(context: Awaited<ReturnType<typeof modelCon
   const current = context.current;
   const capabilities = context.options.find(option => option.isCurrent)?.capabilities;
   if (current.runtimeSource === 'managed-provider' || current.runtime === 'antigravity') return capabilities?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? [];
-  return reasoningEffortChoices(current.runtime ?? 'builtin', context.currentEnv?.apiProtocol, current.providerId, current.model, context.currentEnv?.baseUrl);
+  return reasoningEffortChoices(current.runtime ?? 'builtin', context.currentEnv?.apiProtocol, current.providerId, current.model, context.currentEnv?.baseUrl, context.effortProvider);
 }
 
 /** Validate effort against the target model's wire protocol, including per-model providers. */
@@ -118,6 +120,10 @@ export function effortForModelSelection(
 ) {
   const { selection } = option;
   const providerId = selection.kind === 'product-provider' ? selection.providerId : undefined;
+  if (providerId && runtime === 'dsh') {
+    const provider = getAllEffectiveProviders(config).find(item => item.id === providerId);
+    if (provider) return reasoningEffortForProviderModel(previous, 'dsh', provider as unknown as Provider, selection.model);
+  }
   const env = providerId !== undefined && runtime === 'builtin' ? resolveProviderEnv(providerId, config, selection.model) : undefined;
   return coerceReasoningEffortSettingForRuntime(reasoningEffortAfterModelChange(previous, option.capabilities), runtime, {
     providerId, model: selection.model, apiProtocol: env?.apiProtocol, providerBaseUrl: env?.baseUrl,

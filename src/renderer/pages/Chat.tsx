@@ -237,7 +237,7 @@ import { workspacePathsEqual } from '../../shared/workspacePath';
 import type { MainWindowPresentation } from '@/utils/mainWindowPresentation';
 import {
   coerceReasoningEffortForRuntime,
-  reasoningEffortChoices,
+  modelEffortChoices,
   reasoningEffortAfterModelChange,
   reasoningEffortForProviderModel,
 } from '../../shared/reasoningEffort';
@@ -4902,13 +4902,7 @@ export default function Chat({
     if (configDispositionRef.current !== 'push') return;
     if (reasoningEffort === 'default') return;
     if (currentRuntime === 'dsh' && reasoningEffort === 'off') return;
-    const choices = reasoningEffortChoices(
-      currentRuntime === 'dsh' ? 'dsh' : 'builtin',
-      effectiveModelProvider.apiProtocol,
-      effectiveModelProvider.id,
-      selectedModel,
-      effectiveModelProvider.config.baseUrl,
-    );
+    const choices = modelEffortChoices(currentRuntime, effectiveModelProvider, selectedModel);
     if (
       (choices && !choices.includes(reasoningEffort)) ||
       (currentRuntime === 'dsh' && choices === null)
@@ -4920,6 +4914,10 @@ export default function Chat({
     effectiveModelProvider?.id,
     effectiveModelProvider?.apiProtocol,
     effectiveModelProvider?.config.baseUrl,
+    effectiveModelProvider?.primaryModel,
+    effectiveModelProvider?.upstreamFormat,
+    effectiveModelProvider?.isBuiltin,
+    effectiveModelProvider?.models,
     currentRuntime,
     selectedModel,
     reasoningEffort,
