@@ -129,7 +129,7 @@ describe('private IM Session model owner', () => {
     const response = await handleImModelRoute('/api/im/model-options', new Request('http://localhost/api/im/model-options', {
       method: 'POST', body: JSON.stringify({ agentId: 'a', selection: selection() }),
     }));
-    expect(await response!.json()).toMatchObject({ success: true, birth: { runtime: 'dsh', model: 'two', reasoningEffort: 'default' } });
+    expect(await response!.json()).toMatchObject({ success: true, agentReasoningEffort: 'max', birth: { runtime: 'dsh', model: 'two', reasoningEffort: 'default' } });
   });
 
   it('resets an inherited max when switching DSH to a Responses model', async () => {

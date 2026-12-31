@@ -5032,6 +5032,55 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each([false, true])('does not send with stale DSH effort when a reset fails (queued=%s)', async queued => {
+    const harness = await createHarness([
+      { kind: 'success', text: 'first answer', completeDelayMs: queued ? 250 : 0 },
+    ], { runtimeType: 'dsh' });
+    const request = (text: string, reasoningEffort: string) => ({
+      ...desktopRequest('dsh-effort-reject', join(harness.home, 'workspace'), text),
+      permissionMode: 'approval-required', model: 'deepseek-flash', reasoningEffort,
+    });
+    const first = await harness.engine.sendDesktopMessage(request('first', 'max'));
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    if (!queued) await harness.engine.waitIdle(2_000, 10);
+    expect(harness.runtime.effectiveEffort).toBe('max');
+    vi.spyOn(harness.runtime, 'getConfigCapabilities').mockReturnValue({
+      model: 'live_session_rpc', permissionMode: 'next_turn_state', reasoningEffort: 'live_session_rpc',
+    });
+    const apply = vi.spyOn(harness.runtime, 'setReasoningEffort').mockRejectedValueOnce(new Error('reset refused'));
+    const next = await harness.engine.sendDesktopMessage(request('keep draft', 'default'));
+    if (queued) {
+      await expect.poll(() => broadcastEvents.filter(event => event.event === 'queue:cancelled'))
+        .toContainEqual(expect.objectContaining({
+          data: expect.objectContaining({ failedUserMessage: expect.objectContaining({ content: 'keep draft' }) }),
+        }));
+    } else {
+      await expect(next.dispatchAcceptance).resolves.toMatchObject({ accepted: false, error: expect.stringContaining('reset refused') });
+    }
+    expect(apply).toHaveBeenCalled();
+    expect(harness.runtime.sentMessages).toEqual(['first']);
+  });
+
+  it('reapplies a rejected DSH default when the next input has no effort override', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'first' }, { kind: 'success', text: 'next' }], { runtimeType: 'dsh' });
+    const request = desktopRequest('dsh-effort-recover', join(harness.home, 'workspace'), 'first');
+    request.model = 'deepseek-flash';
+    request.permissionMode = 'approval-required';
+    const first = await harness.engine.sendDesktopMessage({ ...request, reasoningEffort: 'max' });
+    await first.dispatchAcceptance;
+    await harness.engine.waitIdle(2_000, 10);
+    vi.spyOn(harness.runtime, 'getConfigCapabilities').mockReturnValue({
+      model: 'live_session_rpc', permissionMode: 'next_turn_state', reasoningEffort: 'live_session_rpc',
+    });
+    vi.spyOn(harness.runtime, 'setReasoningEffort').mockRejectedValueOnce(new Error('reset refused'));
+    await expect(harness.externalSession.updateExternalRuntimeConfig({ reasoningEffort: 'default' }))
+      .resolves.toMatchObject({ success: false, error: expect.stringContaining('reset refused') });
+    expect(harness.runtime.effectiveEffort).toBe('max');
+    const next = await harness.engine.sendDesktopMessage({ ...request, text: 'next', reasoningEffort: undefined });
+    await expect(next.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    expect(harness.runtime.effectiveEffort).toBe('');
+  });
+
   it('does not advance activity when active-runtime config rejects before transport', async () => {
     const harness = await createHarness([], { rejectConfig: true });
     const sessionId = 'session-config-reject-activity';

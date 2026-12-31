@@ -259,14 +259,14 @@ pub(super) async fn select_model<R: Runtime>(
             Some(&json!({ "agentId": context.agent_id, "selection": option["selection"] })),
         )
         .await?;
-        json!({ "requiresNewSession": true, "birth": plan["birth"] })
+        json!({ "requiresNewSession": true, "birth": plan["birth"], "agentReasoningEffort": plan["agentReasoningEffort"] })
     };
     let result = if result["requiresNewSession"].as_bool().unwrap_or(false) {
         if primary.is_some() {
             drop(fence);
             let change = super::primary_session::rotate_from_peer(
                 context.app, context.agent_id, context.channel_id, context.session_key,
-                (current_id, &result["birth"]),
+                (current_id, &result),
             ).await?.ok_or("Primary binding changed; refresh /model")?;
             return Ok(format!("已创建并接管新会话 ({})", super::agent_channel::short_session_id(&change.session_id)));
         }

@@ -174,7 +174,7 @@ export async function handleImModelRoute(path: string, request: Request): Promis
       const context = await modelContext(body.agentId);
       const option = context.options.find(o => sameSelection(o.selection, body.selection));
       if (!option) return json({ success: false, error: 'Model is unavailable' }, 409);
-      return json({ success: true, birth: birthForSelection(context, option.selection) });
+      return json({ success: true, agentReasoningEffort: context.agent.reasoningEffort, birth: birthForSelection(context, option.selection) });
     }
     if (path === '/api/im/model-selection' && request.method === 'POST') {
       const body = await request.json() as { agentId: string; sessionId: string; configSnapshotAt: string; snapshotObservation: string; selection: ImModelSelection; allowNewSession?: boolean };
@@ -189,7 +189,7 @@ export async function handleImModelRoute(path: string, request: Request): Promis
       if (option.requiresNewSession) {
         if (body.allowNewSession !== true) return json({ success: false, error: '模型兼容性已变化，请重新发送 /model 查看列表' }, 409);
         const birth = birthForSelection(context, selection);
-        return json({ success: false, requiresNewSession: true, birth: { ...birth, ...(sessionOnly ? {
+        return json({ success: false, requiresNewSession: true, agentReasoningEffort: sessionOnly ? undefined : context.agent.reasoningEffort, birth: { ...birth, ...(sessionOnly ? {
           reasoningEffort: effortForModelSelection(metadata.reasoningEffort, birth.runtime ?? 'builtin', option, context.config),
           mcpEnabledServers: metadata.mcpEnabledServers ?? [], enabledPluginIds: metadata.enabledPluginIds ?? [], enabledOfficialToolIds: metadata.enabledOfficialToolIds ?? [],
         } : {}) } }, 409);

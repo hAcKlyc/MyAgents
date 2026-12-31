@@ -285,18 +285,29 @@ pub struct PrimaryRuntimeSelection {
     model: Option<String>,
 }
 
+enum PrimarySource<'a> {
+    Desktop,
+    Channel,
+    PeerModel { agent_effort: Option<&'a str> },
+}
+
 async fn change_primary<R: Runtime>(
     app: &AppHandle<R>,
     agent: AgentConfigRust,
     selection: Option<Value>,
-    channel_birth: bool,
-    update_runtime: bool,
+    source: PrimarySource<'_>,
     first_private: Option<PrimaryImBinding>,
 ) -> Result<PrimarySessionChange, String> {
     let manager = app.state::<ManagedSidecarManager>();
     let mode = effective_mode(&agent.id, agent.enabled);
     let team = mode == AgentWorkspaceMode::TeamAi;
-    if !agent.primary_matches(mode) || (team && (channel_birth || first_private.is_some() || update_runtime)) {
+    let channel_birth = !matches!(source, PrimarySource::Desktop);
+    let update_runtime = match source {
+        PrimarySource::Desktop => selection.is_some() && !team,
+        PrimarySource::Channel => false,
+        PrimarySource::PeerModel { .. } => true,
+    };
+    if !agent.primary_matches(mode) || (team && (channel_birth || first_private.is_some())) {
         return Err("stale_primary".into());
     }
     let previous = agent.primary_session_id.as_deref();
@@ -368,7 +379,7 @@ async fn change_primary<R: Runtime>(
                     commit_first_binding(current, &bindings)?;
                 }
                 if update_runtime {
-                    set_runtime_default(current, snapshot)?;
+                    set_runtime_default(current, snapshot, &source)?;
                 }
                 Ok(())
             })
@@ -407,7 +418,11 @@ pub(super) fn discard_unadopted_session<R: Runtime>(app: &AppHandle<R>, target: 
     });
 }
 
-fn set_runtime_default(agent: &mut Value, snapshot: &Value) -> Result<(), String> {
+fn set_runtime_default(
+    agent: &mut Value,
+    snapshot: &Value,
+    source: &PrimarySource<'_>,
+) -> Result<(), String> {
     let binding: RuntimePreferenceRust = serde_json::from_value(snapshot["runtimeBinding"].clone())
         .map_err(|_| "The published Session has no valid Runtime binding")?;
     let previous =
@@ -427,6 +442,16 @@ fn set_runtime_default(agent: &mut Value, snapshot: &Value) -> Result<(), String
         }
         agent["providerId"] = snapshot["providerId"].clone();
         agent["model"] = snapshot["model"].clone();
+        // Only a private /model plan validates the Agent's own effort. A
+        // desktop selection can carry a session-specific value instead.
+        if let PrimarySource::PeerModel { agent_effort: Some(observed) } = source {
+            if snapshot["runtime"] == "dsh"
+                && snapshot["reasoningEffort"] == "default"
+                && agent["reasoningEffort"].as_str() == Some(*observed)
+            {
+                agent["reasoningEffort"] = json!("default");
+            }
+        }
     } else {
         if agent["providerId"] == "codex-sub" {
             agent["providerId"] = Value::Null;
@@ -515,7 +540,7 @@ pub(crate) async fn ensure_primary_session<R: Runtime>(
             return Ok(id.clone());
         }
     }
-    let change = change_primary(app, agent, None, false, false, None).await?;
+    let change = change_primary(app, agent, None, PrimarySource::Desktop, None).await?;
     drop(mutation);
     sync_current_live_bindings(app, agent_id, &change.session_id).await;
     Ok(change.session_id)
@@ -533,7 +558,7 @@ pub(crate) async fn rotate_desktop<R: Runtime>(
         return Err("stale_primary".into());
     }
     let refresh = selection.is_some() && !agent.team_primary;
-    let change = change_primary(app, agent, selection, false, refresh, None).await?;
+    let change = change_primary(app, agent, selection, PrimarySource::Desktop, None).await?;
     drop(mutation);
     sync_current_live_bindings(app, agent_id, &change.session_id).await;
     if refresh {
@@ -564,7 +589,7 @@ pub(super) async fn rotate_for_settings_sync<R: Runtime>(
     {
         return Err("Primary Session binding changed".into());
     }
-    let change = change_primary(app, agent, Some(selection), true, false, None).await?;
+    let change = change_primary(app, agent, Some(selection), PrimarySource::Channel, None).await?;
     drop(mutation);
     sync_current_live_bindings(app, agent_id, &change.session_id).await;
     Ok(())
@@ -582,11 +607,12 @@ pub(super) async fn rotate_from_peer<R: Runtime>(
     if !has_binding(&agent, channel_id, key) || !personal_peer_admission(&agent, true)? {
         return Ok(None);
     }
-    let (expected, birth) = model_selection;
+    let (expected, plan) = model_selection;
     if agent.primary_session_id.as_deref() != expected {
         return Err("stale_primary".into());
     }
-    let change = change_primary(app, agent, Some(birth.clone()), true, true, None).await?;
+    let source = PrimarySource::PeerModel { agent_effort: plan["agentReasoningEffort"].as_str() };
+    let change = change_primary(app, agent, Some(plan["birth"].clone()), source, None).await?;
     drop(mutation);
     sync_current_live_bindings(app, agent_id, &change.session_id).await;
     reload_runtime_default(app, agent_id).await;
@@ -1227,7 +1253,7 @@ pub(super) async fn prepare_private_peer<R: Runtime>(
         }
         return Ok(Some(id.clone()));
     }
-    let change = change_primary(app, agent, None, true, false, first_private).await?;
+    let change = change_primary(app, agent, None, PrimarySource::Channel, first_private).await?;
     if !rotate {
         sync_current_live_bindings(app, agent_id, &change.session_id).await;
     }
@@ -1884,6 +1910,23 @@ mod tests {
     }
 
     #[test]
+    fn peer_model_resets_only_the_observed_incompatible_agent_effort() {
+        let snapshot = json!({
+            "runtime":"dsh", "runtimeBinding":{"family":"integrated", "id":"dsh"},
+            "providerId":"custom", "model":"low-only", "reasoningEffort":"default",
+        });
+        let peer = PrimarySource::PeerModel { agent_effort: Some("max") };
+        let mut agent = json!({ "reasoningEffort":"max" });
+        set_runtime_default(&mut agent, &snapshot, &PrimarySource::Desktop).unwrap();
+        assert_eq!(agent["reasoningEffort"], "max");
+        set_runtime_default(&mut agent, &snapshot, &peer).unwrap();
+        assert_eq!(agent["reasoningEffort"], "default");
+        agent["reasoningEffort"] = json!("low");
+        set_runtime_default(&mut agent, &snapshot, &peer).unwrap();
+        assert_eq!(agent["reasoningEffort"], "low");
+    }
+
+    #[test]
     fn unattended_session_permission_is_not_an_agent_default() {
         let mut agent = json!({
             "permissionMode":"plan","runtimePreference":{"family":"integrated","id":"claude-agent-sdk"},
@@ -1892,12 +1935,12 @@ mod tests {
         set_runtime_default(&mut agent, &json!({
             "runtime":"builtin","runtimeBinding":{"family":"integrated","id":"claude-agent-sdk"},
             "providerId":"provider","model":"model","permissionMode":"fullAgency",
-        })).unwrap();
+        }), &PrimarySource::Desktop).unwrap();
         assert_eq!(agent["permissionMode"], "plan");
         set_runtime_default(&mut agent, &json!({
             "runtime":"codex","runtimeSource":"managed-provider","permissionMode":"no-restrictions",
             "runtimeBinding":{"family":"managed-provider","id":"managed-codex"},
-        })).unwrap();
+        }), &PrimarySource::Desktop).unwrap();
         assert_eq!(agent["permissionMode"], "plan");
         assert!(agent["runtimeConfig"]["permissionMode"].is_null());
         assert!(agent["runtimeConfig"]["additionalArgs"].is_null());
