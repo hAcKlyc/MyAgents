@@ -19,7 +19,9 @@ import {
 import {
   REASONING_EFFORT_DEFAULT,
   normalizeReasoningEffort,
+  modelEffortChoices,
   reasoningEffortChoices,
+  reasoningEffortForProviderModel,
 } from '../../shared/reasoningEffort';
 import {
   resolveSessionStartPermissionMode,
@@ -566,7 +568,7 @@ export async function handleAdminSessionStart(
     let effectiveProviderId: string | undefined;
     let effectiveModel: string | undefined;
     let effectiveProviderProtocol: 'anthropic' | 'openai' | undefined;
-    let effectiveProviderBaseUrl: string | undefined;
+    let effortProvider: Provider | undefined;
 
     if (usesManagedCodex) {
       effectiveProviderId = CODEX_SUBSCRIPTION_PROVIDER_ID;
@@ -631,6 +633,7 @@ export async function handleAdminSessionStart(
         }
       }
       // `apiProtocol` is a top-level field on Provider (fallback to nested config for defensive compat).
+      effortProvider = selectedProvider as unknown as Provider | undefined;
       const selectedProviderRecord = selectedProvider as
         | (Record<string, unknown> & { config?: { apiProtocol?: string; baseUrl?: string } })
         | undefined;
@@ -639,10 +642,6 @@ export async function handleAdminSessionStart(
           ? selectedProviderRecord.apiProtocol
           : selectedProviderRecord?.config?.apiProtocol;
       effectiveProviderProtocol = rawProtocol === 'openai' ? 'openai' : 'anthropic';
-      effectiveProviderBaseUrl =
-        typeof selectedProviderRecord?.config?.baseUrl === 'string'
-          ? selectedProviderRecord.config.baseUrl
-          : undefined;
       const selectedPrimaryModel =
         typeof selectedProvider?.primaryModel === 'string' && selectedProvider.primaryModel.trim()
           ? selectedProvider.primaryModel.trim()
@@ -711,13 +710,9 @@ export async function handleAdminSessionStart(
         effectiveReasoningEffort = REASONING_EFFORT_DEFAULT;
       } else {
         const normalized = normalizeReasoningEffort(requestedEffort);
-        const choices = reasoningEffortChoices(
-          requestedRuntime,
-          effectiveProviderProtocol,
-          effectiveProviderId,
-          effectiveModel,
-          effectiveProviderBaseUrl,
-        );
+        const choices = requestedRuntime === 'dsh'
+          ? modelEffortChoices(requestedRuntime, effortProvider, effectiveModel)
+          : reasoningEffortChoices(requestedRuntime, effectiveProviderProtocol, effectiveProviderId, effectiveModel);
         const openEndedRuntime = requestedRuntime === 'codex' || requestedRuntime === 'antigravity';
         const validChoice =
           normalized !== undefined
@@ -733,6 +728,8 @@ export async function handleAdminSessionStart(
         }
         effectiveReasoningEffort = normalized;
       }
+    } else if (requestedRuntime === 'dsh' && effortProvider && effectiveModel && effectiveReasoningEffort) {
+      effectiveReasoningEffort = reasoningEffortForProviderModel(effectiveReasoningEffort, 'dsh', effortProvider, effectiveModel);
     }
 
     // 5. Enforce cross-runtime 4-tier permission ceiling (aware of managed-provider identity)

@@ -3,6 +3,7 @@
   "desktopQuery": null,
   "sdkUuid": null,
   "sdkInputUuid": null,
+  "sdkRetryInputUuids": null,
   "runtimeTurnAnchor": null,
   "runtimeOperationAnchor": null,
   "completionState": null,

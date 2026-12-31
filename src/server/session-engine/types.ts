@@ -405,6 +405,7 @@ export type ConversationOperationErrorCode =
   | 'codex_update_required'
   | 'session_busy'
   | 'rewind_unavailable'
+  | 'rewind_file_conflict'
   | 'anchor_unavailable'
   | 'native_fork_failed'
   | 'native_mutation_failed'

@@ -23,7 +23,7 @@ import {
 import { resolveDefaultMcpSelection } from '@/../shared/mcpSelection';
 import { PERMISSION_MODES, type Project } from '@/config/types';
 import type { AgentConfig } from '../../../shared/types/agent';
-import { reasoningEffortAfterModelChange, reasoningEffortChoices } from '@/../shared/reasoningEffort';
+import { reasoningEffortAfterModelChange, modelEffortChoices } from '@/../shared/reasoningEffort';
 import { resolveAntigravityModelSelection } from '@/../shared/antigravityModelCatalog';
 import { runtimeOption, runtimeChoicePatch, RUNTIME_PRESENTATION, type RuntimeOption } from '../runtimePresentation';
 import { permissionText, workspaceFieldLabelClass, WorkspacePermissionField, WorkspaceProviderModelField, WorkspaceRuntimeField } from './WorkspaceExecutionFields';
@@ -269,13 +269,7 @@ export default function WorkspaceBasicsSection({ project, agent }: WorkspaceBasi
     : t('agentSettings.basics.defaultValue');
   const effectiveReasoningEffortChoices = usesNativeModelSettings
     ? effortModel?.supportedReasoningEfforts?.map(option => option.reasoningEffort) ?? []
-    : reasoningEffortChoices(
-      currentRuntime,
-      selectedProvider?.apiProtocol,
-      selectedProvider?.id,
-      effectiveModel ?? undefined,
-      selectedProvider?.config.baseUrl,
-    );
+    : modelEffortChoices(currentRuntime, selectedProvider, effectiveModel);
   const visibleReasoningEffortChoices = currentRuntime === 'dsh'
     ? (effectiveReasoningEffortChoices ?? [])
     : effectiveReasoningEffortChoices;

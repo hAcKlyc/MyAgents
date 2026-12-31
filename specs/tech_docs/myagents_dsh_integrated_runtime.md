@@ -81,6 +81,10 @@ DSH 使用应用内置的单一 Node.js，不回退系统 Node。Node 版本由 
 
 `profile-compiler.ts` 将 Host 的 Provider / 模型能力编译为声明式 model profile：通用接口按 Anthropic Messages、OpenAI Responses 与 Chat Completions 分流，官方 DeepSeek 走原生 adapter。模型能力、推理档位与子 Agent 可选集直接取自当前 Provider 目录，不另建静态白名单；不可表达的可选参数采用合法默认，不使基础模型失效。
 
+自定义 OpenAI Chat Completions 服务可显式选择推理强度。已保存的模型目录声明 `supportedReasoningEfforts` 时，只提供 DSH 和模型共同支持的档位。未声明时可选 `low`、`medium`、`high`、`xhigh` 和 `max`，实际支持情况取决于上游。普通 `/models` 发现流程不会自动探测这些档位。选择「跟随服务商」后，下一轮省略 `reasoning_effort`。该能力不扩展到 Responses、Anthropic 或内置供应商。
+
+DSH 按路由共享推理配置。切换档位只改变主模型的 profile revision，保留路由 ID 和 `system` 角色，以便在同一模型上回放历史推理内容。同模型子 Agent 复用主模型 profile，其他自定义 Chat Completions 子模型按网关使用独立的默认路由。
+
 `ModelEntity.conversationUpdates` 是逐模型、逐传输协议的显式动态能力声明，compiler 仅透传本次已解析协议的声明（不跨品牌、相邻模型或协议补缺）。当允许历史内更新 system prompt 时，Anthropic 可声明工具增删、Chat Completions 仅可声明增工具、Responses 区分 `additional-tools` 与 `tool-search`；缺失保持原行为，非法组合在模型校验期拒绝，变更计入 profile revision。官方 DeepSeek flash 仍走既有原生精确路径。
 
 Provider 凭据由 Host 既有配置或认证模块保管，每个模型请求通过 `host/credential/resolve` 动态获取当前凭据与有界 `providerNetwork`。密钥不进入 profile、Session、`argv` 或常规日志；已回收实例的凭据通道仅服务在途请求，待进程退出后释放。
@@ -158,6 +162,8 @@ DSH 在 `SessionEngine` 与运行时身份上统一使用 `integrated`。Task �
 | Rewind | 原生 `commit` 发布新代次与受治理文件恢复 → 产品历史对齐同一截断点 |
 | Retry | 同一 mutation 作用域内先完成精确 Rewind，再按普通桌面输入重发 |
 | Delete | Rust 生命周期门禁 → 原生 `tombstone` → 隐藏产品记录 → 原生 `purge` → 删除产品记录 |
+
+如果原生 Rewind 在准备阶段发现文件已有其他改动并返回 `rolled_back`，只清除匹配该请求的产品意图，保留文件和对话，不提交截断或重发。冷启动对账完成后，复用原请求 ID 读取恢复好的绑定。即使首次绑定已就绪，也要以恢复后的历史长度为准，避免休眠判断漏掉新任务。未确认终态的传输错误仍保留意图。
 
 关键差异与边界：
 

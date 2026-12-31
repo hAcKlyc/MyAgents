@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 
 import type { Provider } from "../../../shared/config-types";
 import { resolveProviderForModel } from "../../../shared/provider-model-routing";
+import { dshChatCompletionEfforts, type DshReasoningEffort } from "../../../shared/reasoningEffort";
 import { SDK_DEFAULT_CONTEXT_WINDOW } from "../../../shared/contextUsage";
 import dshLock from "../../../shared/integrated-runtimes/effective-dsh-lock";
 import {
@@ -11,7 +12,6 @@ import {
 } from "../../../shared/integrated-runtimes/provider-constraints";
 
 export type DshInputModality = "text" | "image";
-export type DshReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
 export type DshModelExecutionProfile = MethodParams<'session/create'>['provider'];
 export type DshProviderCompatibilityProfile = NonNullable<DshModelExecutionProfile['compatibility']>;
@@ -174,14 +174,33 @@ export function isOfficialDeepSeekDshRoute(
 function applyReasoningSelection(
   profile: Omit<DshModelExecutionProfile, "revision">,
   selection: DshReasoningEffortSelection,
-  nativeDeepSeek: boolean,
+  provider: DshProfileCompilerProvider,
 ): Omit<DshModelExecutionProfile, "revision"> {
   if (selection === "default") return profile;
   if (selection === "off") {
     const { effort: _effort, reasoningEffortMap: _map, ...withoutEffort } = profile;
     return { ...withoutEffort, reasoning: false };
   }
-  if (!nativeDeepSeek || (selection !== "high" && selection !== "max")) {
+  if (profile.api === "openai-completions" && profile.compatibility
+      && dshChatCompletionEfforts(provider, profile.modelId)?.includes(selection)) {
+    return {
+      ...profile,
+      reasoning: true,
+      effort: selection,
+      reasoningEffortMap: { [selection]: selection },
+      compatibility: {
+        ...profile.compatibility,
+        wireCompat: {
+          ...profile.compatibility.wireCompat,
+          // Enabling reasoning alone would otherwise change system messages to developer.
+          supportsDeveloperRole: false,
+          supportsReasoningEffort: true,
+          thinkingFormat: "openai",
+        },
+      },
+    };
+  }
+  if (!isOfficialDeepSeekDshRoute(provider) || (selection !== "high" && selection !== "max")) {
     // An optional preference may survive a model switch. The selected model
     // still runs with its declared default when it cannot apply that preference.
     return profile;
@@ -240,6 +259,7 @@ export function compileDshModelExecutionProfile(args: {
   provider: DshProfileCompilerProvider;
   modelId: string;
   reasoningEffort?: DshReasoningEffortSelection | null;
+  usage?: "primary" | "collaboration";
 }): DshModelExecutionProfile {
   const provider = resolveProviderForModel(args.provider, args.modelId);
   const providerId = boundedIdentity(provider.id, "Provider id");
@@ -288,6 +308,10 @@ export function compileDshModelExecutionProfile(args: {
   }
   const capabilities = modelCapabilities(provider, modelId);
   const nativeDeepSeek = isOfficialDeepSeekDshRoute(provider);
+  // DSH shares reasoning settings per route and uses route identity for history replay.
+  // Keep the primary stable across effort changes and group other gateway models separately.
+  const routePrefix = args.usage === "collaboration" && provider.isBuiltin === false
+    && constraint.apiFamily === "openai-completions" ? "ma-child" : "myagents";
   const base: Omit<DshModelExecutionProfile, "revision"> = nativeDeepSeek
     ? {
         providerRouteId: "deepseek-official",
@@ -307,7 +331,7 @@ export function compileDshModelExecutionProfile(args: {
       }
     : {
         providerRouteId: boundedIdentity(
-          `myagents-${providerId}-${constraint.apiFamily}`,
+          `${routePrefix}-${providerId}-${constraint.apiFamily}`,
           "Provider route id",
         ),
         api: constraint.apiFamily,
@@ -323,7 +347,7 @@ export function compileDshModelExecutionProfile(args: {
   const selected = applyReasoningSelection(
     base,
     args.reasoningEffort ?? "default",
-    nativeDeepSeek,
+    provider,
   );
   return deepFreeze({ revision: profileRevision(selected), ...selected });
 }

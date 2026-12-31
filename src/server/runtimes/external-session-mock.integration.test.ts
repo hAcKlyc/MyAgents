@@ -5032,6 +5032,55 @@ describe('external SessionEngine with fake runtime', () => {
   });
 
 
+  it.each([false, true])('does not send with stale DSH effort when a reset fails (queued=%s)', async queued => {
+    const harness = await createHarness([
+      { kind: 'success', text: 'first answer', completeDelayMs: queued ? 250 : 0 },
+    ], { runtimeType: 'dsh' });
+    const request = (text: string, reasoningEffort: string) => ({
+      ...desktopRequest('dsh-effort-reject', join(harness.home, 'workspace'), text),
+      permissionMode: 'approval-required', model: 'deepseek-flash', reasoningEffort,
+    });
+    const first = await harness.engine.sendDesktopMessage(request('first', 'max'));
+    await expect(first.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    if (!queued) await harness.engine.waitIdle(2_000, 10);
+    expect(harness.runtime.effectiveEffort).toBe('max');
+    vi.spyOn(harness.runtime, 'getConfigCapabilities').mockReturnValue({
+      model: 'live_session_rpc', permissionMode: 'next_turn_state', reasoningEffort: 'live_session_rpc',
+    });
+    const apply = vi.spyOn(harness.runtime, 'setReasoningEffort').mockRejectedValueOnce(new Error('reset refused'));
+    const next = await harness.engine.sendDesktopMessage(request('keep draft', 'default'));
+    if (queued) {
+      await expect.poll(() => broadcastEvents.filter(event => event.event === 'queue:cancelled'))
+        .toContainEqual(expect.objectContaining({
+          data: expect.objectContaining({ failedUserMessage: expect.objectContaining({ content: 'keep draft' }) }),
+        }));
+    } else {
+      await expect(next.dispatchAcceptance).resolves.toMatchObject({ accepted: false, error: expect.stringContaining('reset refused') });
+    }
+    expect(apply).toHaveBeenCalled();
+    expect(harness.runtime.sentMessages).toEqual(['first']);
+  });
+
+  it('reapplies a rejected DSH default when the next input has no effort override', async () => {
+    const harness = await createHarness([{ kind: 'success', text: 'first' }, { kind: 'success', text: 'next' }], { runtimeType: 'dsh' });
+    const request = desktopRequest('dsh-effort-recover', join(harness.home, 'workspace'), 'first');
+    request.model = 'deepseek-flash';
+    request.permissionMode = 'approval-required';
+    const first = await harness.engine.sendDesktopMessage({ ...request, reasoningEffort: 'max' });
+    await first.dispatchAcceptance;
+    await harness.engine.waitIdle(2_000, 10);
+    vi.spyOn(harness.runtime, 'getConfigCapabilities').mockReturnValue({
+      model: 'live_session_rpc', permissionMode: 'next_turn_state', reasoningEffort: 'live_session_rpc',
+    });
+    vi.spyOn(harness.runtime, 'setReasoningEffort').mockRejectedValueOnce(new Error('reset refused'));
+    await expect(harness.externalSession.updateExternalRuntimeConfig({ reasoningEffort: 'default' }))
+      .resolves.toMatchObject({ success: false, error: expect.stringContaining('reset refused') });
+    expect(harness.runtime.effectiveEffort).toBe('max');
+    const next = await harness.engine.sendDesktopMessage({ ...request, text: 'next', reasoningEffort: undefined });
+    await expect(next.dispatchAcceptance).resolves.toEqual({ accepted: true });
+    expect(harness.runtime.effectiveEffort).toBe('');
+  });
+
   it('does not advance activity when active-runtime config rejects before transport', async () => {
     const harness = await createHarness([], { rejectConfig: true });
     const sessionId = 'session-config-reject-activity';
@@ -10446,7 +10495,7 @@ describe('external SessionEngine with fake runtime', () => {
     expect(rows[0].runtimeOperationAnchor?.clientOperationId).not.toBe(rows[1].runtimeOperationAnchor?.clientOperationId);
   });
 
-  it.each(['missing', 'inherited', 'admitted', 'unadmitted', 'invalid-boundary', 'legacy-entry'] as const)(
+  it.each(['missing', 'inherited', 'admitted', 'unadmitted', 'invalid-boundary', 'file-conflict', 'legacy-entry'] as const)(
     'retries DSH history through the authoritative mutation path: %s', async mode => {
       const harness = await createHarness([], { runtimeType: 'dsh' });
       const sessionId = `dsh-retry-${mode}`;
@@ -10468,18 +10517,27 @@ describe('external SessionEngine with fake runtime', () => {
       const commit = vi.spyOn(harness.sessionStore, 'commitDshRewindProduct').mockResolvedValue({ success: true } as Awaited<ReturnType<typeof harness.sessionStore.commitDshRewindProduct>>);
       const unadmitted = vi.spyOn(persistence, 'retryUnadmittedDshTranscript').mockResolvedValue({ success: true, content: target.content });
       const getTurn = vi.fn(async () => ({ admission: mode === 'admitted' ? { clientOperationId: 'original-operation' } : null }));
-      const prepareRewind = vi.fn(async () => ({ token: 'rewind-token', state: 'committed' }));
+      const prepareRewind = vi.fn(async () => ({ token: 'rewind-token', state: mode === 'file-conflict' ? 'rolled_back' : 'committed' }));
+      const commitRewind = vi.fn();
+      const clear = vi.spyOn(harness.sessionStore, 'clearPendingDshMutation').mockResolvedValue({ success: true } as Awaited<ReturnType<typeof harness.sessionStore.clearPendingDshMutation>>);
       const runtime = await import('../integrated-runtimes/dsh/runtime');
       vi.spyOn(runtime, 'getDshConversationMutationContext').mockReturnValue({ runtimeSessionId: `runtime-${sessionId}`, controller: {
         getTurn,
         readHistory: async () => ({ events: [], mutationBoundaries: [], genesisBoundary: { stableBoundaryId: 'genesis', transcriptPostcondition: 'before' }, transcriptPostcondition: 'after' }),
         prepareRewind,
+        commitRewind,
       } } as unknown as ReturnType<typeof runtime.getDshConversationMutationContext>);
       const replay = vi.fn(async (result: Awaited<ReturnType<typeof harness.externalSession.rewindExternalConversation>>) => ({ ...result, retryQueued: true }));
       const result = mode === 'legacy-entry'
         ? await harness.externalSession.retryLastExternalUserMessage(target.id)
         : await harness.externalSession.retryDshConversation(target.id, replay);
-      if (mode === 'invalid-boundary') {
+      if (mode === 'file-conflict') {
+        expect(result).toMatchObject({ success: false, status: 409, errorCode: 'rewind_file_conflict' });
+        expect(clear).toHaveBeenCalledExactlyOnceWith({ sessionId, clientMutationId: begin.mock.calls[0][0].clientMutationId });
+        expect(commitRewind).not.toHaveBeenCalled();
+        expect(commit).not.toHaveBeenCalled();
+        expect(replay).not.toHaveBeenCalled();
+      } else if (mode === 'invalid-boundary') {
         expect(result.success).toBe(false);
         expect(prepareRewind).not.toHaveBeenCalled();
         expect(commit).not.toHaveBeenCalled();

@@ -1,0 +1,126 @@
+# Automatically submit new Windows NSIS releases (`MyAgents_*_x64-setup.exe`) to microsoft/winget-pkgs.
+#
+# One-time setup to activate automatic publishing:
+#   1. Create a Classic Personal Access Token with scopes `public_repo` + `workflow`
+#      (fine-grained PATs are not supported for cross-repo PRs to microsoft/winget-pkgs).
+#   2. Add it to repository Secrets as `WINGET_TOKEN`.
+#   3. Keep the `hAcKlyc/winget-pkgs` fork intact.
+#
+# When `WINGET_TOKEN` is unset or the Windows installer is uploaded after the Release is published,
+# automatic `release` runs skip cleanly without failing CI; once uploaded, trigger manually via:
+#   gh workflow run winget-release.yml -f tag=v0.6.6
+
+name: Publish to WinGet
+
+on:
+  release:
+    types: [released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish to WinGet (e.g. v0.6.6; leave blank for latest)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-release-${{ inputs.tag || github.event.release.tag_name || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-winget:
+    name: Submit hAcKlyc.MyAgents to winget-pkgs
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
+
+    steps:
+      - name: Resolve release tag, token & Windows NSIS installer asset
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ -n "$EVENT_TAG" ]; then
+            TAG="$EVENT_TAG"
+          else
+            TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          fi
+
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          if [ "$HAS_WINGET_TOKEN" != "true" ]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Secret WINGET_TOKEN is not configured. Add a Classic PAT (public_repo + workflow) as WINGET_TOKEN."
+              exit 1
+            fi
+            {
+              echo "## WinGet Publish Skipped (${TAG})"
+              echo ""
+              echo "Repository secret \`WINGET_TOKEN\` is not configured yet. Add a Classic PAT (\`public_repo\` + \`workflow\`) in Settings → Secrets and variables → Actions, then run:"
+              echo '```bash'
+              echo "gh workflow run winget-release.yml -f tag=${TAG}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          MATCHED_ASSET="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" \
+            --jq '[.assets[].name | select(test("^MyAgents_.*_x64-setup\\.exe$"))] | .[0] // ""')"
+
+          if [ -n "$MATCHED_ASSET" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "asset_name=${MATCHED_ASSET}" >> "$GITHUB_OUTPUT"
+            echo "Found Windows installer asset for ${TAG}: ${MATCHED_ASSET}"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::No MyAgents_*_x64-setup.exe asset found on release ${TAG}. Upload Windows installer first."
+              exit 1
+            fi
+            {
+              echo "## WinGet Publish Deferred (${TAG})"
+              echo ""
+              echo "Release \`${TAG}\` does not contain a \`MyAgents_*_x64-setup.exe\` asset yet."
+              echo ""
+              echo "After uploading the Windows installer, trigger WinGet publishing with:"
+              echo '```bash'
+              echo "gh workflow run winget-release.yml -f tag=${TAG}"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Publish to WinGet via winget-releaser
+        id: winget
+        if: steps.resolve.outputs.ready == 'true'
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: hAcKlyc.MyAgents
+          version: ${{ steps.resolve.outputs.version }}
+          release-tag: ${{ steps.resolve.outputs.tag }}
+          installers-regex: '^MyAgents_.*_x64-setup\.exe$'
+          fork-user: hAcKlyc
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Write WinGet PR summary
+        if: steps.resolve.outputs.ready == 'true'
+        run: |
+          {
+            echo "## WinGet Manifest Submitted"
+            echo ""
+            echo "- **Package**: \`hAcKlyc.MyAgents\`"
+            echo "- **Version**: \`${{ steps.resolve.outputs.version }}\` (tag \`${{ steps.resolve.outputs.tag }}\`)"
+            echo "- **Asset**: \`${{ steps.resolve.outputs.asset_name }}\`"
+            echo "- **PR URL**: ${{ steps.winget.outputs.pr-url }}"
+          } >> "$GITHUB_STEP_SUMMARY"

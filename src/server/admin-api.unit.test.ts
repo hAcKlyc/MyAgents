@@ -2492,6 +2492,43 @@ describe('admin-api task runtime model identity', () => {
 });
 
 describe('admin-api agent set configuration intent', () => {
+  function putGateway(upstreamFormat: 'chat_completions' | 'responses', runtime: 'dsh' | 'builtin') {
+    mkdirSync(join(scratch, '.myagents', 'providers'), { recursive: true });
+    writeJson(join(scratch, '.myagents', 'providers', 'custom-gw.json'), {
+      id: 'custom-gw', name: 'Gateway', type: 'api', isBuiltin: false, apiProtocol: 'openai', upstreamFormat,
+      primaryModel: 'main', config: { baseUrl: 'https://gateway.example.test/v1' },
+      models: [{ model: 'main', modelName: 'Main', modelSeries: 'custom' },
+        { model: 'limited', modelName: 'Limited', modelSeries: 'custom', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
+    });
+    writeJson(join(scratch, '.myagents', 'config.json'), {
+      providerApiKeys: { 'custom-gw': 'fixture-only' },
+      agents: [{ id: 'gw-agent', name: 'Gateway Agent', runtime, enabled: false, providerId: 'custom-gw',
+        permissionMode: runtime === 'dsh' ? 'approval-required' : 'auto', reasoningEffort: 'high' }],
+    });
+  }
+
+  it('validates DSH agent effort against the primary model only when no model is pinned', async () => {
+    putGateway('chat_completions', 'dsh');
+    const { handleAgentSet } = await import('./admin-api');
+    const set = (model?: string) => handleAgentSet({ id: 'gw-agent', patch: { model, reasoningEffort: 'max' } });
+    expect(await set()).toMatchObject({ success: true });
+    expect(await set('limited')).toMatchObject({ success: false, error: expect.stringContaining('default, low') });
+    expect(await set('missing')).toMatchObject({ success: false });
+    expect(readConfig()).toMatchObject({ agents: [{ reasoningEffort: 'max' }] });
+    expect(await handleAgentSet({ id: 'gw-agent', patch: { model: 'limited' } })).toMatchObject({ success: true });
+    expect(readConfig()).toMatchObject({ agents: [{ model: 'limited', reasoningEffort: 'default' }] });
+  });
+
+  it.each([['builtin', 'high'], ['dsh', 'default']] as const)(
+    'resolves the %s Agent effort independently from the IM session when selecting Responses', async (runtime, expected) => {
+      putGateway('responses', runtime);
+      const { commitAgentModelSelection } = await import('./admin-api');
+      expect(await commitAgentModelSelection('gw-agent', { kind: 'product-provider', providerId: 'custom-gw', model: 'main' }))
+        .toMatchObject({ success: true });
+      expect(readConfig()).toMatchObject({ agents: [{ runtime, reasoningEffort: expected, model: 'main' }] });
+    },
+  );
+
   it('commits an IM model default without projecting Runtime changes before the caller releases its peer fence', async () => {
     writeJson(join(scratch, '.myagents', 'config.json'), {
       providerVerifyStatus: { 'anthropic-sub': { status: 'valid' } },

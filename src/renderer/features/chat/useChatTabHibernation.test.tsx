@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({ generation: vi.fn(), invoke: vi.fn() }));
 vi.mock('@/api/tauriClient', () => ({ isTauri: () => true, getSessionGeneration: mocks.generation }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 
-const HOUR = 3_600_000;
+const IDLE_MS = 30 * 60_000;
 const TICK = 30_000;
 const advance = (time: number) => act(() => vi.advanceTimersByTimeAsync(time));
 function chat(id: string, overrides: Partial<ChatTab> = {}): ChatTab {
@@ -36,10 +36,10 @@ beforeEach(() => {
 });
 afterEach(() => vi.useRealTimers());
 
-it('parks one published idle background tab per tick, after a continuous hour', async () => {
+it('parks one published background tab per tick after 30 continuous idle minutes', async () => {
   setup([chat('active'), chat('pending', { sessionId: 'pending-test' }),
     chat('running', { isGenerating: true }), chat('a'), chat('b')]);
-  await advance(HOUR - TICK);
+  await advance(IDLE_MS - TICK);
   expect(mocks.invoke).not.toHaveBeenCalled();
   await advance(TICK);
   expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith('cmd_hibernate_tab_sidecar', {
@@ -53,16 +53,16 @@ it('parks one published idle background tab per tick, after a continuous hour', 
 
 it('starts a new idle interval after work and after a native busy response', async () => {
   const t = setup([chat('a')]);
-  await advance(HOUR - TICK);
+  await advance(IDLE_MS - TICK);
   t.render('active', [chat('a', { idleForParking: false })]);
   await advance(TICK);
   t.render('active', [chat('a')]);
   mocks.invoke.mockResolvedValueOnce('busy');
-  await advance(HOUR - TICK);
+  await advance(IDLE_MS - TICK);
   expect(mocks.invoke).not.toHaveBeenCalled();
   await advance(TICK);
   expect(t.getTabs()[0].parking).toBeUndefined();
-  await advance(HOUR - TICK);
+  await advance(IDLE_MS - TICK);
   expect(mocks.invoke).toHaveBeenCalledTimes(1);
   await advance(TICK);
   expect(t.getTabs()[0].parking?.phase).toBe('parked');
@@ -71,7 +71,7 @@ it('starts a new idle interval after work and after a native busy response', asy
 it('credits idle time already elapsed since native work settled in the background', async () => {
   const t = setup([chat('a')]);
   mocks.invoke.mockResolvedValueOnce({ idleSince: Date.now() + 2 * TICK });
-  await advance(HOUR);
+  await advance(IDLE_MS);
   await advance(TICK);
   expect(mocks.invoke).toHaveBeenCalledTimes(1);
   await advance(TICK);
@@ -82,7 +82,7 @@ it('drops a candidate when focus changes while Rust resolves its generation', as
   const generation = Promise.withResolvers<number>();
   mocks.generation.mockReturnValueOnce(generation.promise);
   const t = setup([chat('a')]);
-  await advance(HOUR);
+  await advance(IDLE_MS);
   t.focusRevision.current++;
   t.render('a');
   await act(async () => { generation.resolve(9); });

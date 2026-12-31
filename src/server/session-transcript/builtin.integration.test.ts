@@ -13,7 +13,7 @@ import type { TranscriptOperation } from '../../shared/sessionTranscript';
 import type { TurnTerminalOutcome } from '../session-core/turn-queue';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
-const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
+const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error' | 'rate-limit-once', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
 vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => state.home }));
 vi.mock('../utils/fs-utils', async original => {
   const actual = await original<typeof import('../utils/fs-utils')>();
@@ -53,6 +53,8 @@ let store: typeof import('../SessionStore');
 let releaseWrite: (() => void) | undefined;
 let notificationReceipts = false;
 const applyFlagSettings = vi.fn();
+
+const rateLimitText = '[Error]: Concurrency limit exceeded for account, please retry later';
 
 function fakeQuery(args: { prompt: AsyncIterable<unknown>; options: { sessionId?: string; resume?: string; resumeSessionAt?: string } }) {
   const prompt = args.prompt[Symbol.asyncIterator]();
@@ -183,6 +185,11 @@ function fakeQuery(args: { prompt: AsyncIterable<unknown>; options: { sessionId?
             modelUsage: {},
           },
         );
+      }
+      if (state.resultMode === 'rate-limit-once') {
+        state.resultMode = 'success';
+        pending.splice(1, pending.length - 2, assistant([{ type: 'text', text: rateLimitText }], 'rate-limit'));
+        Object.assign(pending.at(-1) as object, { result: rateLimitText });
       }
       if (state.resultMode === 'error') {
         Object.assign(pending[pending.length - 1] as object, {
@@ -1763,6 +1770,236 @@ it.each([false, true])('honors a rejected explicit fork point without retrying t
     await vi.waitFor(() => expect(terminal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'error' })));
     expect(followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 'error' }));
   }
+});
+
+async function rewoundConversation() {
+  const workspace = join(state.home, 'workspace');
+  await mkdir(workspace);
+  const { id } = await store.createSession(workspace, { runtime: 'builtin' });
+  const { cursor } = await store.loadSessionTranscript(id);
+  await store.appendSessionMessages(id, cursor, [
+    { id: '0', role: 'user', content: 'base', timestamp: 't', sdkUuid: 'u0' },
+    { id: '1', role: 'assistant', content: 'original', timestamp: 't', sdkUuid: 'A' },
+    { id: '2', role: 'user', content: 'discard', timestamp: 't', sdkUuid: 'u2' },
+  ]);
+  const native: { type: string; uuid: string; message: { content: unknown } }[] = [
+    { type: 'user', uuid: 'u0', message: { content: 'base' } },
+    { type: 'assistant', uuid: 'A', message: { content: 'original' } },
+  ];
+  state.sdkRead.mockResolvedValue(native);
+  const open = () => agent.initializeAgent(workspace, null, id, { preWarmDisabled: true });
+  await open();
+  const engine = (await import('../session-engine/builtin-adapter')).createBuiltinSessionEngine();
+  const send = (text: string) => engine.sendDesktopMessage({
+    text, images: [], sessionId: id, workspacePath: workspace, scenario: { type: 'desktop' },
+  });
+  expect(await engine.rewindToUserMessage('2')).toMatchObject({ success: true });
+  return { id, engine, open, send, native };
+}
+
+it('retires the rewound query when stopped during the provider retry delay', async () => {
+  const { id, send, native } = await rewoundConversation();
+  state.resultMode = 'rate-limit-once';
+  await send('try once');
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:api-retry')).toBe(true));
+  const input = (state.sdkInputs[0] as { uuid: string }).uuid;
+  native.push(
+    { type: 'user', uuid: input, message: { content: 'try once' } },
+    { type: 'assistant', uuid: 'rate-limit', message: { content: rateLimitText } },
+  );
+  expect(await agent.interruptCurrentResponse()).toBe(true);
+  await send('continue');
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  await vi.waitFor(() => expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined());
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe(input);
+  expect(agent.getMessages().filter(m => m.role === 'user').map(m => m.content)).toEqual(['base', 'try once', 'continue']);
+});
+
+async function stoppedReplacement(hiddenRetry = false) {
+  const { id, engine, open, send, native } = await rewoundConversation();
+  const stop = () => state.beforeResult.mockImplementationOnce(result => {
+    Object.assign(result, { is_error: true, subtype: 'error_during_execution', terminal_reason: 'aborted_streaming' });
+  });
+  if (hiddenRetry) {
+    const policy = await import('../session-core/turn-result-policy');
+    const decide = policy.decideTransientProviderTextRetry;
+    vi.spyOn(policy, 'decideTransientProviderTextRetry').mockImplementation(input =>
+      decide({ ...input, retryDelaysMs: [1] }));
+    state.resultMode = 'rate-limit-once';
+    state.beforeResult.mockImplementationOnce(() => {});
+  }
+  stop();
+  await send('use tool');
+  await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('stopped'));
+  const [, , first, assistant] = agent.getMessages();
+  expect(assistant.sdkUuid).toBe(hiddenRetry ? 'tail-frame-2' : 'tail-frame-1');
+  native.push(
+    { type: 'user', uuid: first.sdkInputUuid!, message: { content: 'use tool' } },
+    ...(hiddenRetry ? [
+      { type: 'assistant', uuid: 'rate-limit', message: { content: rateLimitText } },
+      { type: 'user', uuid: (state.sdkInputs[1] as { uuid: string }).uuid, message: { content: 'use tool' } },
+    ] : []),
+    { type: 'assistant', uuid: assistant.sdkUuid!, message: { content: [{ type: 'tool_use', id: 'read' }] } },
+    { type: 'user', uuid: 'read-result', message: { content: [{ type: 'tool_result', tool_use_id: 'read' }] } },
+  );
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('A');
+  return { id, engine, open, send, stop, native, assistant };
+}
+
+it.each([false, true])('continues a stopped replacement after a hidden retry (cold=%s)', async cold => {
+  const { id, send, open } = await stoppedReplacement(true);
+  if (cold) {
+    await agent.resetSession();
+    await open();
+  }
+  await send('continue');
+  await vi.waitFor(() => expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined());
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('read-result');
+  expect(agent.getMessages().filter(m => m.role === 'user').map(m => m.content)).toEqual(['base', 'use tool', 'continue']);
+});
+
+it.each(['rewind', 'retry'])('keeps the stopped replacement branch across another stop and %s', async operation => {
+  const { id, engine, open, send, stop, native, assistant } = await stoppedReplacement();
+  if (operation === 'rewind') {
+    await agent.resetSession();
+    await open();
+  }
+  // The second stop happens before any assistant event reaches the adapter.
+  state.query.mockImplementationOnce(args => {
+    const query = fakeQuery(args);
+    const next = query.next.bind(query);
+    query.next = async () => {
+      let event = await next();
+      while (!event.done && (event.value as { type: string }).type !== 'result') event = await next();
+      return event;
+    };
+    return query;
+  });
+  stop();
+  await send('next');
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('stopped'));
+  expect(state.query.mock.calls.at(-1)?.[0].options).toMatchObject({ resume: id, resumeSessionAt: 'read-result' });
+  const second = agent.getMessages().at(-1)!;
+  expect(second.role).toBe('user');
+  native.push({ type: 'user', uuid: second.sdkInputUuid!, message: { content: 'next' } });
+  if (operation === 'rewind') {
+    expect(await engine.rewindToUserMessage(second.id)).toMatchObject({ success: true });
+    expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('read-result');
+    expect(agent.getMessages().at(-1)?.sdkUuid).toBe(assistant.sdkUuid);
+    await send('edit');
+  } else {
+    expect(await engine.retryUserMessage(second.id)).toMatchObject({ success: true, retryQueued: true });
+  }
+  expect(boundaryProbe.mock.calls.at(-1)?.[0].options).toMatchObject({ resumeSessionAt: 'read-result', persistSession: false });
+  await vi.waitFor(() => expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined());
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('read-result');
+  expect(state.sdkInputs).toHaveLength(3);
+  expect(agent.getMessages().filter(m => m.role === 'user').map(m => m.content))
+    .toEqual(['base', 'use tool', operation === 'rewind' ? 'edit' : 'next']);
+});
+
+it.each([false, true])('retains the verified stop when the next provider call fails (cold=%s)', async cold => {
+  const { id, send, open } = await stoppedReplacement();
+  state.resultMode = 'error';
+  await send('fails');
+  await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('error'));
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('read-result');
+  if (cold) {
+    await agent.resetSession();
+    await open();
+  }
+  state.resultMode = 'success';
+  await send('continue');
+  await vi.waitFor(() => expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined());
+  expect(state.query.mock.calls.map(([args]) => args.options.resumeSessionAt)).toEqual(['A', 'read-result', 'read-result']);
+  expect(state.sdkInputs).toHaveLength(3);
+});
+
+it('keeps a stopped tool result inferred on cold load eligible for zero-turn recovery', async () => {
+  const { id, send, open } = await stoppedReplacement();
+  await agent.resetSession();
+  await store.updateSessionMetadata(id, { sdkResumeSessionAt: undefined });
+  await open();
+  state.rejectedResumeAt = 'read-result';
+  await send('continue once');
+  await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('complete'));
+  expect(state.query.mock.calls.map(([args]) => args.options.resumeSessionAt)).toEqual(['A', 'read-result', undefined]);
+  expect(state.sdkInputs).toHaveLength(2);
+  expect(agent.getMessages().filter(m => m.content === 'continue once')).toHaveLength(1);
+});
+
+it.each(['refused', 'cold', 'empty', 'read-error', 'bound-user'])('rechecks an unverified stopped branch before the next send (%s)', async failure => {
+  const { id, send, open, assistant, native } = await stoppedReplacement();
+  if (failure === 'bound-user') {
+    const writer = store.getActiveSessionTranscript(id)!.writer;
+    const input = agent.getMessages().at(-2)!;
+    writer.observe({ kind: 'messages-remove', messageIds: [assistant.id] });
+    writer.observe({ kind: 'message-update', messageId: input.id, details: { sdkUuid: input.sdkInputUuid } });
+    native.splice(3);
+  }
+  if (failure === 'empty' || failure === 'bound-user') state.sdkRead.mockResolvedValueOnce([]);
+  else if (failure === 'read-error') state.sdkRead.mockRejectedValueOnce(new Error('unreadable history'));
+  else boundaryProbe.mockImplementationOnce(() => ({
+    initializationResult: async () => ({}), close: vi.fn(),
+    async *[Symbol.asyncIterator]() { yield { type: 'result', is_error: true }; },
+  }));
+  await send('do not guess');
+  await vi.waitFor(() => expect(state.events.some(([name]) => name === 'chat:message-error')).toBe(true));
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('A');
+  expect(state.sdkInputs).toHaveLength(1);
+  expect(agent.getMessages().filter(m => m.content === 'do not guess')).toHaveLength(1);
+  if (failure === 'cold') {
+    await agent.resetSession();
+    await open();
+  }
+  await send('continue once');
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2));
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe(native.at(-1)!.uuid);
+  const [failed, next] = agent.getMessages().filter(m => m.role === 'user').slice(-2);
+  expect(state.sdkInputs.at(-1)).toMatchObject({ uuid: next.sdkInputUuid });
+  expect(next.turnId).not.toBe(failed.turnId);
+});
+
+it('preserves a stopped branch if the successor is cancelled during its native probe', async () => {
+  const { id, send } = await stoppedReplacement();
+  const gate = Promise.withResolvers<void>();
+  releaseWrite = gate.resolve;
+  boundaryProbe.mockImplementationOnce(() => ({
+    initializationResult: () => gate.promise, close: vi.fn(), async *[Symbol.asyncIterator]() {},
+  }));
+  await send('cancel before dispatch');
+  await vi.waitFor(() => expect(boundaryProbe).toHaveBeenCalledTimes(2));
+  expect(await agent.interruptCurrentResponse()).toBe(true);
+  gate.resolve();
+  await vi.waitFor(() => expect(agent.isSessionBusy()).toBe(false));
+  expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('A');
+  (await import('../builtin-session/lifecycle')).setPreWarmDisabled(false);
+  await send('continue once');
+  await vi.waitFor(() => expect(state.sdkInputs).toHaveLength(2), { timeout: 3_000 });
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('read-result');
+  const [cancelled, next] = agent.getMessages().filter(m => m.role === 'user').slice(-2);
+  expect(next.turnId).not.toBe(cancelled.turnId);
+});
+
+it('keeps immediate send out of a stopped Query until its input has retired', async () => {
+  const exit = Promise.withResolvers<void>();
+  state.queryExitGate = exit.promise;
+  releaseWrite = exit.resolve;
+  state.throwAfterInputEnd = true;
+  const { send } = await stoppedReplacement();
+  await vi.waitFor(() => expect(state.queryInputEnded).toBe(1));
+  const pending = send('immediate');
+  await new Promise(resolve => setImmediate(resolve));
+  expect(agent.getMessages().some(m => m.content === 'immediate')).toBe(false);
+  exit.resolve();
+  await pending;
+  state.throwAfterInputEnd = false;
+  await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('complete'));
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('read-result');
+  expect(state.sdkInputs).toHaveLength(2);
+  expect(state.events.some(([event]) => event === 'chat:message-error')).toBe(false);
 });
 
 it('retains an exact rewind boundary across rejection and cold reopen', async () => {

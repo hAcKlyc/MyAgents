@@ -174,6 +174,7 @@ import {
   beginDshForkMutation,
   beginDshInput,
   beginDshRewindMutation,
+  clearPendingDshMutation,
   commitDshForkProduct,
   commitDshRewindProduct,
   recordPreparedDshFork,
@@ -3720,12 +3721,6 @@ async function applyRuntimeConfigFieldAtBoundary(
   try {
     switch (mode) {
       case 'next_turn_state':
-        if (key === 'model') await run(active.runtime.setModel);
-        if (key === 'permissionMode')
-          await run(active.runtime.setPermissionMode);
-        if (key === 'reasoningEffort')
-          await run(active.runtime.setReasoningEffort);
-        return undefined;
       case 'live_session_rpc':
         if (key === 'model') await run(active.runtime.setModel);
         if (key === 'permissionMode')
@@ -3753,9 +3748,9 @@ async function applyRuntimeConfigFieldAtBoundary(
     console.warn(
       `[external-session] external-config ${mode} failed: field=${key} runtime=${active.runtime.type ?? getCurrentRuntimeType()} sessionId=${getExternalLifecycleSessionId() || '(none)'} error=${message}`,
     );
-    // Both native RPC and next-turn setters can reject unsupported policy.
-    // Never dispatch under the previous (possibly broader) permissions.
-    if (key === 'model' || key === 'permissionMode' || usesCliSessionMcp()) {
+    // A rejected live RPC leaves the previous value active, including a
+    // failed effort reset. Do not dispatch this turn with stale settings.
+    if (mode === 'live_session_rpc' || key === 'model' || key === 'permissionMode' || usesCliSessionMcp()) {
       const confirmed = active.process.confirmedCliConfig?.[key];
       return `${key} ${mode} failed: ${message}${confirmed ? ` Last confirmed value was ${confirmed}.` : ''}`;
     }
@@ -6151,7 +6146,10 @@ function resolveTurnReasoningEffort(
       ) ?? ''
     );
   }
-  return getExternalRuntimeDesiredReasoningEffort() || undefined;
+  // DSH must apply even an empty desired value at the turn boundary. A
+  // previous live reset may have failed while the process still holds max.
+  const desired = getExternalRuntimeDesiredReasoningEffort();
+  return getCurrentRuntimeType() === 'dsh' ? desired : desired || undefined;
 }
 
 async function evaluateExternalDispatchGuard(
@@ -9243,16 +9241,7 @@ export type ExternalConversationOperationResult = {
   success: boolean;
   status?: number;
   error?: string;
-  errorCode?:
-    | 'unsupported_runtime'
-    | 'codex_update_required'
-    | 'session_busy'
-    | 'anchor_unavailable'
-    | 'native_fork_failed'
-    | 'native_mutation_failed'
-    | 'persistence_failed'
-    | 'storage_consistency_error'
-    | 'restore_failed';
+  errorCode?: import('../session-engine/types').ConversationOperationErrorCode;
   content?: string;
   attachments?: SessionMessage['attachments'];
   rewindScope?: 'conversation-only';
@@ -9716,6 +9705,16 @@ async function rewindDshConversation(
       prepared = { mutation, boundary, history };
     } catch (error) {
       return dshMutationFailureResult(error);
+    }
+    if (prepared.mutation.state === 'rolled_back') {
+      const cleared = await clearPendingDshMutation({ sessionId, clientMutationId });
+      if (!cleared.success) return dshStoreFailureResult(cleared);
+      return {
+        success: false,
+        status: 409,
+        errorCode: 'rewind_file_conflict',
+        error: 'A workspace file changed since this turn. The conversation and files are unchanged.',
+      };
     }
     const recorded = await recordPreparedDshRewind({
       sessionId,

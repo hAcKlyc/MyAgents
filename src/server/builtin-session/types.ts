@@ -97,6 +97,7 @@ export type MessageWire = {
   silentHeartbeat?: true;
   sdkUuid?: string;
   sdkInputUuid?: string;
+  sdkRetryInputUuids?: string[];
   attachments?: MessageWireAttachment[];
   metadata?: import('../../shared/types/session-message').MessageSourceMetadata;
   usage?: MessageUsage;

@@ -50,7 +50,6 @@ function readWorkers(projectId: string): WorkspaceWorker[] | undefined {
     const config = loadCurrentConfig();
     const project = loadProjects().find(candidate => candidate.id === projectId);
     if (!project) return undefined;
-    if (project.purpose === 'team-ai') return [];
     const agent = config.agents?.find(candidate => candidate.id === project.agentId);
     if (!agent) return [];
     const providers = getAllEffectiveProviders(config);
@@ -78,7 +77,6 @@ export function createWorkspaceWorkersCursor(scope: WorkersScope, restored: bool
   if (!scope.projectId || scope.scenario.type === 'registeredAgent'
     || scope.metadata?.workerOrigin || scope.metadata?.systemMaintenanceKind) return undefined;
   const projectId = scope.projectId;
-  if (loadProjects().some(project => project.id === projectId && project.purpose === 'team-ai')) return undefined;
   return new WorkspaceWorkersCursor(() => readWorkers(projectId), restored);
 }
 

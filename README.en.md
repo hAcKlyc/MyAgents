@@ -147,7 +147,15 @@ Your Agent's preferences, heartbeat checklist (`HEARTBEAT.md`), and long-term me
 
 Grab the latest installers and release notes from **[myagents.io](https://myagents.io)** or **[GitHub Releases](https://github.com/hAcKlyc/MyAgents/releases)**.
 
-1. **Install the native app**: Supports **macOS 13+** (Apple Silicon / Intel) and **Windows 10+**. Run the `.dmg` or `-setup.exe` installer—no separate Node.js, Python, or Docker setup needed.
+1. **Install the native app**: Supports **macOS 13+** (Apple Silicon / Intel) and **Windows 10+**. Run the `.dmg` or `-setup.exe` installer, or install via your package manager—no separate Node.js, Python, or Docker setup needed:
+
+   ```bash
+   # macOS (Homebrew)
+   brew install --cask myagents
+
+   # Windows (WinGet)
+   winget install hAcKlyc.MyAgents
+   ```
 2. **Connect a subscription or API key**: Open **Settings → Model Providers**, sign in with a supported Claude / Codex / Grok subscription or configure your preferred model API, then pick a compatible runtime and model ([model &amp; runtime guide](bundled-skills/myagents-docs/references/models-providers-runtimes.md)).
 3. **Open a workspace or start with Mino**: Point to any local project folder for **Project workspace** mode, or spin up the bundled **Mino** template in **Agent assistant** mode.
 4. **Ship work &amp; automate**: Bring local files, set direction in chat, and turn recurring checks into zero-waste Tasks:

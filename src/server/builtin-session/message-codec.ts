@@ -35,6 +35,7 @@ export function messageWireToSessionMessage(msg: MessageWire): SessionMessage {
     ...(msg.messageKind ? { messageKind: msg.messageKind } : {}),
     sdkUuid: msg.sdkUuid,
     sdkInputUuid: msg.sdkInputUuid,
+    sdkRetryInputUuids: msg.sdkRetryInputUuids,
     attachments: msg.attachments?.map((att) => ({
       id: att.id,
       name: att.name,
@@ -63,6 +64,7 @@ export function sessionMessageToMessageWire(storedMsg: SessionMessage): MessageW
     ...(storedMsg.messageKind ? { messageKind: storedMsg.messageKind } : {}),
     sdkUuid: storedMsg.sdkUuid,
     sdkInputUuid: storedMsg.sdkInputUuid,
+    sdkRetryInputUuids: storedMsg.sdkRetryInputUuids,
     attachments: storedMsg.attachments?.map((att) => ({
       id: att.id,
       name: att.name,

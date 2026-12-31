@@ -79,6 +79,8 @@ export interface SessionMessage {
     sdkUuid?: string;  // SDK 分配的 UUID，用于 resumeSessionAt / rewindFiles
     /** Submitted builtin input correlation. A receipt does not make it a native history anchor. */
     sdkInputUuid?: string;
+    /** Same-turn provider retries, in submission order. Never file checkpoints. */
+    sdkRetryInputUuids?: string[];
     /** Exact runtime-native root Turn represented by this terminal assistant row. */
     runtimeTurnAnchor?: RuntimeTurnAnchor;
     runtimeOperationAnchor?: RuntimeOperationAnchor;

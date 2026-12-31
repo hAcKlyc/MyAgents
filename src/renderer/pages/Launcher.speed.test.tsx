@@ -8,7 +8,11 @@ const mocks = vi.hoisted(() => ({
   input: undefined as ComponentProps<typeof BrandSection> | undefined,
   patch: vi.fn(), warning: vi.fn(), info: vi.fn(), error: vi.fn(), success: vi.fn(), create: vi.fn(),
   workspace: { id: 'project', path: '/workspace', agentId: 'agent' },
-  agent: { id: 'agent', runtime: 'codex', runtimeConfig: { model: 'sol', codexServiceTier: 'priority' }, mcpEnabledServers: [] as string[] },
+  agent: { id: 'agent', runtime: 'codex', runtimeConfig: { model: 'sol', codexServiceTier: 'priority' }, mcpEnabledServers: [] as string[],
+    providerId: undefined as string | undefined, reasoningEffort: undefined as string | undefined },
+  gateway: { id: 'gateway', type: 'api', isBuiltin: false, apiProtocol: 'openai', primaryModel: 'main',
+    config: { baseUrl: 'https://gateway.example.test' }, models: [{ model: 'main' },
+      { model: 'limited', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }] },
   globalMcp: [] as string[],
 }));
 vi.mock('@/components/launcher', () => ({
@@ -17,14 +21,14 @@ vi.mock('@/components/launcher', () => ({
 vi.mock('@/hooks/useConfig', () => {
   // Keep the original disk projection even after a successful write.
   const value = {
-    projects: [mocks.workspace], providers: [], apiKeys: {}, providerVerifyStatus: {},
+    projects: [mocks.workspace], providers: [mocks.gateway], apiKeys: {}, providerVerifyStatus: {},
     config: { agents: [mocks.agent], defaultPermissionMode: 'auto', mcpEnabledServers: mocks.globalMcp },
     updateConfig: vi.fn().mockResolvedValue(undefined), patchProject: vi.fn(), touchProject: vi.fn().mockResolvedValue(undefined),
   };
   return { useConfig: () => value };
 });
 vi.mock('@/hooks/useSystemCliUpdates', () => ({ useSystemCliUpdates: () => ({}) }));
-vi.mock('@/hooks/useRuntimeDetections', () => ({ useRuntimeDetections: () => ({ detections: {} }) }));
+vi.mock('@/hooks/useRuntimeDetections', () => ({ useRuntimeDetections: () => ({ detections: { dsh: { readiness: 'ready' } } }) }));
 vi.mock('@/hooks/useRuntimeModelCatalog', () => ({ useRuntimeModelCatalog: () => ({ models: [{ value: 'slow', displayName: 'Slow', serviceTiers: [] }] }) }));
 vi.mock('@/hooks/useBrowserResourceReady', () => ({ useBrowserResourceReady: () => true }));
 vi.mock('@/components/Toast', () => ({ useToast: () => mocks }));
@@ -32,10 +36,36 @@ vi.mock('@/api/cronTaskClient', () => ({ createAndStartCronTask: mocks.create })
 vi.mock('@/config/services/agentConfigService', () => ({
   patchAgentConfig: mocks.patch, getAgentById: () => mocks.agent, patchAgentProjectConfig: vi.fn(),
 }));
-vi.mock('@/config/configService', () => ({
+vi.mock('@/config/configService', async () => ({
+  pairBuiltinSelection: (await import('@/config/services/providerService')).pairBuiltinSelection,
   getAllMcpServers: async () => [], getEnabledMcpServerIds: async () => [],
-  isImageUnderstandingSelectionAvailable: () => false, resolveProvider: () => undefined,
+  isImageUnderstandingSelectionAvailable: () => false, resolveProvider: (id: string) => id === 'gateway' ? mocks.gateway : undefined,
 }));
+
+it.each([
+  { action: 'reset', previous: 'max', expected: 'default', model: 'main' },
+  { action: 'model change', previous: 'max', expected: 'default', model: 'limited' },
+  { action: 'max selection', previous: 'default', expected: 'max', model: 'main' },
+])('carries the DSH effort into the first turn after a $action before config refresh', async ({ action, previous, expected, model }) => {
+  const launch = vi.fn().mockResolvedValue(true);
+  Object.assign(mocks.agent, { runtime: 'dsh', providerId: 'gateway', reasoningEffort: previous });
+  try {
+    render(<Launcher selectedWorkspacePath="/workspace" isActive={false} onLaunchProject={launch}
+      onStartRecording={vi.fn()} onOpenRecord={vi.fn()} onOpenNewAgentPanel={vi.fn()} />);
+    expect(mocks.input?.reasoningEffort).toBe(previous);
+    await act(async () => {
+      if (action === 'model change') mocks.input?.onModelChange?.(model);
+      else mocks.input?.onReasoningEffortChange?.(expected);
+    });
+    expect(mocks.input?.reasoningEffort).toBe(expected);
+    await act(async () => { await mocks.input?.onSend('now'); });
+    expect(launch).toHaveBeenCalledWith(mocks.workspace, expect.objectContaining({
+      reasoningEffort: expected, builtinSelection: { providerId: 'gateway', model },
+    }), expect.anything());
+  } finally {
+    Object.assign(mocks.agent, { runtime: 'codex', providerId: undefined, reasoningEffort: undefined });
+  }
+});
 
 it.each(['myagents-browser', 'playwright'])('keeps a browser conflict at Session birth with only %s enabled globally', async id => {
   const launch = vi.fn().mockResolvedValue(true);

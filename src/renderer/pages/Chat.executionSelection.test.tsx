@@ -15,6 +15,7 @@ import {
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { UseConfigResult } from "@/hooks/useConfig";
+import type { DirectoryPanelProps } from "@/components/DirectoryPanel";
 import type SimpleChatInput from "@/components/SimpleChatInput";
 import type MessageList from "@/components/MessageList";
 import type { SessionMetadata } from "@/api/sessionClient";
@@ -27,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   config: {} as UseConfigResult,
   realPicker: false,
   renderPermission: vi.fn(),
+  directoryPanel: vi.fn<(props: DirectoryPanelProps) => null>(() => null),
   input: null as ComponentProps<typeof SimpleChatInput> | null,
   messageList: null as ComponentProps<typeof MessageList> | null,
   quote: null as null | ((text: string) => void),
@@ -160,7 +162,7 @@ vi.mock("@/components/SimpleChatInput", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/components/DirectoryPanel", () => ({ default: () => null }));
+vi.mock("@/components/DirectoryPanel", () => ({ default: mocks.directoryPanel }));
 vi.mock("@/components/MessageList", () => ({
   default: (props: ComponentProps<typeof MessageList>) => {
     mocks.messageList = props;
@@ -449,6 +451,22 @@ beforeEach(() => {
 });
 
 describe("Chat header", () => {
+  it("opens the Team AI workspace with Worker creation available before the first preset", () => {
+    const project = mocks.config.projects[0];
+    project.purpose = "team-ai";
+    project.agentId = "team";
+    mocks.config.config.agents = [{
+      id: "team", name: "Team", enabled: false, channels: [], permissionMode: "auto",
+      teamPrimary: true, primarySessionId: "session-selection",
+    }];
+    render(<Harness metadata={{ ...ownedMetadata(), projectId: project.id }} />);
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("chat:shell.header.expandWorkspace") }));
+
+    expect(mocks.directoryPanel.mock.lastCall?.[0].workerWorkspace).toEqual({
+      projectId: project.id, agentId: "team", workers: undefined,
+    });
+  });
+
   it("opens settings for the session's workspace from the icon and name button", () => {
     mocks.config.projects[0].displayName = "Mino";
     const metadata = { ...ownedMetadata(), projectId: "workspace" };

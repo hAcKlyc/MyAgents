@@ -33,6 +33,7 @@ import { resolveDshMcpCredential } from './extension-host';
 import { createDshInitializeParams } from "./initialize";
 import { resolveDshRuntimeInstallation } from "./installation";
 import { compileDshModelExecutionProfile } from "./profile-compiler";
+import { compileDshCollaboration } from "./collaboration-compiler";
 import { DSH_CANONICAL_WEB_ADAPTER_ID } from "./canonical-web-provider";
 import { DshRuntimeProcessHost, redactDshDiagnosticLine } from "./process-host";
 import { DshMutationController } from './mutations';
@@ -211,6 +212,95 @@ async function createNativeHostFixture(
 describe.runIf(nativeSmokeEnabled)(
   "DSH RuntimeProcessHost native smoke",
   () => {
+    it.each(['default', 'max'] as const)('sends the selected custom Chat Completions effort (%s) on the wire', async effort => {
+      const fixture = await createNativeHostFixture('custom-effort');
+      const registry = new DshAttachmentRegistry(fixture.executionEnvironment.attachmentStagingRoot);
+      const requests: { method?: string; path?: string; body: Record<string, unknown> }[] = [];
+      const server = createServer(async (request, response) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        requests.push({ method: request.method, path: request.url, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) });
+        response.writeHead(200, { 'content-type': 'text/event-stream' });
+        const chunk = {
+          id: 'chatcmpl-test', object: 'chat.completion.chunk', created: 1, model: 'test-model',
+          choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: `fixture-${requests.length}`, content: 'OK' }, finish_reason: 'stop' }],
+        };
+        response.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`);
+      });
+      const host = fixture.createHost({
+        ...fixture.hostHandlers,
+        'host/credential/resolve': params => params.purpose === 'availability'
+          ? { kind: 'availability', available: true, authoritativeCredentialRevision: params.profileRevision }
+          : { kind: 'material', authoritativeCredentialRevision: params.profileRevision, material: { apiKey: 'fixture-key' } },
+        'host/hook/execute': () => ({ state: 'continue' }),
+        'host/attachment/acquire': params => registry.acquire(params),
+        'host/attachment/release': params => { registry.release(params); return { ok: true }; },
+      });
+      try {
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+        const address = server.address();
+        if (!address || typeof address === 'string') throw new Error('Loopback server did not bind');
+        const provider: Provider = {
+          id: 'custom-test', name: 'Test', vendor: 'Custom', cloudProvider: 'Test', type: 'api',
+          isBuiltin: false, apiProtocol: 'openai', primaryModel: 'test-model',
+          config: { baseUrl: `http://127.0.0.1:${address.port}/v1` },
+          models: ['test-model', 'sibling'].map(model => ({ model, modelName: model, modelSeries: 'custom' })),
+        };
+        await registry.initialize();
+        const plane = compileDshProductExtensionPlane({ revision: 'test-extensions', skills: [], commands: [], agents: [], mcpServers: [], dynamicTools: [] });
+        await host.start();
+        await host.request('extension/replace', { snapshotAttachment: await registry.publishJson(plane.snapshot) });
+        const catalog = await host.request('extension/catalog', {});
+        const { executionEnvironment } = createDshInitializeParams({
+          productSessionId: 'native-custom-effort-product-session', productVersion: '0.6.5',
+          runtimeHome: fixture.runtimeHome, workspace: { path: fixture.workspace, identity: fixture.executionEnvironment.workspace.identity },
+          executionEnvironment: fixture.executionEnvironment, interaction: 'deterministic-headless',
+        });
+        const environment = {
+          executionEnvironmentRevision: executionEnvironment.revision, executionEnvironmentDigest: executionEnvironment.digest,
+        };
+        const history: string[] = [];
+        for (const selection of [effort, 'high', 'low', 'medium', 'xhigh', 'max', 'default'] as const) {
+          const profile = compileDshModelExecutionProfile({ provider, modelId: provider.primaryModel, reasoningEffort: selection });
+          const { collaboration } = compileDshCollaboration({ profile, apiKey: 'fixture-key', authType: 'both' }, {
+            allowedModels: [{ providerId: provider.id, modelId: 'sibling' }],
+          }, () => ({ provider, apiKey: 'fixture-key' }));
+          const config = { provider: profile, collaboration, systemPrompt: 'Use short replies.',
+            permissionMode: 'approval-required', interactionScenario: 'host-interaction-v1' } as const;
+          const revision = `config-${history.length}`;
+          if (!history.length) {
+            await host.request('session/create', { ...config, configRevision: revision, extensionDigest: catalog.digest,
+              clientOperationId: 'create', persistenceRef: 'custom-effort' });
+          } else {
+            expect(await host.request('config/apply', { ...config, ...environment, revision })).toMatchObject({ state: 'applied' });
+          }
+          const clientOperationId = `turn-${history.length}`;
+          await host.request('turn/start', {
+            ...environment, configRevision: revision, extensionDigest: catalog.digest, clientOperationId,
+            clientUserMessageId: `question-${history.length}`, input: { parts: [{ kind: 'text', text: 'Say OK' }] },
+            limits: { maxTurns: 1 }, origin: { kind: 'headless', scenario: 'custom-effort' },
+          });
+          await expect.poll(async () => (await host.request('turn/get', { clientOperationId })).terminal?.kind,
+            { timeout: 20_000 }).toBe('succeeded');
+          expect(requests).toHaveLength(history.length + 1);
+          const request = requests[history.length];
+          expect(request).toMatchObject({ method: 'POST', path: '/v1/chat/completions', body: { model: 'test-model' } });
+          if (selection === 'default') expect(request.body).not.toHaveProperty('reasoning_effort');
+          else expect(request.body.reasoning_effort).toBe(selection);
+          const messages = request.body.messages as Record<string, unknown>[];
+          expect(messages[0]).toMatchObject({ role: 'system', content: expect.stringContaining('Use short replies.') });
+          expect(messages.filter(m => m.role === 'assistant').map(m => m.reasoning_content)).toEqual(history);
+          history.push(`fixture-${requests.length}`);
+        }
+      } finally {
+        await host.stop();
+        registry.close();
+        server.closeAllConnections();
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        await rm(fixture.temporaryRoot, { recursive: true, force: true });
+      }
+    });
+
     it.each(['anthropic', 'deepseek'].flatMap(providerKind => ['interrupt', 'kill'].flatMap(stopKind => ['resend', 'prewarm'].map(mode => ({ providerKind, stopKind, mode })))))('restores $providerKind history after $stopKind before $mode and deletes unreadable state', async ({ providerKind, stopKind, mode }) => {
       const inputs: string[] = [];
       const respond: RequestListener = async (request, response) => {

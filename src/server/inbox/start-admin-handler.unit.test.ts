@@ -124,11 +124,12 @@ describe('handleAdminSessionStart', () => {
       },
       {
         id: 'openai-compat',
+        isBuiltin: false,
         type: 'api',
         apiProtocol: 'openai',
         enabled: true,
         primaryModel: 'gpt-5.4',
-        models: [{ model: 'gpt-5.4' }],
+        models: [{ model: 'gpt-5.4' }, { model: 'limited', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] }],
         config: { baseUrl: 'https://api.example.com/v1' },
       },
     ]);
@@ -140,6 +141,19 @@ describe('handleAdminSessionStart', () => {
       { value: 'gpt-5.5', label: 'GPT-5.5' },
       { value: 'gpt-5.4', label: 'GPT-5.4' },
     ]);
+  });
+
+  it('resets incompatible inherited DSH effort for a CLI model override and rejects an explicit mismatch', async () => {
+    mocks.resolvePersistedAgentWorkspaceRegistry.mockResolvedValue(registry({
+      agent: { runtime: 'dsh', permissionMode: 'workspace-autonomous', providerId: 'openai-compat',
+        model: 'gpt-5.4', reasoningEffort: 'max' },
+    }));
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
+    const request = { agentId: 'agent-1', prompt: 'Gateway', model: 'limited' };
+    const inherited = await handleAdminSessionStart('source-session', request, 'internal-session');
+    expect(inherited.response.effectiveConfig?.reasoningEffort).toBe('default');
+    const explicit = await handleAdminSessionStart('source-session', { ...request, reasoningEffort: 'max' }, 'internal-session');
+    expect(explicit.response.error?.code).toBe('INVALID_REASONING_EFFORT');
   });
 
   it('starts a saved Worker from a lower-permission Session with independent defaults', async () => {
@@ -576,6 +590,13 @@ describe('handleAdminSessionStart', () => {
     }, 'internal-session');
     expect(dshEffort.status).toBe(200);
     expect(dshEffort.response.effectiveConfig?.reasoningEffort).toBe('high');
+
+    mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
+    const gateway = await handleAdminSessionStart('source-session', {
+      agentId: 'agent-1', prompt: 'Custom gateway', runtime: 'dsh',
+      providerId: 'openai-compat', model: 'gpt-5.4', reasoningEffort: 'max',
+    }, 'internal-session');
+    expect(gateway.response.effectiveConfig?.reasoningEffort).toBe('max');
 
     mocks.cancellableFetch.mockResolvedValue(acceptedFetchResponse(true));
     const openaiMinimal = await handleAdminSessionStart('source-session', {

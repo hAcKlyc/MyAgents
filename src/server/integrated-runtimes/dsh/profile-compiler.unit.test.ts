@@ -205,6 +205,38 @@ describe("DSH ModelExecutionProfile compiler", () => {
     })).toThrowError(expect.objectContaining({ code: "model-capabilities-invalid" }));
   });
 
+  it("only opts custom Chat Completions into the selected wire effort", () => {
+    const provider: Provider = {
+      ...preset("deepseek"), isBuiltin: false, id: "custom-gateway", apiProtocol: "openai",
+      config: { baseUrl: "https://gateway.example.test/v1" }, maxOutputTokensParamName: "max_tokens",
+    };
+    const modelId = provider.primaryModel;
+    const compile = (reasoningEffort: "default" | "max" | "high" | "off") =>
+      compileDshModelExecutionProfile({ provider, modelId, reasoningEffort });
+    const baseline = compile("default");
+    expect(baseline).toEqual(compileDshModelExecutionProfile({ provider, modelId }));
+    expect(baseline.reasoningEffortMap).toBeUndefined();
+    expect(baseline.compatibility?.wireCompat).toEqual({ maxTokensField: "max_tokens" });
+    const max = compile("max");
+    expect(max).toMatchObject({
+      api: "openai-completions", reasoning: true, effort: "max", reasoningEffortMap: { max: "max" },
+      compatibility: { wireCompat: { maxTokensField: "max_tokens", supportsReasoningEffort: true, thinkingFormat: "openai" } },
+    });
+    expect(max.revision).not.toBe(baseline.revision);
+    expect(max.providerRouteId).toBe(baseline.providerRouteId);
+    expect(max.compatibility?.wireCompat?.supportsDeveloperRole).toBe(false);
+    expect(compile("high").providerRouteId).toBe(max.providerRouteId);
+    expect(compile("off").reasoning).toBe(false);
+    expect(compile("off").effort).toBeUndefined();
+    provider.models = provider.models.map(model => ({
+      ...model, supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+    }));
+    expect(compile("max")).toEqual(compile("default"));
+    expect(compile("high").effort).toBe("high");
+    provider.upstreamFormat = "responses";
+    expect(compile("high")).toEqual(compile("default"));
+  });
+
   it("uses the model default when an optional reasoning effort is unsupported", () => {
     const high = compileDshModelExecutionProfile({
       provider: preset("deepseek"),

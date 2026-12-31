@@ -2,6 +2,7 @@ import { buildTurnProviderAnalytics, type TurnProviderAnalytics } from '../../se
 import type { AskUserQuestionAnswers } from '../../../shared/types/askUserQuestion';
 import { dshSessionOwnedPaths } from './owned-paths';
 import { resolveProviderForModel } from '../../../shared/provider-model-routing';
+import { isDshEffortLevel, REASONING_EFFORT_DEFAULT } from '../../../shared/reasoningEffort';
 import type { MethodParams } from './protocol-types';
 import type { RuntimeAgentWorkControl, RuntimeAgentWorkTree } from '../../../shared/types/subagent-lifecycle';
 import { createHash, randomUUID } from 'node:crypto';
@@ -363,12 +364,7 @@ function productPermissionMode(value: string | undefined): ProductPermissionMode
 }
 
 function reasoningSelection(value: string | undefined): DshReasoningEffortSelection {
-  if (value === undefined || value === '' || value === 'default') return 'default';
-  if (value === 'off' || value === 'low' || value === 'medium'
-    || value === 'high' || value === 'xhigh' || value === 'max') {
-    return value;
-  }
-  return 'default';
+  return value === 'off' || isDshEffortLevel(value) ? value : REASONING_EFFORT_DEFAULT;
 }
 
 function scenarioCapability(options: SessionStartOptions): 'interactive' | 'deterministic-headless' {
@@ -1306,9 +1302,10 @@ export class DshRuntime implements AgentRuntime {
       }
       if (binding.state === 'recovery_required' || recovery.recovered) {
         phase('native-rebind');
+        // Reconciliation updates the original admission. A different operation
+        // id would request a second primary Session in the same Runtime.
         binding = await host.request('session/resume', {
           ...bindingParams,
-          clientOperationId: `session-rebind-${randomUUID()}`,
           runtimeSessionId,
         });
       }
@@ -2186,7 +2183,8 @@ export class DshRuntime implements AgentRuntime {
     await this.applyConfiguration(process, await compileConfiguration(process.options, {
       model: process.configuration.profile.modelId,
       permissionMode: process.configuration.productPermissionMode,
-      reasoningEffort: effort,
+      // The live setter receives undefined on reset. An absent override would reuse the startup effort.
+      reasoningEffort: effort ?? REASONING_EFFORT_DEFAULT,
     }));
   }
 }

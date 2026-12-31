@@ -87,6 +87,7 @@ import {
   configureMemoryAutoUpdateTaskForAgent,
   configureMemoryEvolutionTasksForAgent,
   saveOrdinarySessionRuntimeDefault,
+  saveWorkspaceWorker,
   patchAgentConfig,
   patchAgentProjectConfig,
   setProactiveAgentEnabled,
@@ -136,6 +137,22 @@ describe('Agent/Project configuration intent ownership', () => {
     state.concurrentAgentName = undefined;
     state.events = [];
     invokeMock.mockClear();
+  });
+
+  it('rejects a worker effort if the saved gateway protocol changed before commit', async () => {
+    const { getAllProviders } = await import('./providerService');
+    const gateway = { id: 'gateway', name: 'Gateway', vendor: 'Gateway', cloudProvider: 'Gateway',
+      type: 'api' as const, isBuiltin: false, apiProtocol: 'openai' as const, primaryModel: 'main',
+      config: { baseUrl: 'https://gateway.example.test' }, models: [{ model: 'main', modelName: 'Main', modelSeries: 'custom' }] };
+    vi.mocked(getAllProviders).mockResolvedValueOnce([{ ...gateway, upstreamFormat: 'responses' }]).mockResolvedValueOnce([gateway]);
+    const save = () => saveWorkspaceWorker('project-1', 'agent-1', undefined, {
+      name: 'Worker', runtimePreference: { family: 'integrated', id: 'dsh' },
+      providerId: gateway.id, model: 'main', permissionMode: 'workspace-autonomous', reasoningEffort: 'max',
+    });
+    await expect(save()).rejects.toThrow('invalidEffort');
+    expect(state.config.agents?.[0].workerAgents).toBeUndefined();
+    await save();
+    expect(state.config.agents?.[0].workerAgents?.[0].reasoningEffort).toBe('max');
   });
 
   it('checks the selected workspace inside the intent lock before writing a runtime choice', async () => {
