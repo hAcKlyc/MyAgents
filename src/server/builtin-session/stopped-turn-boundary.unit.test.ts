@@ -28,6 +28,17 @@ describe('stopped native context', () => {
     expect(tail.sdkUuid).toBe('B');
   });
 
+  it('accepts only the submitted retries in order and leaves the original checkpoint intact', () => {
+    const { projection, root, tail } = fixture();
+    root.sdkRetryInputUuids = ['u2', 'u3'];
+    const retried = (...inputs: ReturnType<typeof user>[]) => [...chain.slice(0, 2), ...inputs, ...chain.slice(2)];
+    expect(stoppedBuiltinResumeAt(projection, tail, retried(user('u2'), user('u3')), 'A')).toBe('write');
+    expect(stoppedBuiltinResumeAt(projection, tail, retried(user('u3'), user('u2')), 'A')).toBeUndefined();
+    expect(stoppedBuiltinResumeAt(projection, tail, retried(user('u2'), user('other')), 'A')).toBeUndefined();
+    expect(stoppedBuiltinResumeAt(projection, tail, retried(result('u2')), 'A')).toBeUndefined();
+    expect(root.sdkInputUuid).toBe('input');
+  });
+
   it('keeps a verified unanswered input across pre-admission of another user', () => {
     const { projection, root, tail } = fixture();
     projection.messages.delete(tail.id);

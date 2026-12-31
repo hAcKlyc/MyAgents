@@ -13,7 +13,7 @@ import type { TranscriptOperation } from '../../shared/sessionTranscript';
 import type { TurnTerminalOutcome } from '../session-core/turn-queue';
 import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
-const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
+const state = vi.hoisted(() => ({ home: '', failProductIo: false, queryExitGate: null as Promise<void> | null, queryInputEnded: 0, backgroundTask: false, backgroundTaskGate: null as Promise<void> | null, independentInputPump: false, sdkInputs: [] as unknown[], resultMode: 'success' as 'success' | 'error' | 'rate-limit-once', rejectedResumeAt: null as string | null, sdkCumulativeBase: null as { input: number; output: number } | null, compactAtTurn: null as number | null, resetAtTurn: null as number | null, sdkCommands: [] as unknown[], interruptCloses: false, throwAfterInputEnd: false, query: vi.fn(), sdkRead: vi.fn(), sdkFork: vi.fn(), sdkDelete: vi.fn(), rewindFiles: vi.fn(), beforeResult: vi.fn(), events: [] as [string, unknown][], replayInputs: false, queuedFollowup: false, exitWithoutResult: false, toolFrames: false, childFrames: false, protocolFrames: [] as Record<string, unknown>[], beforeFrame: vi.fn(), media: vi.fn() }));
 vi.mock('os', async original => ({ ...await original<typeof import('os')>(), homedir: () => state.home }));
 vi.mock('../utils/fs-utils', async original => {
   const actual = await original<typeof import('../utils/fs-utils')>();
@@ -53,6 +53,8 @@ let store: typeof import('../SessionStore');
 let releaseWrite: (() => void) | undefined;
 let notificationReceipts = false;
 const applyFlagSettings = vi.fn();
+
+const rateLimitText = '[Error]: Concurrency limit exceeded for account, please retry later';
 
 function fakeQuery(args: { prompt: AsyncIterable<unknown>; options: { sessionId?: string; resume?: string; resumeSessionAt?: string } }) {
   const prompt = args.prompt[Symbol.asyncIterator]();
@@ -183,6 +185,11 @@ function fakeQuery(args: { prompt: AsyncIterable<unknown>; options: { sessionId?
             modelUsage: {},
           },
         );
+      }
+      if (state.resultMode === 'rate-limit-once') {
+        state.resultMode = 'success';
+        pending.splice(1, pending.length - 2, assistant([{ type: 'text', text: rateLimitText }], 'rate-limit'));
+        Object.assign(pending.at(-1) as object, { result: rateLimitText });
       }
       if (state.resultMode === 'error') {
         Object.assign(pending[pending.length - 1] as object, {
@@ -1765,7 +1772,7 @@ it.each([false, true])('honors a rejected explicit fork point without retrying t
   }
 });
 
-async function stoppedReplacement() {
+async function stoppedReplacement(hiddenRetry = false) {
   const workspace = join(state.home, 'workspace');
   await mkdir(workspace);
   const { id } = await store.createSession(workspace, { runtime: 'builtin' });
@@ -1790,19 +1797,43 @@ async function stoppedReplacement() {
   const stop = () => state.beforeResult.mockImplementationOnce(result => {
     Object.assign(result, { is_error: true, subtype: 'error_during_execution', terminal_reason: 'aborted_streaming' });
   });
+  if (hiddenRetry) {
+    const policy = await import('../session-core/turn-result-policy');
+    const decide = policy.decideTransientProviderTextRetry;
+    vi.spyOn(policy, 'decideTransientProviderTextRetry').mockImplementation(input =>
+      decide({ ...input, retryDelaysMs: [1] }));
+    state.resultMode = 'rate-limit-once';
+    state.beforeResult.mockImplementationOnce(() => {});
+  }
   stop();
   await send('use tool');
   await vi.waitFor(() => expect(agent.getBuiltinSessionCompletionTerminal()?.status).toBe('stopped'));
   const [, , first, assistant] = agent.getMessages();
-  expect(assistant.sdkUuid).toBe('tail-frame-1');
+  expect(assistant.sdkUuid).toBe(hiddenRetry ? 'tail-frame-2' : 'tail-frame-1');
   native.push(
     { type: 'user', uuid: first.sdkInputUuid!, message: { content: 'use tool' } },
+    ...(hiddenRetry ? [
+      { type: 'assistant', uuid: 'rate-limit', message: { content: rateLimitText } },
+      { type: 'user', uuid: (state.sdkInputs[1] as { uuid: string }).uuid, message: { content: 'use tool' } },
+    ] : []),
     { type: 'assistant', uuid: assistant.sdkUuid!, message: { content: [{ type: 'tool_use', id: 'read' }] } },
     { type: 'user', uuid: 'read-result', message: { content: [{ type: 'tool_result', tool_use_id: 'read' }] } },
   );
   expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBe('A');
   return { id, engine, open, send, stop, native, assistant };
 }
+
+it.each([false, true])('continues a stopped replacement after a hidden retry (cold=%s)', async cold => {
+  const { id, send, open } = await stoppedReplacement(true);
+  if (cold) {
+    await agent.resetSession();
+    await open();
+  }
+  await send('continue');
+  await vi.waitFor(() => expect(store.getSessionMetadata(id)?.sdkResumeSessionAt).toBeUndefined());
+  expect(state.query.mock.calls.at(-1)?.[0].options.resumeSessionAt).toBe('read-result');
+  expect(agent.getMessages().filter(m => m.role === 'user').map(m => m.content)).toEqual(['base', 'use tool', 'continue']);
+});
 
 it.each(['rewind', 'retry'])('keeps the stopped replacement branch across another stop and %s', async operation => {
   const { id, engine, open, send, stop, native, assistant } = await stoppedReplacement();

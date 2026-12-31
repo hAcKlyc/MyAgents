@@ -11076,7 +11076,7 @@ async function materializeBuiltinFork(opts: {
   const reconciled = resolveBuiltinUserAnchors(forkedMessages, srcSliced);
   const applied = remapStoredSdkUuids(reconciled.map(m => m.sdkUuid), remap.map);
   if (!applied.ok) return fail(`stored uuid re-stamp failed: ${applied.reason}`);
-  const remapped = reconciled.map((m, i) => ({ ...m, sdkInputUuid: undefined, sdkUuid: applied.remapped[i] }));
+  const remapped = reconciled.map((m, i) => ({ ...m, sdkInputUuid: undefined, sdkRetryInputUuids: undefined, sdkUuid: applied.remapped[i] }));
 
   return { ok: true, newSid, remapped };
 }
@@ -15367,6 +15367,17 @@ async function* messageGenerator(
     item.workerUpdate = workerUpdate;
     if (item.wasQueued) workerUpdate?.sent();
     else workerUpdate?.commit();
+    // A hidden provider retry is another input to the same Product turn.
+    // Record it only at yield, never while the cancellable timer is pending.
+    if (item.transientProviderRetry) {
+      const product = getBuiltinProductContent();
+      const rootId = product?.currentTurn?.rootUserMessageId;
+      const root = rootId && product?.writer.projection.messages.get(rootId);
+      if (product && root && root.sdkInputUuid === item.transientProviderRetry.rootQueueId) {
+        product.writer.observe({ kind: 'message-update', messageId: root.id,
+          details: { sdkRetryInputUuids: [...(root.sdkRetryInputUuids ?? []), item.id] } });
+      }
+    }
     yield {
       type: 'user' as const,
       message: yieldedMessage,

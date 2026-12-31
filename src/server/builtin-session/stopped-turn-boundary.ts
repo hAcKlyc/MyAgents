@@ -47,9 +47,13 @@ export function stoppedBuiltinResumeAt(
     // The last assistant can be a tool_use. Slicing there strands its result
     // and invites the model to execute the tool again.
     const tools = new Set<string>();
+    let retry = 0;
     for (let index = start + 1; index <= end; index++) {
       const row = native[index];
-      if (row.type === 'user' && !isToolResult(row, tools)) return;
+      if (row.type === 'user' && !isToolResult(row, tools)) {
+        if (row.uuid !== root.sdkRetryInputUuids?.[retry] || !isBuiltinNativeUserRecord(row)) return;
+        retry++;
+      }
       if (row.type === 'assistant') {
         for (const block of blocks(row)) {
           if (block?.type === 'tool_use' && typeof block.id === 'string') tools.add(block.id);
