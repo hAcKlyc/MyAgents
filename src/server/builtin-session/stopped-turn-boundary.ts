@@ -37,13 +37,19 @@ export function stoppedBuiltinResumeAt(
   const start = native.findIndex(row => row.uuid === receipt && isBuiltinNativeUserRecord(row));
   if (start < 0) return;
   let end = start;
-  // Some interrupted streams have only a UI fragment. Continue from the
-  // confirmed input only if the native history actually ends there. Rewind
-  // still requires its own exact retained content boundary before this step.
-  const inputOnly = !tail.sdkUuid && start === native.length - 1;
-  if (tail.role === 'assistant' && !inputOnly) {
+  const last = native.length - 1;
+  if (tail.role === 'assistant' && tail.sdkUuid) {
     end = native.findIndex(row => row.type === 'assistant' && !row.parent_tool_use_id && row.uuid === tail.sdkUuid);
     if (end <= start) return;
+  } else if (native[last].uuid === root.sdkRetryInputUuids?.at(-1) && isBuiltinNativeUserRecord(native[last])) {
+    // Stop may arrive during the retry's first text delta. Verify every
+    // intervening input below before accepting that final retry.
+    end = last;
+  } else if (tail.role === 'assistant' && start !== last) {
+    // An unstamped UI fragment alone cannot identify native content.
+    return;
+  }
+  if (end > start) {
     // The last assistant can be a tool_use. Slicing there strands its result
     // and invites the model to execute the tool again.
     const tools = new Set<string>();

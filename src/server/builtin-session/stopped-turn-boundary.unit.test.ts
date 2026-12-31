@@ -50,10 +50,17 @@ describe('stopped native context', () => {
   });
 
   it('uses the exact input for an unstamped fragment only when it ends the native chain', () => {
-    const { projection, tail } = fixture();
+    const { projection, root, tail } = fixture();
     delete tail.sdkUuid;
     expect(stoppedBuiltinResumeAt(projection, tail, chain.slice(0, 2), 'A')).toBe('input');
     expect(stoppedBuiltinResumeAt(projection, tail, chain, 'A')).toBeUndefined();
+    root.sdkRetryInputUuids = ['retry'];
+    const retried = [...chain.slice(0, 2), assistant('limited'), user('retry')];
+    expect(stoppedBuiltinResumeAt(projection, tail, retried, 'A')).toBe('retry');
+    expect(stoppedBuiltinResumeAt(projection, root, retried, 'A')).toBe('retry');
+    expect(stoppedBuiltinResumeAt(projection, tail, [...retried, assistant('unknown')], 'A')).toBeUndefined();
+    expect(stoppedBuiltinResumeAt(projection, tail, [...chain.slice(0, 2), user('other'), user('retry')], 'A')).toBeUndefined();
+    expect(stoppedBuiltinResumeAt(projection, tail, [...chain.slice(0, 2), result('retry')], 'A')).toBeUndefined();
   });
 
   it('cannot supersede an unrelated explicit anchor or cross a different input', () => {
