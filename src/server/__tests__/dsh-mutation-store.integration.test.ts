@@ -875,6 +875,33 @@ describe('DSH Product mutation journal', () => {
     expect(begun.value.targetMessages).toEqual([]);
   });
 
+  it('releases a rewind blocked by an external edit when prepare is replayed after restart', async () => {
+    const sessionId = 'dsh-rewind-file-conflict';
+    await createDshSession(sessionId);
+    const before = (await store.getSessionData(sessionId))!.messages;
+    const input = { sessionId, targetUserMessageId: 'user-1', clientMutationId: 'rewind-without-token' };
+    expect((await store.beginDshRewindMutation(input)).success).toBe(true);
+    const controller = {
+      readHistory: async () => ({
+        genesisBoundary: { stableBoundaryId: 'genesis', transcriptPostcondition: 'a'.repeat(64) },
+        transcriptPostcondition: 'b'.repeat(64),
+      }),
+      prepareRewind: vi.fn(async () => ({ token: 'conflict-token', state: 'rolled_back' })),
+      commitRewind: vi.fn(),
+    };
+    await expect(recovery.recoverPendingDshMutation({
+      productSessionId: sessionId,
+      runtimeSessionId: `runtime-${sessionId}`,
+      binding: { state: 'recovery_required', unsettledMutations: ['rewind'] },
+      controller: controller as never,
+    })).resolves.toEqual({ recovered: true, productDeleted: false });
+    expect(controller.prepareRewind).toHaveBeenCalledWith(expect.objectContaining({ clientMutationId: input.clientMutationId }));
+    expect(controller.commitRewind).not.toHaveBeenCalled();
+    expect(store.getSessionMetadata(sessionId)?.pendingDshMutation).toBeUndefined();
+    expect((await store.getSessionData(sessionId))!.messages).toEqual(before);
+    expect((await store.beginDshRewindMutation({ ...input, clientMutationId: 'next-rewind' })).success).toBe(true);
+  });
+
   it('replays exact fork prepare when the Runtime token was lost before Product fsync', async () => {
     const sourceId = 'dsh-fork-recovery-source';
     const targetId = 'dsh-fork-recovery-target';

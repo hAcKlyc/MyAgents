@@ -99,7 +99,7 @@ describe('conversation transport reconciliation', () => {
 
 describe('explicit conversation rejections', () => {
   const translate = (key: string) => key;
-  it.each(['unsupported_runtime', 'codex_update_required', 'anchor_unavailable'])('preserves %s instead of claiming an unknown outcome', errorCode => {
+  it.each(['unsupported_runtime', 'codex_update_required', 'anchor_unavailable', 'rewind_file_conflict'])('preserves %s instead of claiming an unknown outcome', errorCode => {
     const error = Object.assign(new Error('known rejection'), { status: 400, errorCode });
     expect(getConversationRejectionMessage(error, translate)).toBe(`shell.toasts.conversationError.${errorCode}`);
   });

@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [0.6.6] - 2026-12-31
+## [0.6.6] - 2027-01-01
 
 ### Added
 
@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 修复内置 Claude Agent SDK 对话回溯后中途停止，再次发送、重试或回溯时可能丢失已提交的输入和已完成的工具结果，或无法继续回溯的问题。
+- 修复内置 DeepSeek Harness 对话在回溯或重试时，如果文件已被原对话或其他程序修改，可能一直提示会话忙的问题。遇到冲突会保留文件和对话，并允许继续发送。
 - 修复使用内置 DeepSeek Harness 时，从启动页改回默认推理强度后立即发送，首轮可能沿用旧档位的问题。通过 IM 切换模型时，会话与工作区也会分别保留各自仍可用的推理档位。
 
 ---

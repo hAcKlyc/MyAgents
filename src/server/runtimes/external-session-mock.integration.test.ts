@@ -10495,7 +10495,7 @@ describe('external SessionEngine with fake runtime', () => {
     expect(rows[0].runtimeOperationAnchor?.clientOperationId).not.toBe(rows[1].runtimeOperationAnchor?.clientOperationId);
   });
 
-  it.each(['missing', 'inherited', 'admitted', 'unadmitted', 'invalid-boundary', 'legacy-entry'] as const)(
+  it.each(['missing', 'inherited', 'admitted', 'unadmitted', 'invalid-boundary', 'file-conflict', 'legacy-entry'] as const)(
     'retries DSH history through the authoritative mutation path: %s', async mode => {
       const harness = await createHarness([], { runtimeType: 'dsh' });
       const sessionId = `dsh-retry-${mode}`;
@@ -10517,18 +10517,27 @@ describe('external SessionEngine with fake runtime', () => {
       const commit = vi.spyOn(harness.sessionStore, 'commitDshRewindProduct').mockResolvedValue({ success: true } as Awaited<ReturnType<typeof harness.sessionStore.commitDshRewindProduct>>);
       const unadmitted = vi.spyOn(persistence, 'retryUnadmittedDshTranscript').mockResolvedValue({ success: true, content: target.content });
       const getTurn = vi.fn(async () => ({ admission: mode === 'admitted' ? { clientOperationId: 'original-operation' } : null }));
-      const prepareRewind = vi.fn(async () => ({ token: 'rewind-token', state: 'committed' }));
+      const prepareRewind = vi.fn(async () => ({ token: 'rewind-token', state: mode === 'file-conflict' ? 'rolled_back' : 'committed' }));
+      const commitRewind = vi.fn();
+      const clear = vi.spyOn(harness.sessionStore, 'clearPendingDshMutation').mockResolvedValue({ success: true } as Awaited<ReturnType<typeof harness.sessionStore.clearPendingDshMutation>>);
       const runtime = await import('../integrated-runtimes/dsh/runtime');
       vi.spyOn(runtime, 'getDshConversationMutationContext').mockReturnValue({ runtimeSessionId: `runtime-${sessionId}`, controller: {
         getTurn,
         readHistory: async () => ({ events: [], mutationBoundaries: [], genesisBoundary: { stableBoundaryId: 'genesis', transcriptPostcondition: 'before' }, transcriptPostcondition: 'after' }),
         prepareRewind,
+        commitRewind,
       } } as unknown as ReturnType<typeof runtime.getDshConversationMutationContext>);
       const replay = vi.fn(async (result: Awaited<ReturnType<typeof harness.externalSession.rewindExternalConversation>>) => ({ ...result, retryQueued: true }));
       const result = mode === 'legacy-entry'
         ? await harness.externalSession.retryLastExternalUserMessage(target.id)
         : await harness.externalSession.retryDshConversation(target.id, replay);
-      if (mode === 'invalid-boundary') {
+      if (mode === 'file-conflict') {
+        expect(result).toMatchObject({ success: false, status: 409, errorCode: 'rewind_file_conflict' });
+        expect(clear).toHaveBeenCalledExactlyOnceWith({ sessionId, clientMutationId: begin.mock.calls[0][0].clientMutationId });
+        expect(commitRewind).not.toHaveBeenCalled();
+        expect(commit).not.toHaveBeenCalled();
+        expect(replay).not.toHaveBeenCalled();
+      } else if (mode === 'invalid-boundary') {
         expect(result.success).toBe(false);
         expect(prepareRewind).not.toHaveBeenCalled();
         expect(commit).not.toHaveBeenCalled();

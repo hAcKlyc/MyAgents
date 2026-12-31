@@ -1302,9 +1302,10 @@ export class DshRuntime implements AgentRuntime {
       }
       if (binding.state === 'recovery_required' || recovery.recovered) {
         phase('native-rebind');
+        // Reconciliation updates the original admission. A different operation
+        // id would request a second primary Session in the same Runtime.
         binding = await host.request('session/resume', {
           ...bindingParams,
-          clientOperationId: `session-rebind-${randomUUID()}`,
           runtimeSessionId,
         });
       }

@@ -174,6 +174,7 @@ import {
   beginDshForkMutation,
   beginDshInput,
   beginDshRewindMutation,
+  clearPendingDshMutation,
   commitDshForkProduct,
   commitDshRewindProduct,
   recordPreparedDshFork,
@@ -9240,16 +9241,7 @@ export type ExternalConversationOperationResult = {
   success: boolean;
   status?: number;
   error?: string;
-  errorCode?:
-    | 'unsupported_runtime'
-    | 'codex_update_required'
-    | 'session_busy'
-    | 'anchor_unavailable'
-    | 'native_fork_failed'
-    | 'native_mutation_failed'
-    | 'persistence_failed'
-    | 'storage_consistency_error'
-    | 'restore_failed';
+  errorCode?: import('../session-engine/types').ConversationOperationErrorCode;
   content?: string;
   attachments?: SessionMessage['attachments'];
   rewindScope?: 'conversation-only';
@@ -9713,6 +9705,16 @@ async function rewindDshConversation(
       prepared = { mutation, boundary, history };
     } catch (error) {
       return dshMutationFailureResult(error);
+    }
+    if (prepared.mutation.state === 'rolled_back') {
+      const cleared = await clearPendingDshMutation({ sessionId, clientMutationId });
+      if (!cleared.success) return dshStoreFailureResult(cleared);
+      return {
+        success: false,
+        status: 409,
+        errorCode: 'rewind_file_conflict',
+        error: 'A workspace file changed since this turn. The conversation and files are unchanged.',
+      };
     }
     const recorded = await recordPreparedDshRewind({
       sessionId,

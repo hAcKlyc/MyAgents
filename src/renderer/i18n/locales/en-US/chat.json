@@ -1269,6 +1269,7 @@
         "session_busy": "This chat still has an operation in progress. Try again shortly.",
         "rewind_unavailable": "Cannot rewind to this point. Your conversation is unchanged.",
         "anchor_unavailable": "This history position cannot be located, or the underlying conversation history has changed.",
+        "rewind_file_conflict": "A workspace file has newer changes, so this rewind was canceled. Your conversation and files are unchanged. You can keep chatting.",
         "codex_update_required": "Update Codex CLI to version 0.143.0 or later.",
         "native_fork_failed": "The current runtime could not create the conversation branch. Try again.",
         "persistence_failed": "The native branch was created, but MyAgents could not safely save the local chat.",

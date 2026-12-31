@@ -16,7 +16,7 @@ vi.mock('../../utils/runtime', () => ({ getBundledNodePath: () => join(fixture.h
 vi.mock('../../utils/shell', () => ({ ensureShellPath: async () => '' }));
 vi.mock('../../utils/sidecar-port', () => ({ getSidecarPort: () => 12345 }));
 vi.mock('../../SessionStore', () => ({ getSessionMetadata: () => ({ providerRoute: { kind: 'provider', providerId: 'deepseek', model: 'deepseek-flash' } }) }));
-vi.mock('../../session-engine/dsh-mutation-recovery', () => ({ recoverPendingDshMutation: async () => ({ recovered: false }) }));
+vi.mock('../../session-engine/dsh-mutation-recovery', () => ({ recoverPendingDshMutation: vi.fn(async () => ({ recovered: false, productDeleted: false })) }));
 vi.mock('../../utils/admin-config', () => ({
   loadConfig: () => ({}), findProjectAgentByWorkspacePath: () => undefined,
   findEffectiveProvider: () => PRESET_PROVIDERS.find(provider => provider.id === 'deepseek'),
@@ -45,13 +45,14 @@ afterEach(async () => {
 });
 
 describe('DSH native collaboration boundaries', () => {
-  async function bindRuntime(reasoningEffort?: string) {
+  async function bindRuntime(reasoningEffort?: string, initialState?: 'ready' | 'recovery_required') {
     fixture.request.mockReset();
     fixture.home = await mkdtemp(join(tmpdir(), 'myagents-dsh-steer-'));
     await writeFile(join(fixture.home, 'node'), 'synthetic fixture');
     await mkdir(join(fixture.home, 'integrated-runtimes/dsh/runtime-artifact'), { recursive: true });
     const workspacePath = join(fixture.home, 'workspace'); await mkdir(workspacePath);
     vi.stubEnv('MYAGENTS_INTERNAL_CLI_TOKEN', 'synthetic');
+    const ready = { runtimeSessionId: 'runtime-1', state: 'ready', durableHead: { sequence: 0 }, toolCatalog: { effectiveTools: [] }, extensionCatalog: { digest: 'a'.repeat(64) } };
     fixture.request.mockImplementation(async (method: string, params: DshRpcObject) => {
       switch (method) {
         case 'extension/replace': {
@@ -62,7 +63,14 @@ describe('DSH native collaboration boundaries', () => {
           return { state: 'applied', desiredRevision: snapshot.revision, effectiveRevision: snapshot.revision };
         }
         case 'extension/catalog': return { digest: 'a'.repeat(64), revision: fixture.extensionRevision, skills: [], tools: [] };
-        case 'session/create': return { runtimeSessionId: 'runtime-1', state: 'ready', durableHead: { sequence: 0 }, toolCatalog: { effectiveTools: [] }, extensionCatalog: { digest: 'a'.repeat(64) } };
+        case 'session/create': return ready;
+        case 'session/resume': {
+          const first = fixture.request.mock.calls.filter(([name]) => name === method).length === 1;
+          if (first && initialState === 'recovery_required') {
+            return { runtimeSessionId: 'runtime-1', state: 'recovery_required', unsettledMutations: ['rewind'] };
+          }
+          return { ...ready, durableHead: { sequence: first ? 100 : 5 } };
+        }
         case 'config/apply': return { state: 'applied', effectiveRevision: params.revision };
         case 'permission/rules/list': return { permissionMode: 'full-autonomous', revision: 'policy-1', autoAllowTools: [], rules: [] };
         case 'turn/start': return { state: 'accepted' };
@@ -74,13 +82,29 @@ describe('DSH native collaboration boundaries', () => {
     });
     const runtime = new DshRuntime();
     const events: UnifiedEvent[] = [];
-    const options = { sessionId: 'session-steer-reject', workspacePath, reasoningEffort, permissionMode: 'full-autonomous', scenario: { type: 'desktop' as const } };
+    const options = { sessionId: 'session-steer-reject', workspacePath, reasoningEffort, resumeSessionId: initialState ? 'runtime-1' : undefined, permissionMode: 'full-autonomous', scenario: { type: 'desktop' as const } };
     const warm = await runtime.prewarmUnbound(options);
     expect(fixture.request).not.toHaveBeenCalled();
     expect(events).toEqual([]);
     const process = await warm.bind(options, event => events.push(event));
     return { runtime, process, options, events, workspacePath };
   }
+
+  it.each(['recovery_required', 'ready'] as const)('reads the recovered history length on the same admission after %s', async state => {
+    const { recoverPendingDshMutation } = await import('../../session-engine/dsh-mutation-recovery');
+    vi.mocked(recoverPendingDshMutation).mockResolvedValueOnce({ recovered: true, productDeleted: false });
+    vi.spyOn(await import('../../session-engine/dsh-turn-reconciliation'), 'reconcileDshTurnsAtStartup')
+      .mockResolvedValueOnce({ transcriptChanged: false, reconciledOperations: 0, settledTurnIds: [] });
+    const { runtime, process } = await bindRuntime(undefined, state);
+    try {
+      const requests = fixture.request.mock.calls.filter(([name]) => name === 'session/resume');
+      expect(requests).toHaveLength(2);
+      expect(requests[1][1]).toEqual(requests[0][1]);
+      expect(process).toMatchObject({ initialHistoryLength: 5 });
+      await runtime.sendMessage(process, 'Next turn');
+      expect(fixture.request.mock.calls.filter(([name]) => name === 'turn/start')).toHaveLength(1);
+    } finally { await runtime.stopSession(process); }
+  });
 
   it('clears an effort from startup when the live setter receives the default', async () => {
     const { runtime, process } = await bindRuntime('max');

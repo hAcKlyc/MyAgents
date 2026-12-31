@@ -163,6 +163,8 @@ DSH 在 `SessionEngine` 与运行时身份上统一使用 `integrated`。Task �
 | Retry | 同一 mutation 作用域内先完成精确 Rewind，再按普通桌面输入重发 |
 | Delete | Rust 生命周期门禁 → 原生 `tombstone` → 隐藏产品记录 → 原生 `purge` → 删除产品记录 |
 
+如果原生 Rewind 在准备阶段发现文件已有其他改动并返回 `rolled_back`，只清除匹配该请求的产品意图，保留文件和对话，不提交截断或重发。冷启动对账完成后，复用原请求 ID 读取恢复好的绑定。即使首次绑定已就绪，也要以恢复后的历史长度为准，避免休眠判断漏掉新任务。未确认终态的传输错误仍保留意图。
+
 关键差异与边界：
 
 - **Delete 存储管理入口**：在未绑定原生进程中以显式 `runtimeSessionId` 重放 `delete prepare` 并复用原 token，不启动 Agent、Provider 或扩展，也不读取历史。Rust 先回收执行持有者，待原生清理成功后再随产品记录移除未落盘恢复日志；即使 receipt 已为 `purged` 仍重放 `purge` 以确保物理回收。存在未完成的 Fork / Rewind 事务时须先由原流程收尾，不能借删除丢弃回退状态；损坏的协调库不在该入口修复范围内。
